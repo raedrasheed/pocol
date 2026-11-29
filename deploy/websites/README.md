@@ -73,7 +73,12 @@ files that remain. Until the rebuild, pages that link the removed invitation or 
   in a local country database (DB-IP IP to Country Lite, CC BY 4.0, "IP Geolocation by DB-IP"), in memory, replaces
   each by a keyed code, writes no IP address to disk and publishes only countries and counts; visitors' addresses are
   not looked up. `test_privacy_page.py` checks those statements against `pocol_geoip.py`, `gateway.py`,
-  `explorer_api.py` and `pocol_geo_reporter.py`. Publishing the revised page is the owner's step.
+  `explorer_api.py` and `pocol_geo_reporter.py`. Corrected 2026-11-29 for the live-map contract (Stage 4 PR D1,
+  `pocol-miners-geography-v3`), in both languages: per country the map publishes only the number of located miners
+  and of network nodes, even for a single located miner, and no blocks, mining rewards or mining activity; it is
+  computed once every 30 minutes, and a country's number of located miners appears or rises only after two
+  consecutive 30-minute periods agree, while network nodes (a reporting server's own node included) are counted in
+  each period without this wait. Publishing the revised page is the owner's step.
 
 Left out of Git and kept in the release asset:
 - the download archives (`*.zip`): the old native packages and the extension packages;

@@ -370,9 +370,11 @@ It backs up what it replaces under `/var/backups/pocol-explorer-gateway/<date>-<
 `file-<n>.before`, `state.json` listing the paths, the previous and the new site), writes the sources, the database and
 the unit, restarts the gateway and checks it on loopback, writes and reloads the Caddyfile, then checks over HTTPS with
 the public name and trusted certificates: every static file, the headers, `/api/health.php` PASS, `/api/rpc.php` and
-`/rpc` naming the network, `/health`, `/api/holders.php` and `/api/miner-geography.php` (their data for the network, or
-their JSON 503 while the holders index has no snapshot yet), hidden paths 404, and the Studio and faucet routes when
-they are installed. It
+`/rpc` naming the network, `/health`, `/api/holders.php` and `/api/miner-geography.php` (`pocol-miners-geography-v3`)
+(their data for the network, or their JSON 503 while the holders index has no snapshot yet), hidden paths 404, and the
+Studio and faucet routes when they are installed. The gateway's miner map and the explorer page of this checkout are
+installed together by this one run: the map's schema is v3, which is not backward compatible with v2, so the page
+shows nothing of a v2 answer and the HTTPS check fails on one. It
 prints `INSTALLED: ...`, `PASS: ...`, `Miner map: ...` and `Backup: /var/backups/pocol-explorer-gateway/...`. **Write
 down that backup path.** On any failure it restores the previous Caddyfile, files, unit and service state by itself
 (`INSTALL FAILED: ...`); if a restore step fails it prints `ROLLBACK INCOMPLETE` with the steps and the backup: then
@@ -399,8 +401,10 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/j
   `verification.complete` true with `unlocatedWei` "0". PoCol Mainnet's only genesis accounts are the four founders,
   which the registry names, so a difference means an account the index cannot discover (F-104): it is published, not
   hidden; note it with its height.
-- `/api/miner-geography.php`: `miners.registered` equal to the registry's records, `located` 0 and `unknown` equal to
-  `registered` (no reporter), the source `explorer` fresh, and `database.release` the month built in step 1 (or
+- `/api/miner-geography.php`: `schema` `pocol-miners-geography-v3`, `generatedAt` the start of the current 30-minute
+  epoch (a multiple of `epochSeconds`, 1800; the same answer is served until the next epoch), `miners.registered`
+  equal to the registry's records, `located` 0 and `unknown` equal to `registered` (no reporter), the source
+  `explorer` fresh, and `database.release` the month built in step 1 (or
   `database` null without one). No IP address, keyed id or miner address appears in the answer.
 - In a browser: https://explorer.pocol.net, the Holders tab (rows, paging, the statistics), the Miner map tab (the map,
   the Unknown row, the attribution) and the Overview's map card, in English and in Arabic (the EN | العربية switch).
@@ -491,8 +495,11 @@ Not part of this deployment. Services on the founder servers change only with th
    it prints for review: the node's head, its own mining address and its peers' keyed ids and countries, never an
    IP. Nothing of the dry run is sent. The server needs outbound HTTPS to explorer.pocol.net; a firewall change is the owner's.
 4. Check: `systemctl list-timers pocol-geo-reporter.timer`, `journalctl -u pocol-geo-reporter.service -n 5` (`SENT:
-   ...`), and in `/api/miner-geography.php` the source `founder-N` fresh and `miners.located` counting that server's
-   miner. Founder 4 (the owner's Windows PC) has no reporter: its miner stays Unknown.
+   ...`), and in `/api/miner-geography.php` (one answer per 30-minute epoch): the source `founder-N` fresh from the
+   first epoch computed after the server's first report, and `miners.located` counting that server's miner from the
+   epoch after that, once two consecutive epochs agree (about 30 to 60 minutes after the first report; never in the
+   first epoch after a gateway restart, so also after step 2). The country's row then shows only its located miners
+   and network nodes. Founder 4 (the owner's Windows PC) has no reporter: its miner stays Unknown.
 5. Remove: `sudo python3 deploy/explorer/install_geo_reporter.py --uninstall` on the server (the credential file
    stays); on the gateway, remove `geo-reporters.json` and rerun steps 2 to 4 (the drop-in goes too; removing the file
    without rerunning the installer stops the gateway from starting, since its `LoadCredential=` needs the file).

@@ -1,7 +1,9 @@
 """pocol_geoip.py (development/explorer/MINERS-MAP-HOLDERS.md §4, §4.1, §5.3): the DB-IP CSV build, lookups at range
 edges, the public-unicast filter, keyed ids, the credential file, every answer of POST /api/geo-report.php and the
-pocol-miners-geography-v2 answer with its invariants. Standard library only, no network; every database is closed
-before its temporary directory is removed (Windows cannot delete a mapped file)."""
+pocol-miners-geography-v3 answer, the live-map contract of Stage 4 Revision 5 §5.2 (PR D1): its exact keys (no
+per-country blocks, rewards, activity split or "connected"), its invariants, one answer per aligned 30-minute epoch,
+the two-epoch confirmation of appearances and rises, nodes without delay, and the epoch ticker. Standard library only,
+no network; every database is closed before its temporary directory is removed (Windows cannot delete a mapped file)."""
 import contextlib
 import gzip
 import hashlib
@@ -13,11 +15,15 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
+import types
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pocol_geoip as geo  # noqa: E402
+import explorer_api as api  # noqa: E402  (the explorer's validator of the public answer)
 
 SAMPLE = HERE / 'testdata' / 'geoip-sample.csv'
 NET = {'chainId': 777963, 'genesisHash': '0x' + '5a' * 32}
@@ -29,7 +35,21 @@ SALT = bytes.fromhex(SALT_HEX)
 HEAD_HASH = '0x' + 'cd' * 32
 MINER_A, MINER_B, MINER_C, MINER_D, MINER_E = ('0x' + c * 40 for c in 'abcde')
 NOT_A_RECORD = '0x' + '9' * 40
-NOW = 1_795_300_000
+EPOCH = geo.EPOCH_SECONDS                # 1800: the live map's aligned epoch
+EPOCH0 = 1_795_298_400                   # an epoch start (997388 * 1800)
+NOW = EPOCH0 + 100                       # 100 s into that epoch
+assert EPOCH == 1800 and EPOCH0 % EPOCH == 0
+V3_KEYS = ['schema', 'chainId', 'genesisHash', 'generatedAt', 'epochSeconds', 'height', 'blockHash', 'database', 'miners',
+           'nodes', 'sources', 'countries']
+MINER_KEYS = ['registered', 'eligible', 'sharedRecently', 'exited', 'punished', 'located', 'unknown', 'thetaInact']
+NODE_KEYS = ['observed', 'located', 'unlocated']
+COUNTRY_KEYS = ['code', 'miners', 'nodes']
+SOURCE_KEYS = ['kind', 'name', 'fresh']
+# The v2 keys the live map never carries again (Revision 5 §5.2 items 1-3); 'unknown' is removed at the top level only
+# (miners.unknown stays).
+REMOVED_KEYS = frozenset({'blocks', 'blocksSharePercentE10', 'rewardsWei', 'connected', 'active', 'inactive', 'blocksWindow',
+                          'reportedAt'})
+MAP_NETWORK = types.SimpleNamespace(chain_id=NET['chainId'], genesis=NET['genesisHash'])   # as explorer_api reads it
 
 
 class DatabaseCase(unittest.TestCase):
@@ -408,35 +428,62 @@ class VerifyReportTests(DatabaseCase):
         self.assertEqual(self.verify(*signed(report_value(reporter='founder-2', at=NOW)))[0], 204, 'per reporter')
 
 
-class FakeHolders:
-    """The holders index as Geography reads it (registry(), winners(window), miner_rewards())."""
 
-    def __init__(self, height=1000, records='default', window=None, rewards=None):
-        self.height = height
-        self.records = records if records != 'default' else [
-            record(MINER_A), record(MINER_B), record(MINER_C, last_share=100), record(MINER_D, status=2),
-            record(MINER_E, tomb=1)]
-        self.window = window if window is not None else {'from': 901, 'to': 1000, 'blocks': 100,
-                                                         'miners': {MINER_A: 50, MINER_B: 30, MINER_C: 15, MINER_D: 5}}
-        self.rewards = rewards
-        self.windows_asked = []
-
-    def registry(self):
-        if self.records is None:
-            return None
-        return {'height': self.height, 'blockHash': HEAD_HASH, 'thetaInact': 360, 'records': self.records}
-
-    def winners(self, window):
-        self.windows_asked.append(window)
-        return self.window
-
-    def miner_rewards(self):
-        return self.rewards
+def key_paths(value, path=()):
+    """Every dict key of a JSON value with its path (list items as '[]')."""
+    found = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found.add(path + (key,))
+            found |= key_paths(item, path + (key,))
+    elif isinstance(value, list):
+        for item in value:
+            found |= key_paths(item, path + ('[]',))
+    return found
 
 
 def record(ident, status=1, tomb=0, bond_state=1, last_share=990, grace_start=0):
     return {'id': ident, 'status': status, 'tomb': tomb, 'bondState': bond_state, 'lastShare': last_share,
             'graceStart': grace_start}
+
+
+def default_records():
+    return [record(MINER_A), record(MINER_B), record(MINER_C, last_share=100), record(MINER_D, status=2),
+            record(MINER_E, tomb=1)]
+
+
+class FakeHolders:
+    """The holders index as Geography reads it: registry() only, counted in `reads`. The live map has no blocks or
+    rewards, so winners() and miner_rewards() fail the test if Geography ever calls them."""
+
+    def __init__(self, height=1000, records='default'):
+        self.height = height
+        self.records = records if records != 'default' else default_records()
+        self.reads = 0
+
+    def registry(self):
+        self.reads += 1
+        if self.records is None:
+            return None
+        return {'height': self.height, 'blockHash': HEAD_HASH, 'thetaInact': 360, 'records': list(self.records)}
+
+    def winners(self, window=None):
+        raise AssertionError('the live map reads no blocks won')
+
+    def miner_rewards(self):
+        raise AssertionError('the live map reads no rewards')
+
+
+class Together(FakeHolders):
+    """gateway.HolderMapInputs' shape: inputs() gives (registry, blocks won, rewards) of one snapshot. The blocks and
+    rewards are there (4321 blocks, 7 POCOL to MINER_A) and must not reach the answer."""
+
+    def registry(self):
+        raise AssertionError('read through inputs() only')
+
+    def inputs(self):
+        return (FakeHolders.registry(self), {'from': 1, 'to': 1000, 'blocks': 4321, 'miners': {MINER_A: 4321}},
+                {MINER_A: 7 * 10 ** 18, MINER_B: 3})
 
 
 class Clock:
@@ -449,182 +496,81 @@ class Clock:
 
 OBSERVER_PEERS = ['5.0.0.10:30300', '23.0.0.5:4444', '23.0.0.5:5555', '10.0.0.1:30300', '[2a00:1450::1]:30300',
                   '[fe80::1%eth0]:30300']
+# (reporter, source address, report values): founder-1's node in DE runs MINER_A, founder-2's in US runs MINER_B.
+SCENARIO = [('founder-1', '5.0.0.10', {'miner': MINER_A, 'height': 1000, 'peer_ips': [('9.9.9.9', 'US'), ('45.0.0.1', 'BR')],
+                                       'unlocated': 1}),
+            ('founder-2', '9.9.9.9', {'miner': MINER_B, 'height': 990, 'peer_ips': [('5.0.0.10', 'DE'), ('45.0.0.1', 'BR')]})]
+A_DE = ('founder-1', '5.0.0.10', {'miner': MINER_A})
+A_US = ('founder-1', '9.9.9.9', {'miner': MINER_A})
+B_DE = ('founder-2', '5.0.0.11', {'miner': MINER_B})
+B_US = ('founder-2', '9.9.9.9', {'miner': MINER_B})
+C_FR = ('founder-3', '5.0.2.10', {'miner': MINER_C})
+
+
+def by_code(answer, field):
+    return {c['code']: c[field] for c in answer['countries']}
 
 
 class GeographyTests(DatabaseCase):
-    def make(self, database='db', holders=None, peers=OBSERVER_PEERS, credentials=True, status=None):
+    def make(self, database='db', holders=None, peers=OBSERVER_PEERS, credentials=True, status=None, epoch_seconds=None):
         self.clock = Clock()
         self.observer_calls = 0
+        self.peers = list(peers)
         def observer():
             self.observer_calls += 1
             if isinstance(status, Exception):
                 raise status
             return status if status is not None else {'chainId': NET['chainId'], 'genesisHash': NET['genesisHash'],
-                                                      'peers': list(peers), 'miner': None}
+                                                      'peers': list(self.peers), 'miner': None}
         self.holders = holders or FakeHolders()
         return geo.Geography(self.db if database == 'db' else database, None, NET, self.holders, observer, self.clock,
-                             credentials=geo.parse_credentials(CREDENTIAL_RAW) if credentials else None)
+                             credentials=geo.parse_credentials(CREDENTIAL_RAW) if credentials else None,
+                             epoch_seconds=epoch_seconds)
 
     def send(self, geography, reporter, source, **value):
         value.setdefault('at', int(self.clock.now))
         return geography.report(*signed(report_value(reporter=reporter, **value)), source)
 
-    def scenario(self, **kwargs):
-        geography = self.make(**kwargs)
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A, height=1000,
-                                   peer_ips=[('9.9.9.9', 'US'), ('45.0.0.1', 'BR')], unlocated=1), 204)
-        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=MINER_B, height=990,
-                                   peer_ips=[('5.0.0.10', 'DE'), ('45.0.0.1', 'BR')]), 204)
-        return geography
-
-    def test_the_answer_shape_and_every_count(self):
-        geography = self.scenario()
-        self.holders.rewards = {MINER_A: 7 * 10 ** 18, MINER_B: 3, MINER_C: 1}
+    def at_epoch(self, geography, n, reports=(), offset=100):
+        """The answer asked `offset` seconds into the n-th epoch after EPOCH0, right after `reports` (reporter, source,
+        values) were sent at that time. Reports of an earlier 30-minute epoch are stale by then (180 s)."""
+        self.clock.now = EPOCH0 + n * geography.epoch_seconds + offset
+        for reporter, source, values in reports:
+            self.assertEqual(self.send(geography, reporter, source, **values), 204)
         answer = geography.answer()
-        self.assertEqual(self.holders.windows_asked, [8640])
-        self.assertEqual(list(answer), ['schema', 'chainId', 'genesisHash', 'generatedAt', 'height', 'blockHash', 'database',
-                                        'miners', 'nodes', 'sources', 'blocksWindow', 'countries', 'unknown'])
-        self.assertEqual(answer['schema'], 'pocol-miners-geography-v2')
-        self.assertEqual((answer['chainId'], answer['genesisHash'], answer['generatedAt'], answer['height'], answer['blockHash']),
-                         (NET['chainId'], NET['genesisHash'], NOW, 1000, HEAD_HASH))
-        self.assertEqual(answer['database'], {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'})
-        # A, B, C active (E is punished, D exited); C's last share is 900 blocks old: inactive. A and B shared within
-        # the last 360 blocks: eligible 3, actively mining (on-chain) 2 (Stage 4 PR A2).
-        self.assertEqual(answer['miners'], {'registered': 5, 'active': 3, 'inactive': 1, 'eligible': 3, 'sharedRecently': 2,
-                                            'exited': 1, 'punished': 1, 'located': 2, 'unknown': 3, 'connected': 1,
-                                            'thetaInact': 360})
-        # Nodes by keyed id: 5.0.0.10 (founder-1's own node, an observer peer and founder-2's peer), 23.0.0.5 (two
-        # ports, one node), 2a00:1450::1, 9.9.9.9 (founder-2's node and founder-1's peer), 45.0.0.1 (two servers'
-        # peer); not locatable: the observer's 10.0.0.1 and zoned link-local, and founder-1's one.
-        self.assertEqual(answer['nodes'], {'observed': 8, 'located': 5, 'unlocated': 3})
-        self.assertEqual(answer['sources'], [
-            {'kind': 'observer', 'name': 'explorer', 'fresh': True, 'reportedAt': NOW},
-            {'kind': 'operator', 'name': 'founder-1', 'fresh': True, 'reportedAt': NOW},
-            {'kind': 'operator', 'name': 'founder-2', 'fresh': True, 'reportedAt': NOW},
-            {'kind': 'operator', 'name': 'founder-3', 'fresh': False, 'reportedAt': None}])
-        self.assertEqual(answer['blocksWindow'], {'from': 901, 'to': 1000, 'blocks': 100})
-        self.assertEqual(answer['countries'], [
-            {'code': 'DE', 'miners': {'located': 1, 'active': 1, 'inactive': 0, 'connected': 1}, 'nodes': 1, 'blocks': 50,
-             'blocksSharePercentE10': '500000000000', 'rewardsWei': str(7 * 10 ** 18)},
-            {'code': 'US', 'miners': {'located': 1, 'active': 1, 'inactive': 0, 'connected': 0}, 'nodes': 1, 'blocks': 30,
-             'blocksSharePercentE10': '300000000000', 'rewardsWei': '3'},
-            {'code': 'BR', 'miners': {'located': 0, 'active': 0, 'inactive': 0, 'connected': 0}, 'nodes': 1, 'blocks': 0,
-             'blocksSharePercentE10': '0', 'rewardsWei': '0'},
-            {'code': 'IE', 'miners': {'located': 0, 'active': 0, 'inactive': 0, 'connected': 0}, 'nodes': 1, 'blocks': 0,
-             'blocksSharePercentE10': '0', 'rewardsWei': '0'},
-            {'code': 'JP', 'miners': {'located': 0, 'active': 0, 'inactive': 0, 'connected': 0}, 'nodes': 1, 'blocks': 0,
-             'blocksSharePercentE10': '0', 'rewardsWei': '0'}])
-        self.assertEqual(answer['unknown'], {'miners': 3, 'blocks': 20})
-        self.assertInvariants(answer)
+        if answer is not None:
+            self.assertInvariants(answer)
+        return answer
 
-    def test_active_and_inactive_use_grace_accruing_and_the_exact_boundary(self):
-        # Height 1000, theta 360: A is new (no share yet) inside its grace window; B is ACCRUING (bond state 4) at
-        # exactly the inactivity boundary (1001 >= 641 + 360); C is one block short of it; D has exited.
-        holders = FakeHolders(records=[record(MINER_A, last_share=0, grace_start=700),
-                                       record(MINER_B, bond_state=4, last_share=641),
-                                       record(MINER_C, last_share=642), record(MINER_D, status=2)])
-        geography = self.make(holders=holders, peers=[])
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A), 204)
-        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=MINER_B), 204)
-        self.assertEqual(self.send(geography, 'founder-3', '5.0.2.10', miner=MINER_D), 204)
-        answer = geography.answer()
-        countries = {c['code']: c['miners'] for c in answer['countries']}
-        self.assertEqual(countries['DE'], {'located': 1, 'active': 1, 'inactive': 0, 'connected': 1})
-        self.assertEqual(countries['US'], {'located': 1, 'active': 1, 'inactive': 1, 'connected': 1})
-        self.assertEqual(countries['FR'], {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1})
-        self.assertEqual((answer['miners']['active'], answer['miners']['inactive'], answer['miners']['exited']), (3, 1, 1))
-        # Actively mining (on-chain) counts only C: A's grace window is no share (it is neither inactive nor mining),
-        # and B's share at 641 is exactly Theta_inact blocks old at the next height.
-        self.assertEqual((answer['miners']['eligible'], answer['miners']['sharedRecently']), (3, 1))
-        self.assertInvariants(answer)
-
-    def test_actively_mining_is_on_chain_evidence_only(self):
-        # Stage 4 PR A2: sharedRecently is the registry's lastShare alone. A connected, reported miner without a recent
-        # share is not mining; a miner no server reports, with a recent share, is. Blocks won count for nothing.
-        holders = FakeHolders(records=[record(MINER_A, last_share=100), record(MINER_B, last_share=999),
-                                       record(MINER_C, last_share=0, grace_start=999)])
-        holders.window = {'from': 901, 'to': 1000, 'blocks': 100, 'miners': {MINER_A: 100}}
-        reported = self.make(holders=holders, peers=[])
-        self.assertEqual(self.send(reported, 'founder-1', '5.0.0.10', miner=MINER_A, height=1000), 204)
-        self.assertEqual(self.send(reported, 'founder-2', '9.9.9.9', miner=MINER_C, height=1000), 204)
-        miners = reported.answer()['miners']
-        self.assertEqual((miners['connected'], miners['eligible'], miners['sharedRecently']), (2, 3, 1))
-        silent = self.make(holders=holders, peers=[], credentials=False).answer()['miners']
-        self.assertEqual((silent['connected'], silent['located'], silent['sharedRecently']), (0, 0, 1),
-                         'no report, no connection: the same on-chain count')
-        # Never more than the eligible records the registry's removal rule keeps active.
-        self.assertLessEqual(miners['sharedRecently'], miners['active'] - miners['inactive'])
-
-    def test_records_that_are_not_active_are_never_inactive_however_old_their_last_share(self):
-        # Height 1000, theta 360: every record's last share is 1000 blocks old. Only A is active (so inactive); D has
-        # exited, E is punished (a tomb) and F's bond is not held (bond state 3): none of them is inactive.
-        miner_f = '0x' + 'f' * 40
-        holders = FakeHolders(records=[record(MINER_A, last_share=0), record(MINER_D, status=2, last_share=0),
-                                       record(MINER_E, tomb=1, last_share=0),
-                                       record(miner_f, bond_state=3, last_share=0)])
-        geography = self.make(holders=holders, peers=[])
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_D), 204)
-        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=MINER_E), 204)
-        self.assertEqual(self.send(geography, 'founder-3', '5.0.2.10', miner=miner_f), 204)
-        answer = geography.answer()
-        self.assertEqual((answer['miners']['active'], answer['miners']['inactive']), (1, 1))
-        self.assertEqual((answer['miners']['eligible'], answer['miners']['sharedRecently']), (1, 0))
-        countries = {c['code']: c['miners'] for c in answer['countries']}
-        self.assertEqual(countries, {'DE': {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1},
-                                     'US': {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1},
-                                     'FR': {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1}})
-        self.assertInvariants(answer)
-
-    def test_servers_that_disagree_on_a_peer_leave_it_unlocated(self):
-        geography = self.make(peers=[])
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=None, peer_ips=[('77.7.7.7', 'US')]), 204)
-        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=None, peer_ips=[('77.7.7.7', 'BR')]), 204)
-        answer = geography.answer()
-        self.assertEqual(answer['nodes'], {'observed': 3, 'located': 2, 'unlocated': 1})
-        nodes = {c['code']: c['nodes'] for c in answer['countries']}
-        self.assertEqual(nodes, {'DE': 1, 'US': 1})   # the two servers themselves; the disputed peer is in neither
-        self.assertInvariants(answer)
-
-    def test_the_gateways_own_lookup_beats_a_reporters_claim(self):
-        geography = self.make(peers=[])
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=None), 204)
-        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=None, peer_ips=[('5.0.0.10', 'BR')]), 204)
-        answer = geography.answer()
-        self.assertEqual(answer['nodes'], {'observed': 2, 'located': 2, 'unlocated': 0})
-        self.assertEqual({c['code']: c['nodes'] for c in answer['countries']}, {'DE': 1, 'US': 1})
-
-    def test_inputs_of_one_snapshot_are_read_together(self):
-        class Together(FakeHolders):
-            def registry(self):
-                raise AssertionError('read through inputs() only')
-            winners = miner_rewards = registry
-
-            def inputs(self):
-                return FakeHolders.registry(self), self.window, {MINER_A: 9}
-        geography = self.make(holders=Together())
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A), 204)
-        answer = geography.answer()
-        self.assertEqual([(c['code'], c['rewardsWei']) for c in answer['countries'] if c['miners']['located']],
-                         [('DE', '9')])
+    def confirmed(self, geography, reports):
+        """(answer of epoch 0, answer of epoch 1), the same reports sent in each (a reporter sends every few minutes)."""
+        return self.at_epoch(geography, 0, reports), self.at_epoch(geography, 1, reports)
 
     def assertInvariants(self, answer):
-        miners, nodes = answer['miners'], answer['nodes']
+        self.assertIs(api.miner_geography(answer, MAP_NETWORK), answer, "the explorer's v3 validator accepts it")
+        self.assertEqual(set(answer), set(V3_KEYS))
+        miners, nodes, countries = answer['miners'], answer['nodes'], answer['countries']
+        self.assertEqual(set(miners), set(MINER_KEYS))
+        self.assertEqual(set(nodes), set(NODE_KEYS))
         self.assertEqual(miners['located'] + miners['unknown'], miners['registered'])
-        self.assertEqual(answer['unknown']['miners'], miners['unknown'])
-        self.assertEqual(sum(c['miners']['located'] for c in answer['countries']), miners['located'])
-        self.assertLessEqual(sum(c['miners']['connected'] for c in answer['countries']), miners['connected'])
-        self.assertEqual(sum(c['nodes'] for c in answer['countries']), nodes['located'])
+        self.assertLessEqual(miners['sharedRecently'], miners['eligible'])
+        self.assertLessEqual(miners['eligible'], miners['registered'])
+        self.assertLessEqual(max(miners['exited'], miners['punished']), miners['registered'])
         self.assertEqual(nodes['located'] + nodes['unlocated'], nodes['observed'])
-        self.assertEqual(sum(c['blocks'] for c in answer['countries']) + answer['unknown']['blocks'], answer['blocksWindow']['blocks'])
-        for country in answer['countries']:
+        self.assertEqual(sum(c['miners'] for c in countries), miners['located'])
+        self.assertEqual(sum(c['nodes'] for c in countries), nodes['located'])
+        self.assertEqual(len({c['code'] for c in countries}), len(countries), 'codes are unique')
+        self.assertEqual(countries, sorted(countries, key=lambda c: (-c['miners'], -c['nodes'], c['code'])))
+        for country in countries:
+            self.assertEqual(set(country), set(COUNTRY_KEYS))
             self.assertRegex(country['code'], r'^[A-Z]{2}$')
             self.assertNotEqual(country['code'], 'ZZ')
-            self.assertLessEqual(country['miners']['inactive'], country['miners']['active'])
-            self.assertLessEqual(country['miners']['active'], country['miners']['located'])
-            total = answer['blocksWindow']['blocks']
-            self.assertEqual(country['blocksSharePercentE10'], str(country['blocks'] * 10 ** 12 // total if total else 0))
-        self.assertEqual(miners['eligible'], miners['active'])
-        self.assertLessEqual(miners['sharedRecently'], miners['active'] - miners['inactive'])
+            self.assertGreater(country['miners'] + country['nodes'], 0, 'a country is listed only with a miner or a node')
+        for source in answer['sources']:
+            self.assertEqual(set(source), set(SOURCE_KEYS))
+        self.assertEqual(answer['generatedAt'] % answer['epochSeconds'], 0, 'the time is the epoch start')
+        self.assertEqual({p[-1] for p in key_paths(answer)} & REMOVED_KEYS, set())
+        self.assertNotIn('unknown', answer)
         self.assertNoLeak(answer)
 
     def assertNoLeak(self, answer):
@@ -638,154 +584,402 @@ class GeographyTests(DatabaseCase):
         allowed = {NET['genesisHash'], HEAD_HASH}
         self.assertTrue(set(re.findall(r'0x[0-9a-f]+', text)) <= allowed)
 
+    # ---- the answer's shape and counts -------------------------------------------------------------------------
+
+    def test_the_answer_shape_and_every_count(self):
+        first, answer = self.confirmed(self.make(), SCENARIO)
+        self.assertEqual(list(answer), V3_KEYS)
+        self.assertEqual(list(answer['miners']), MINER_KEYS)
+        self.assertEqual(list(answer['nodes']), NODE_KEYS)
+        self.assertEqual(answer['schema'], 'pocol-miners-geography-v3')
+        self.assertEqual((answer['chainId'], answer['genesisHash'], answer['generatedAt'], answer['epochSeconds'],
+                          answer['height'], answer['blockHash']),
+                         (NET['chainId'], NET['genesisHash'], EPOCH0 + EPOCH, EPOCH, 1000, HEAD_HASH))
+        self.assertEqual(answer['database'], {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'})
+        # Eligible: A, B, C (D exited, E punished). Actively mining (on-chain): A and B (C's last share is 900 blocks
+        # old). Located after the two-epoch confirmation: A (DE) and B (US).
+        self.assertEqual(answer['miners'], {'registered': 5, 'eligible': 3, 'sharedRecently': 2, 'exited': 1, 'punished': 1,
+                                            'located': 2, 'unknown': 3, 'thetaInact': 360})
+        # Nodes by keyed id: 5.0.0.10 (founder-1's own node, an observer peer and founder-2's peer), 23.0.0.5 (two
+        # ports, one node), 2a00:1450::1, 9.9.9.9 (founder-2's node and founder-1's peer), 45.0.0.1 (two servers'
+        # peer); not locatable: the observer's 10.0.0.1 and zoned link-local, and founder-1's one.
+        self.assertEqual(answer['nodes'], {'observed': 8, 'located': 5, 'unlocated': 3})
+        self.assertEqual(answer['sources'], [
+            {'kind': 'observer', 'name': 'explorer', 'fresh': True},
+            {'kind': 'operator', 'name': 'founder-1', 'fresh': True},
+            {'kind': 'operator', 'name': 'founder-2', 'fresh': True},
+            {'kind': 'operator', 'name': 'founder-3', 'fresh': False}])
+        self.assertEqual(answer['countries'], [
+            {'code': 'DE', 'miners': 1, 'nodes': 1}, {'code': 'US', 'miners': 1, 'nodes': 1},
+            {'code': 'BR', 'miners': 0, 'nodes': 1}, {'code': 'IE', 'miners': 0, 'nodes': 1}, {'code': 'JP', 'miners': 0, 'nodes': 1}])
+        # The first epoch: the same nodes, no miner published yet.
+        self.assertEqual((first['generatedAt'], first['miners']['located'], first['miners']['unknown']), (EPOCH0, 0, 5))
+        self.assertEqual(first['nodes'], answer['nodes'])
+        self.assertEqual(first['countries'], [{'code': c, 'miners': 0, 'nodes': 1} for c in ('BR', 'DE', 'IE', 'JP', 'US')])
+
+    def test_the_answer_has_exactly_the_v3_keys_and_none_of_the_removed_ones(self):
+        # The holders inputs carry blocks won and rewards (Together): none of them may reach the live map.
+        _, answer = self.confirmed(self.make(holders=Together()), SCENARIO)
+        self.assertEqual(by_code(answer, 'miners'), {'DE': 1, 'US': 1, 'BR': 0, 'IE': 0, 'JP': 0})
+        paths = key_paths(answer)
+        self.assertEqual({p[-1] for p in paths} & REMOVED_KEYS, set(), 'no removed key at any level')
+        self.assertEqual({p for p in paths if p[-1] == 'unknown'}, {('miners', 'unknown')}, 'no top-level unknown')
+        self.assertEqual(paths, {(k,) for k in V3_KEYS} | {('miners', k) for k in MINER_KEYS} | {('nodes', k) for k in NODE_KEYS}
+                         | {('database', k) for k in ('provider', 'release', 'license')}
+                         | {('sources', '[]', k) for k in SOURCE_KEYS} | {('countries', '[]', k) for k in COUNTRY_KEYS})
+        for country in answer['countries']:
+            self.assertEqual([type(country['miners']), type(country['nodes'])], [int, int], 'counts, not objects')
+        text = json.dumps(answer)
+        for figure in ('4321', str(7 * 10 ** 18)):
+            self.assertNotIn(figure, text, 'no blocks won or rewards')
+        self.assertEqual(answer['miners']['sharedRecently'], 2, 'never from blocks won')
+
+    # ---- epochs ----------------------------------------------------------------------------------------------------
+
+    def test_one_answer_per_epoch_whatever_changes_inside_it(self):
+        geography = self.make()
+        self.assertEqual(self.send(geography, *A_DE[:2], **A_DE[2]), 204)
+        first = geography.answer()
+        snapshot = json.dumps(first)
+        self.assertEqual((first['generatedAt'], first['epochSeconds']), (EPOCH0, EPOCH))
+        self.assertNotEqual(first['generatedAt'], NOW, 'rounded to the epoch, never the request time')
+        self.assertEqual((self.holders.reads, self.observer_calls), (1, 1))
+        # Inside the same epoch: a new report, a new registry snapshot, a new observer peer and many requests.
+        self.clock.now = EPOCH0 + EPOCH - 1
+        self.assertEqual(self.send(geography, *C_FR[:2], **C_FR[2]), 204)
+        self.holders.height, self.holders.records = 1001, default_records() + [record('0x' + 'f' * 40)]
+        self.peers.append('45.0.0.1:30300')
+        for _ in range(5):
+            self.assertEqual(geography.answer(), first)
+        self.assertEqual((self.holders.reads, self.observer_calls), (1, 1), 'the index and the observer read once per epoch')
+        # The caller gets a copy: changing it does not change what the next client is served.
+        served = geography.answer(); served['countries'].clear(); served['miners']['registered'] = 99
+        self.assertEqual(json.dumps(geography.answer()), snapshot)
+        # The next epoch starts at its first second.
+        self.clock.now = EPOCH0 + EPOCH
+        second = geography.answer()
+        self.assertInvariants(second)
+        self.assertEqual((second['generatedAt'], second['height'], second['miners']['registered']), (EPOCH0 + EPOCH, 1001, 6))
+        self.assertEqual((self.holders.reads, self.observer_calls), (2, 2))
+        self.assertEqual(by_code(second, 'nodes'), {'BR': 1, 'DE': 1, 'FR': 1, 'IE': 1, 'JP': 1})
+        self.assertEqual(by_code(second, 'miners')['FR'], 0, "C's first epoch: not published yet")
+
+    def test_two_epoch_confirmation_of_appearances_and_rises_and_immediate_decreases(self):
+        geography = self.make(peers=[])
+        # E0: A reported in DE for the first time: not published (its reporter's node is, at once).
+        e0 = self.at_epoch(geography, 0, [A_DE])
+        self.assertEqual((e0['miners']['located'], e0['miners']['unknown']), (0, 5))
+        self.assertEqual(e0['countries'], [{'code': 'DE', 'miners': 0, 'nodes': 1}])
+        # E1: still reported: published.
+        e1 = self.at_epoch(geography, 1, [A_DE])
+        self.assertEqual(e1['countries'], [{'code': 'DE', 'miners': 1, 'nodes': 1}])
+        self.assertEqual((e1['miners']['located'], e1['miners']['unknown']), (1, 4))
+        # E2: B joins in DE: the rise from 1 to 2 waits for a second epoch (its node does not).
+        e2 = self.at_epoch(geography, 2, [A_DE, B_DE])
+        self.assertEqual(e2['countries'], [{'code': 'DE', 'miners': 1, 'nodes': 2}])
+        self.assertEqual(e2['miners']['located'], 1)
+        e3 = self.at_epoch(geography, 3, [A_DE, B_DE])
+        self.assertEqual(e3['countries'], [{'code': 'DE', 'miners': 2, 'nodes': 2}])
+        # E4: B's report is stale: the decrease shows in the first epoch that computes it.
+        e4 = self.at_epoch(geography, 4, [A_DE])
+        self.assertEqual(e4['countries'], [{'code': 'DE', 'miners': 1, 'nodes': 1}])
+        self.assertEqual(e4['miners']['located'], 1)
+        # E5: A moves to US: it leaves DE at once (DE, with no node left, is not listed) and waits in US.
+        e5 = self.at_epoch(geography, 5, [A_US])
+        self.assertEqual(e5['countries'], [{'code': 'US', 'miners': 0, 'nodes': 1}])
+        self.assertEqual(e5['miners']['located'], 0)
+        e6 = self.at_epoch(geography, 6, [A_US])
+        self.assertEqual(e6['countries'], [{'code': 'US', 'miners': 1, 'nodes': 1}])
+        # An epoch gap (E7 never computed): E8 has no previous epoch and publishes no miner.
+        e8 = self.at_epoch(geography, 8, [A_US])
+        self.assertEqual(e8['countries'], [{'code': 'US', 'miners': 0, 'nodes': 1}])
+        self.assertEqual((e8['miners']['located'], e8['miners']['unknown']), (0, 5))
+        e9 = self.at_epoch(geography, 9, [A_US])
+        self.assertEqual(e9['countries'], [{'code': 'US', 'miners': 1, 'nodes': 1}])
+        # A clock that goes back serves the newest computed answer and never computes an older epoch.
+        reads, calls = self.holders.reads, self.observer_calls
+        for n in (5, 8, 0):
+            self.clock.now = EPOCH0 + n * EPOCH + 100
+            self.assertEqual(geography.answer(), e9)
+        self.assertEqual((self.holders.reads, self.observer_calls), (reads, calls))
+        self.assertEqual(geography.raw[0], EPOCH0 // EPOCH + 9, 'the kept previous epoch is still E9')
+        e10 = self.at_epoch(geography, 10, [A_US])
+        self.assertEqual(e10['countries'], [{'code': 'US', 'miners': 1, 'nodes': 1}], 'E9 still confirms E10')
+
+    def test_network_wide_located_is_the_sum_of_the_published_counts(self):
+        geography = self.make(peers=[])
+        e0 = self.at_epoch(geography, 0, [A_DE, B_US, C_FR])
+        self.assertEqual((e0['miners']['located'], e0['miners']['unknown']), (0, 5), 'never the raw count of 3')
+        e1 = self.at_epoch(geography, 1, [A_DE, B_US])
+        self.assertEqual(e1['countries'], [{'code': 'DE', 'miners': 1, 'nodes': 1}, {'code': 'US', 'miners': 1, 'nodes': 1}])
+        self.assertEqual((e1['miners']['located'], e1['miners']['unknown']), (2, 3))
+        e2 = self.at_epoch(geography, 2, [A_DE, B_US, C_FR])
+        self.assertEqual(by_code(e2, 'miners'), {'DE': 1, 'US': 1, 'FR': 0})
+        self.assertEqual((e2['miners']['located'], e2['miners']['unknown']), (2, 3), 'raw 3, published 2')
+
+    def test_nodes_are_not_delayed_and_sources_show_only_kind_name_and_freshness(self):
+        geography = self.make(peers=[])
+        e0 = self.at_epoch(geography, 0)
+        self.assertEqual((e0['countries'], e0['nodes']), ([], {'observed': 0, 'located': 0, 'unlocated': 0}))
+        self.peers[:] = ['23.0.0.5:4444', '[2a00:1450::1]:30300', '10.0.0.1:30300']
+        e1 = self.at_epoch(geography, 1)
+        self.assertEqual(e1['countries'], [{'code': 'IE', 'miners': 0, 'nodes': 1}, {'code': 'JP', 'miners': 0, 'nodes': 1}])
+        self.assertEqual(e1['nodes'], {'observed': 3, 'located': 2, 'unlocated': 1})
+        self.peers[:] = ['23.0.0.5:4444']
+        e2 = self.at_epoch(geography, 2, [('founder-1', '5.0.0.10', {'miner': None, 'peer_ips': [('45.0.0.1', 'BR')]})])
+        self.assertEqual(by_code(e2, 'nodes'), {'BR': 1, 'DE': 1, 'JP': 1}, "a new node shows at once, a lost one goes at once")
+        self.assertEqual(e2['sources'], [{'kind': 'observer', 'name': 'explorer', 'fresh': True},
+                                         {'kind': 'operator', 'name': 'founder-1', 'fresh': True},
+                                         {'kind': 'operator', 'name': 'founder-2', 'fresh': False},
+                                         {'kind': 'operator', 'name': 'founder-3', 'fresh': False}])
+        for source in e2['sources']:
+            self.assertEqual(list(source), SOURCE_KEYS)
+            self.assertIs(type(source['fresh']), bool)
+
+    def test_start_computes_each_epoch_without_any_request(self):
+        geography = self.make(peers=[])
+        self.addCleanup(geography.stop)
+        good = self.holders.records
+        self.holders.records = [{'id': 'x'}]           # the first computations fail (ValueError): retried
+        self.clock.now = EPOCH0 + 5
+        self.assertEqual(self.send(geography, *A_DE[:2], **A_DE[2]), 204)
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 20
+            while not condition():
+                self.assertLess(time.monotonic(), deadline, 'the epoch ticker did not run')
+                time.sleep(0.002)
+        with patch.object(geo, 'TICK_SECONDS', 0.005):
+            thread = geography.start()
+            self.assertTrue(thread.daemon)
+            wait_for(lambda: self.holders.reads >= 3)
+            self.assertIsNone(geography.published)
+            self.assertTrue(thread.is_alive(), 'a failed computation does not end the ticker')
+            self.holders.records = good
+            wait_for(lambda: geography.published is not None)
+            self.assertEqual(geography.published[0], EPOCH0 // EPOCH)
+            # The next epoch: computed by the ticker alone, with A's report sent again (a reporter sends every few
+            # minutes) so that it is fresh.
+            self.clock.now = EPOCH0 + EPOCH
+            self.assertEqual(self.send(geography, *A_DE[:2], **A_DE[2]), 204)
+            wait_for(lambda: geography.published[0] == EPOCH0 // EPOCH + 1)
+            self.assertEqual(by_code(geography.published[1], 'miners'), {'DE': 1},
+                             'the ticker computed the previous epoch, so the first request finds A confirmed')
+            reads = self.holders.reads
+            answer = geography.answer()
+            self.assertEqual(answer['generatedAt'], EPOCH0 + EPOCH)
+            self.assertEqual(answer['countries'], [{'code': 'DE', 'miners': 1, 'nodes': 1}])
+            self.assertEqual(self.holders.reads, reads, 'the request computed nothing')
+            geography.stop()
+            thread.join(10)
+            self.assertFalse(thread.is_alive(), 'stop() ends the thread')
+
+    def test_a_previous_epoch_sampled_late_confirms_nothing(self):
+        # Epoch 0 is first computed 10 s before its end (the holders index had no snapshot until then), epoch 1 10 s
+        # after its start: two samples 20 s apart must not confirm A, who first reported 15 s before epoch 0 ended.
+        geography = self.make(peers=[])
+        registry = self.holders.records
+        self.holders.records = None
+        self.assertIsNone(self.at_epoch(geography, 0, [A_DE], offset=EPOCH - 15))
+        self.holders.records = registry
+        late = self.at_epoch(geography, 0, [A_DE], offset=EPOCH - 10)
+        self.assertEqual((late['miners']['located'], by_code(late, 'miners')), (0, {'DE': 0}))
+        early = self.at_epoch(geography, 1, [A_DE], offset=10)
+        self.assertEqual((early['miners']['located'], by_code(early, 'miners')), (0, {'DE': 0}),
+                         'a previous epoch sampled 20 s earlier is not a second epoch agreeing')
+        # Epoch 2, sampled a whole epoch after epoch 1: A, still reported, is confirmed.
+        confirmed = self.at_epoch(geography, 2, [A_DE], offset=10)
+        self.assertEqual((confirmed['miners']['located'], by_code(confirmed, 'miners')), (1, {'DE': 1}))
+        # Exactly half an epoch between the samples is enough; one second less is not.
+        for gap, expected in ((EPOCH // 2, 1), (EPOCH // 2 - 1, 0)):
+            g = self.make(peers=[])
+            self.at_epoch(g, 0, [A_DE], offset=EPOCH - (gap - 10))
+            self.assertEqual(self.at_epoch(g, 1, [A_DE], offset=10)['miners']['located'], expected, gap)
+
+    # ---- registry categories (Stage 4 Revision 5 §4.3) ---------------------------------------------------------
+
+    def test_eligible_and_actively_mining_use_accruing_and_the_exact_boundary(self):
+        # Height 1000, theta 360: A is new (no share yet) inside its grace window; B is ACCRUING (bond state 4) with
+        # its share exactly Theta_inact blocks old at the next height (1001 = 641 + 360); C is one block short of it;
+        # D has exited.
+        holders = FakeHolders(records=[record(MINER_A, last_share=0, grace_start=700),
+                                       record(MINER_B, bond_state=4, last_share=641),
+                                       record(MINER_C, last_share=642), record(MINER_D, status=2)])
+        reports = [A_DE, B_US, ('founder-3', '5.0.2.10', {'miner': MINER_D})]
+        _, answer = self.confirmed(self.make(holders=holders, peers=[]), reports)
+        self.assertEqual(answer['countries'], [{'code': 'DE', 'miners': 1, 'nodes': 1}, {'code': 'FR', 'miners': 1, 'nodes': 1},
+                                               {'code': 'US', 'miners': 1, 'nodes': 1}])
+        # Actively mining (on-chain) counts only C: A's grace window is no share, B's is just too old.
+        self.assertEqual(answer['miners'], {'registered': 4, 'eligible': 3, 'sharedRecently': 1, 'exited': 1, 'punished': 0,
+                                            'located': 3, 'unknown': 1, 'thetaInact': 360})
+
+    def test_actively_mining_is_on_chain_evidence_only(self):
+        # sharedRecently is the registry's lastShare alone: a located miner without a recent share is not mining; a
+        # miner no server reports, with a recent share, is.
+        holders = FakeHolders(records=[record(MINER_A, last_share=100), record(MINER_B, last_share=999),
+                                       record(MINER_C, last_share=0, grace_start=999)])
+        _, reported = self.confirmed(self.make(holders=holders, peers=[]), [A_DE, ('founder-2', '9.9.9.9', {'miner': MINER_C})])
+        self.assertEqual((reported['miners']['located'], reported['miners']['eligible'], reported['miners']['sharedRecently']),
+                         (2, 3, 1))
+        silent = self.make(holders=holders, peers=[], credentials=False).answer()['miners']
+        self.assertEqual((silent['located'], silent['sharedRecently']), (0, 1), 'no report: the same on-chain count')
+
+    def test_records_that_are_not_eligible_are_never_actively_mining(self):
+        # Every last share is recent; only A is eligible. D has exited, E is punished (a tomb) and F's bond is not held
+        # (bond state 3): located when reported, never eligible or actively mining.
+        miner_f = '0x' + 'f' * 40
+        holders = FakeHolders(records=[record(MINER_A), record(MINER_D, status=2), record(MINER_E, tomb=1),
+                                       record(miner_f, bond_state=3)])
+        reports = [('founder-1', '5.0.0.10', {'miner': MINER_D}), ('founder-2', '9.9.9.9', {'miner': MINER_E}),
+                   ('founder-3', '5.0.2.10', {'miner': miner_f})]
+        _, answer = self.confirmed(self.make(holders=holders, peers=[]), reports)
+        self.assertEqual(answer['miners'], {'registered': 4, 'eligible': 1, 'sharedRecently': 1, 'exited': 1, 'punished': 1,
+                                            'located': 3, 'unknown': 1, 'thetaInact': 360})
+        self.assertEqual(by_code(answer, 'miners'), {'DE': 1, 'FR': 1, 'US': 1})
+
+    # ---- placement rules (unchanged by D1) -------------------------------------------------------------------------
+
+    def test_servers_that_disagree_on_a_peer_leave_it_unlocated(self):
+        geography = self.make(peers=[])
+        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=None, peer_ips=[('77.7.7.7', 'US')]), 204)
+        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=None, peer_ips=[('77.7.7.7', 'BR')]), 204)
+        answer = geography.answer()
+        self.assertEqual(answer['nodes'], {'observed': 3, 'located': 2, 'unlocated': 1})
+        self.assertEqual(by_code(answer, 'nodes'), {'DE': 1, 'US': 1})   # the two servers; the disputed peer is in neither
+        self.assertInvariants(answer)
+
+    def test_the_gateways_own_lookup_beats_a_reporters_claim(self):
+        geography = self.make(peers=[])
+        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=None), 204)
+        self.assertEqual(self.send(geography, 'founder-2', '9.9.9.9', miner=None, peer_ips=[('5.0.0.10', 'BR')]), 204)
+        answer = geography.answer()
+        self.assertEqual(answer['nodes'], {'observed': 2, 'located': 2, 'unlocated': 0})
+        self.assertEqual(by_code(answer, 'nodes'), {'DE': 1, 'US': 1})
+
+    def test_inputs_of_one_snapshot_are_read_together(self):
+        geography = self.make(holders=Together())
+        _, answer = self.confirmed(geography, [A_DE])
+        self.assertEqual([(c['code'], c['miners']) for c in answer['countries'] if c['miners']], [('DE', 1)])
+        self.assertEqual(self.holders.reads, 2, 'one inputs() read per epoch')
+
     def test_peers_are_never_counted_as_miners(self):
         geography = self.make(peers=OBSERVER_PEERS + ['9.9.9.9:30300', '45.0.0.1:30300'])
-        answer = geography.answer()
-        self.assertEqual(answer['miners']['located'], 0)
-        self.assertEqual(answer['miners']['unknown'], 5)
+        _, answer = self.confirmed(geography, [])
+        self.assertEqual((answer['miners']['located'], answer['miners']['unknown']), (0, 5))
         self.assertEqual(answer['nodes'], {'observed': 7, 'located': 5, 'unlocated': 2})
-        self.assertTrue(all(c['miners']['located'] == 0 for c in answer['countries']))
-        self.assertEqual(answer['unknown'], {'miners': 5, 'blocks': 100})
-        self.assertInvariants(answer)
+        self.assertTrue(all(c['miners'] == 0 for c in answer['countries']))
 
     def test_one_miner_reported_by_two_servers_counts_once(self):
-        geography = self.make()
-        self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A)
-        self.send(geography, 'founder-3', '5.0.0.11', miner=MINER_A.upper().replace('0X', '0x'))
-        answer = geography.answer()
-        self.assertEqual((answer['miners']['located'], answer['miners']['connected']), (1, 1))
-        de = next(c for c in answer['countries'] if c['code'] == 'DE')
-        self.assertEqual((de['miners']['located'], de['blocks'], de['nodes']), (1, 50, 2))
-        self.assertInvariants(answer)
+        reports = [A_DE, ('founder-3', '5.0.0.11', {'miner': MINER_A.upper().replace('0X', '0x')})]
+        _, answer = self.confirmed(self.make(), reports)
+        self.assertEqual(answer['miners']['located'], 1)
+        self.assertEqual(answer['countries'][0], {'code': 'DE', 'miners': 1, 'nodes': 2})
 
     def test_a_miner_two_servers_place_in_different_countries_stays_unknown(self):
-        geography = self.make()
-        self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A)
-        self.send(geography, 'founder-3', '45.0.0.1', miner=MINER_A)
-        answer = geography.answer()
-        self.assertEqual((answer['miners']['located'], answer['miners']['unknown'], answer['miners']['connected']), (0, 5, 1))
-        self.assertEqual(answer['unknown']['blocks'], 100)
-        self.assertEqual({c['code']: c['nodes'] for c in answer['countries']}, {'DE': 1, 'BR': 1, 'IE': 1, 'JP': 1})
-        self.assertInvariants(answer)
+        _, answer = self.confirmed(self.make(), [A_DE, ('founder-3', '45.0.0.1', {'miner': MINER_A})])
+        self.assertEqual((answer['miners']['located'], answer['miners']['unknown']), (0, 5))
+        self.assertEqual(by_code(answer, 'nodes'), {'DE': 1, 'BR': 1, 'IE': 1, 'JP': 1})
+        self.assertEqual(set(by_code(answer, 'miners').values()), {0})
         # A report from an address the database does not locate does not contradict a located one.
-        geography = self.make()
-        self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A)
-        self.send(geography, 'founder-3', '45.0.1.1', miner=MINER_A)
-        self.assertEqual(geography.answer()['miners']['located'], 1)
+        _, answer = self.confirmed(self.make(), [A_DE, ('founder-3', '45.0.1.1', {'miner': MINER_A})])
+        self.assertEqual(answer['miners']['located'], 1)
 
     def test_a_report_naming_no_registry_record_places_no_miner_but_counts_its_node(self):
-        geography = self.make(peers=[])
-        self.send(geography, 'founder-1', '5.0.0.10', miner=NOT_A_RECORD, peer_ips=[('23.0.0.5', 'JP')])
-        answer = geography.answer()
-        self.assertEqual((answer['miners']['located'], answer['miners']['connected']), (0, 0))
+        reports = [('founder-1', '5.0.0.10', {'miner': NOT_A_RECORD, 'peer_ips': [('23.0.0.5', 'JP')]})]
+        _, answer = self.confirmed(self.make(peers=[]), reports)
+        self.assertEqual(answer['miners']['located'], 0)
         self.assertEqual(answer['nodes'], {'observed': 2, 'located': 2, 'unlocated': 0})
-        self.assertInvariants(answer)
 
     def test_stale_reports_and_observer_readings_are_dropped(self):
-        geography = self.scenario()
-        self.clock.now += 180
-        self.assertEqual(geography.answer()['miners']['located'], 2, 'fresh for 180 s')
-        self.clock.now += 1
+        # One-second epochs, so freshness (180 s) can be checked to the second.
+        geography = self.make(epoch_seconds=1)
+        for reporter, source, values in SCENARIO:
+            self.assertEqual(self.send(geography, reporter, source, **values), 204)
+        self.assertEqual(geography.answer()['miners']['located'], 0)
+        self.clock.now = NOW + 1
+        self.assertEqual(geography.answer()['miners']['located'], 2)
+        self.clock.now = NOW + 179
+        self.assertEqual(geography.answer()['miners']['located'], 0, 'NOW + 178 was not computed: no previous epoch')
+        self.clock.now = NOW + 180
         answer = geography.answer()
-        self.assertEqual(answer['miners']['located'], 0)
-        self.assertEqual([s['fresh'] for s in answer['sources']], [True, False, False, False])
-        self.assertEqual(answer['sources'][1]['reportedAt'], NOW)
-        self.assertEqual(answer['nodes'], {'observed': 5, 'located': 3, 'unlocated': 2}, 'only the observer, re-read now')
+        self.assertEqual(answer['miners']['located'], 2, 'fresh for 180 s')
+        self.clock.now = NOW + 181
+        answer = geography.answer()
         self.assertInvariants(answer)
+        self.assertEqual((answer['miners']['located'], answer['countries'][0]['miners']), (0, 0))
+        self.assertEqual([s['fresh'] for s in answer['sources']], [True, False, False, False])
+        self.assertEqual(answer['nodes'], {'observed': 5, 'located': 3, 'unlocated': 2}, 'only the observer')
 
-    def test_the_observer_is_read_at_most_every_10_seconds_and_a_failure_keeps_the_last_reading_while_fresh(self):
+    def test_the_observer_is_read_once_per_epoch_at_most_every_10_seconds_and_a_failure_keeps_the_last_reading(self):
         geography = self.make()
         geography.answer(); geography.answer()
-        self.assertEqual(self.observer_calls, 1)
-        self.clock.now += 10
+        self.clock.now += 1000
+        geography.answer()
+        self.assertEqual(self.observer_calls, 1, 'once per epoch')
+        geography = self.make(epoch_seconds=1)
+        geography.answer()
+        self.clock.now += 1
+        geography.answer()
+        self.assertEqual((self.observer_calls, geography.published[0]), (1, NOW + 1), 'a new epoch, not a new read')
+        self.clock.now = NOW + 10
         geography.answer()
         self.assertEqual(self.observer_calls, 2)
         geography.observer_status_fn = lambda: (_ for _ in ()).throw(OSError('node down'))
-        self.clock.now += 100
+        self.clock.now = NOW + 110
         answer = geography.answer()
         self.assertEqual((answer['nodes']['located'], answer['sources'][0]['fresh']), (3, True))
-        self.clock.now += 81
+        self.clock.now = NOW + 191
         answer = geography.answer()
         self.assertEqual(answer['nodes'], {'observed': 0, 'located': 0, 'unlocated': 0})
-        self.assertEqual(answer['sources'][0], {'kind': 'observer', 'name': 'explorer', 'fresh': False, 'reportedAt': NOW + 10})
+        self.assertEqual(answer['sources'][0], {'kind': 'observer', 'name': 'explorer', 'fresh': False})
         # A node of another network is not read as the observer.
         geography = self.make(status={'chainId': 1, 'genesisHash': NET['genesisHash'], 'peers': OBSERVER_PEERS})
-        self.assertEqual(geography.answer()['sources'][0], {'kind': 'observer', 'name': 'explorer', 'fresh': False, 'reportedAt': None})
+        self.assertEqual(geography.answer()['sources'][0], {'kind': 'observer', 'name': 'explorer', 'fresh': False})
         geography = self.make(status=OSError('down'))
         self.assertEqual(geography.answer()['nodes']['observed'], 0)
 
-    def test_connected_means_a_fresh_report_with_a_head_within_6_blocks_of_the_index_tip(self):
-        for height, connected in ((1000, 1), (994, 1), (1006, 1), (993, 0), (1007, 0)):
-            with self.subTest(height=height):
-                geography = self.make()
-                self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A, height=height)
-                answer = geography.answer()
-                self.assertEqual(answer['miners']['connected'], connected)
-                self.assertEqual(answer['countries'][0]['miners']['connected'], connected)
-        # The tip is the newer of the registry snapshot and the newest indexed block.
-        holders = FakeHolders(height=998)
-        geography = self.make(holders=holders)
-        self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A, height=993)
-        self.assertEqual(geography.answer()['miners']['connected'], 0)
-
-    def test_blocks_and_shares_are_exact_integers(self):
-        window = {'from': 1, 'to': 1000, 'blocks': 8640, 'miners': {MINER_A: 2881, MINER_B: 2879, MINER_C: 1}}
-        geography = self.make(holders=FakeHolders(window=window))
-        self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A)
-        self.send(geography, 'founder-2', '9.9.9.9', miner=MINER_B)
-        answer = geography.answer()
-        shares = {c['code']: (c['blocks'], c['blocksSharePercentE10']) for c in answer['countries'] if c['blocks']}
-        self.assertEqual(shares, {'DE': (2881, str(2881 * 10 ** 12 // 8640)), 'US': (2879, str(2879 * 10 ** 12 // 8640))})
-        self.assertEqual(shares['DE'][1], '333449074074')
-        self.assertEqual(answer['unknown']['blocks'], 8640 - 2881 - 2879)
-        self.assertIsNone(answer['countries'][0]['rewardsWei'], 'no exact rewards: null')
-        self.assertInvariants(answer)
-
     def test_without_a_database_nothing_is_located_and_the_answer_is_still_valid(self):
-        geography = self.scenario(database=None)
-        answer = geography.answer()
+        _, answer = self.confirmed(self.make(database=None), SCENARIO)
         self.assertIsNone(answer['database'])
         self.assertEqual(answer['countries'], [])
-        self.assertEqual(answer['miners']['located'], 0)
-        self.assertEqual(answer['miners']['connected'], 1, 'connected does not need a location')
+        self.assertEqual((answer['miners']['located'], answer['miners']['unknown']), (0, 5))
         self.assertEqual(answer['nodes'], {'observed': 8, 'located': 0, 'unlocated': 8})
-        self.assertEqual(answer['unknown'], {'miners': 5, 'blocks': 100})
-        self.assertInvariants(answer)
 
     def test_without_credentials_only_the_observer_is_shown(self):
         geography = self.make(credentials=False)
         self.assertFalse(geography.reports_enabled)
         self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A), 503)
         answer = geography.answer()
-        self.assertEqual(answer['sources'], [{'kind': 'observer', 'name': 'explorer', 'fresh': True, 'reportedAt': NOW}])
+        self.assertEqual(answer['sources'], [{'kind': 'observer', 'name': 'explorer', 'fresh': True}])
         self.assertEqual(answer['miners']['located'], 0)
         self.assertInvariants(answer)
         self.assertEqual(len(geography.salt), 32)
 
     def test_an_answer_needs_the_holders_index(self):
-        self.assertIsNone(self.make(holders=FakeHolders(records=None)).answer())
-        holders = FakeHolders(); holders.window = None
-        self.assertIsNone(self.make(holders=holders).answer())
+        holders = FakeHolders(records=None)
+        geography = self.make(holders=holders)
+        self.assertIsNone(geography.answer())
+        holders.records = default_records()
+        self.assertIsNotNone(geography.answer(), 'nothing is cached while there is no snapshot')
         self.assertIsNone(geo.Geography(self.db, None, NET, None, None, Clock()).answer())
         bad = [FakeHolders(records=[{'id': 'x'}]), FakeHolders(records=[record(MINER_A), record(MINER_A.upper().replace('0X', '0x'))]),
-               FakeHolders(records=[record(MINER_A, status='1')]),
-               FakeHolders(window={'from': 1, 'to': 2, 'blocks': 1, 'miners': {MINER_A: 2}}),
-               FakeHolders(window={'from': 1, 'to': 2, 'blocks': 1, 'miners': {'5.0.0.1': 1}}),
-               FakeHolders(rewards={MINER_A: -1}), FakeHolders(rewards={MINER_A: '1'})]
+               FakeHolders(records=[record(MINER_A, status='1')]), FakeHolders(records=[record(MINER_A, last_share=True)])]
         for holders in bad:
-            with self.subTest(holders=holders.records[:1] if holders.records else None), self.assertRaises(ValueError):
+            with self.subTest(holders=holders.records[:1]), self.assertRaises(ValueError):
                 self.make(holders=holders).answer()
 
     def test_a_newer_report_replaces_the_reporters_previous_one(self):
         geography = self.make(peers=[])
-        self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A)
+        self.at_epoch(geography, 0, [A_DE])
+        self.clock.now = EPOCH0 + EPOCH + 40
+        self.assertEqual(self.send(geography, *A_DE[:2], **A_DE[2]), 204)
         self.clock.now += 60
-        self.send(geography, 'founder-1', '5.0.0.10', miner=None)
+        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=None), 204)
         answer = geography.answer()
         self.assertEqual((answer['miners']['located'], answer['nodes']['observed']), (0, 1))
-        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A, at=NOW), 409)
+        self.assertEqual(self.send(geography, 'founder-1', '5.0.0.10', miner=MINER_A, at=EPOCH0 + EPOCH + 40), 409)
 
-    def test_the_salt_is_the_credential_salt(self):
+    def test_the_salt_is_the_credential_salt_and_the_epoch_is_checked(self):
         credentials = geo.parse_credentials(CREDENTIAL_RAW)
         self.assertEqual(geo.Geography(None, SALT, NET, FakeHolders(), None, credentials=credentials).salt, SALT)
         with self.assertRaises(ValueError):
@@ -794,21 +988,25 @@ class GeographyTests(DatabaseCase):
             geo.Geography(None, b'short', NET, FakeHolders(), None)
         with self.assertRaises(ValueError):
             geo.Geography(None, None, {'chainId': 0, 'genesisHash': NET['genesisHash']}, FakeHolders(), None)
+        self.assertEqual(geo.Geography(None, None, NET, FakeHolders(), None).epoch_seconds, 1800)
+        for epoch in (0, -1, 86401, 1.5, True, '1800'):
+            with self.subTest(epoch=epoch), self.assertRaises(ValueError):
+                geo.Geography(None, None, NET, FakeHolders(), None, epoch_seconds=epoch)
 
 
-class ActiveRuleCrossCheckTests(unittest.TestCase):
-    """The active and inactive rule (§2) is written twice: in Geography.answer() (pocol_geoip, over any holders index)
-    and in the holders index's published registry flags (pocol_holders, HolderIndex._publish). Both are evaluated here
+class EligibilityCrossCheckTests(unittest.TestCase):
+    """The eligibility rule (§2) is written twice: in Geography (pocol_geoip, over any holders index) and in the
+    holders index's published registry flags (pocol_holders, HolderIndex._publish: `active`). Both are evaluated here
     on one table of boundary records at one snapshot of the real holders index (holders_fakes' in-process v3 node),
-    record by record, and must agree."""
+    record by record, and must agree; actively mining (on-chain) is checked on the same records."""
 
     def test_geography_and_the_holders_index_classify_every_boundary_record_alike(self):
         import pocol_holders as H
         import holders_fakes as HF
-        # theta 5; the registry snapshot is at height 8, so h + 1 = 9 >= max(lastShare, graceStart) + 5 is the test.
-        # Stage 4 PR A2's third column: actively mining (on-chain), h + 1 = 9 < lastShare + 5 with lastShare > 0, for an
-        # active record only (graceStart never counts).
-        cases = {   # record changes, (active, inactive), shared recently
+        # theta 5; the registry snapshot is at height 8, so h + 1 = 9 >= max(lastShare, graceStart) + 5 is the
+        # holders index's inactivity test. Actively mining (on-chain): h + 1 = 9 < lastShare + 5 with lastShare > 0,
+        # for an eligible record only (graceStart never counts).
+        cases = {   # record changes, holders index (active, inactive), shared recently
             'last share exactly at the boundary': ({'lastShare': 4}, (True, True), False),
             'last share one block short': ({'lastShare': 5}, (True, False), True),
             'recent last share': ({'lastShare': 8}, (True, False), True),
@@ -851,17 +1049,14 @@ class ActiveRuleCrossCheckTests(unittest.TestCase):
 
             def registry(self):
                 return {**registry, 'records': [self.record]}
-
-            def winners(self, window):
-                return {'from': 1, 'to': registry['height'], 'blocks': 0, 'miners': {}}
         for name, (_, expected, shared) in cases.items():
             with self.subTest(name):
                 r = next(r for r in registry['records'] if r['id'] == ids[name])
                 miners = geo.Geography(None, None, NET, One(r), None, Clock()).answer()['miners']
                 self.assertEqual(flags[ids[name]], expected, 'the holders index flags')
-                self.assertEqual((bool(miners['active']), bool(miners['inactive'])), expected, 'the miner map')
-                self.assertEqual((miners['active'], miners['inactive']), tuple(map(int, flags[ids[name]])))
-                self.assertEqual((miners['eligible'], bool(miners['sharedRecently'])), (miners['active'], shared), 'actively mining')
+                self.assertEqual(miners['eligible'], int(expected[0]), 'eligible is the holders index active flag')
+                self.assertEqual(miners['sharedRecently'], int(shared), 'actively mining (on-chain)')
+                self.assertNotIn('inactive', miners)
 
 
 if __name__ == '__main__':

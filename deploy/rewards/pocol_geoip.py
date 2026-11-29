@@ -8,8 +8,9 @@
 - public_address / keyed_id: only public unicast addresses are ever looked up; every IP is replaced by
   HMAC-SHA256(network salt, IP bytes)[:24 hex] before anything else keeps it.
 - verify_report: the checks of POST /api/geo-report.php (operator node reports, signed by the reporter's key).
-- Geography: the public answer `pocol-miners-geography-v2`. Reports, peer IPs and keyed ids live in memory only;
-  nothing is written to disk and no IP, keyed id or miner address is ever in the answer.
+- Geography: the public answer `pocol-miners-geography-v3` (the live-map contract of Stage 4 Revision 5 §5.2): one
+  answer per aligned 30-minute epoch, counts only. Reports, peer IPs and keyed ids live in memory only; nothing is
+  written to disk and no IP, keyed id or miner address is ever in the answer.
 
 What a country means (§4, §7): a node's country is the GeoIP country of its public IP. A miner has a country only when
 a fresh signed report of an operator's node names it as that node's own miner (`pocol_status.miner`): the miner is
@@ -24,6 +25,7 @@ protocol message binds a peer IP to a miner, so peers are network nodes, never m
     python3 pocol_geoip.py lookup geoip-country.bin 192.0.2.1
 """
 import argparse
+import copy
 import csv
 import gzip
 import hashlib
@@ -66,13 +68,14 @@ PROVIDER, LICENSE = 'DB-IP Lite', 'CC BY 4.0'
 # ---------------------------------------------------------------------------------------------------------------
 # Report and answer constants (§4, §4.1, §5.3).
 REPORT_SCHEMA = 'pocol-geo-report-v1'
-ANSWER_SCHEMA = 'pocol-miners-geography-v2'
+ANSWER_SCHEMA = 'pocol-miners-geography-v3'
 MAX_REPORT_BYTES = 16384
 MAX_PEERS = 512
 AT_SKEW_SECONDS = 120            # a report's `at` must be within ±120 s of the gateway's clock
 FRESH_SECONDS = 180              # older reports (and observer readings) are dropped
-CONNECTED_BLOCKS = 6             # a reporter's node head within 6 blocks of the index tip
-BLOCKS_WINDOW = 8640             # about 24 h at 10 s blocks
+BLOCKS_WINDOW = 8640             # about 24 h at 10 s blocks (gateway.HolderMapInputs; not in the live map)
+EPOCH_SECONDS = 1800             # the live map's aligned epoch: one answer per 30 minutes (Revision 5 §5.2 item 3)
+TICK_SECONDS = 10                # Geography.start(): how often the epoch's answer is checked for
 MAX_OBSERVED_PEERS = 4096        # bound on the observer node's peer list read
 OBSERVE_SECONDS = 10             # the observer node's pocol_status is read at most this often
 REPORTER_NAME = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?')
@@ -631,9 +634,9 @@ def _report_shape(value, name, state):
 # ---------------------------------------------------------------------------------------------------------------
 # The public answer
 
-def _holders_inputs(registry, window, rewards):
-    """({record id: record}, {record id: blocks won}, {record id: wei} or None) from the holders index's answers,
-    checked so that no malformed value reaches the public answer (ValueError otherwise)."""
+def _registry_records(registry):
+    """{record id: record} from the holders index's registry snapshot, checked so that no malformed value reaches the
+    public answer (ValueError otherwise)."""
     if not isinstance(registry, dict) or not _int(registry.get('height'), 0, 1 << 63) \
             or not isinstance(registry.get('blockHash'), str) or HASH.fullmatch(registry['blockHash'].lower()) is None \
             or not _int(registry.get('thetaInact'), 1, 1 << 32) or not isinstance(registry.get('records'), list):
@@ -645,57 +648,50 @@ def _holders_inputs(registry, window, rewards):
                 or not all(_int(record.get(k), 0, 1 << 64) for k in ('status', 'tomb', 'bondState', 'lastShare', 'graceStart')):
             raise ValueError('A registry record has another shape')
         records[ident.lower()] = record
-    if not isinstance(window, dict) or not all(_int(window.get(k), 0, 1 << 63) for k in ('from', 'to', 'blocks')) \
-            or not isinstance(window.get('miners'), dict):
-        raise ValueError('The holders index block window has another shape')
-    winners = {}
-    for miner, blocks in window['miners'].items():
-        if not isinstance(miner, str) or ADDRESS.fullmatch(miner) is None or not _int(blocks, 0, 1 << 63):
-            raise ValueError('The block window names a winner that is not an address')
-        winners[miner.lower()] = winners.get(miner.lower(), 0) + blocks
-    if sum(winners.values()) > window['blocks']:
-        raise ValueError('The block window credits more blocks than it holds')
-    if rewards is not None:
-        if not isinstance(rewards, dict) or not all(isinstance(k, str) and ADDRESS.fullmatch(k) and type(v) is int and v >= 0
-                                                    for k, v in rewards.items()):
-            raise ValueError('The miner rewards have another shape')
-        rewards = {k.lower(): v for k, v in rewards.items()}
-    return records, winners, rewards
+    return records
 
 
 class Geography:
-    """`pocol-miners-geography-v2` (§5.3) from three inputs:
+    """`pocol-miners-geography-v3`, the live-map contract (Stage 4 Revision 5 §5.2, decision 11), from three inputs:
 
     - holders_index (the gateway's holders index, duck-typed):
         registry() -> None | {"height": int, "blockHash": "0x<64>", "thetaInact": int,
                               "records": [{"id", "status", "tomb", "bondState", "lastShare", "graceStart"}, ...]}
           (every registry record at one snapshot height, §2 definitions);
-        winners(window) -> None | {"from": int, "to": int, "blocks": int, "miners": {"0x<record id>": blocks}}
-          (the block winners, `miner` = record ID, over the last `window` blocks up to the tip);
-        miner_rewards() -> None | {"0x<record id>": wei int}   (optional; None or absent: rewards are not exact)
-        inputs() -> (registry, winners, miner_rewards) of one snapshot (optional; when present, answer() reads the
-          three only through it, so an answer never mixes block heights)
+        inputs() -> (registry, ...) of one snapshot (optional; when present, answer() reads the registry through it).
+      Blocks won and mining rewards are not read: the live map has none (they belong to the daily closed-day
+      statistics with k = 3, a later PR).
     - observer_status_fn() -> the raw pocol_status of the gateway host's node (its `peers` list), or raises;
     - operator reports accepted by report() (verify_report), kept in memory, the newest per reporter.
+
+    The answer, per country, is only the number of located miners and the number of network nodes: no blocks, block
+    share, rewards, eligibility or activity split, and no "connected" (§5.2 items 1-2). Network-wide it has the
+    registry's own categories: registered, eligible (status 1, not punished, bond HELD or ACCRUING), sharedRecently
+    (eligible with a share credited on chain within the last Theta_inact blocks, never from a connection, report,
+    check-in or block win, and not graceStart), exited and punished; located and unknown; and the node counts.
+
+    Epochs (§5.2 item 3): time is cut into aligned epochs of `epoch_seconds` (EPOCH_SECONDS, 30 minutes). The answer of
+    an epoch is computed once, at the first answer() of the epoch (start() makes sure each epoch is computed even
+    without a request), and served to every client until the next epoch; `generatedAt` is the epoch's start, and a
+    source shows only its kind, name and freshness. A country's published miner count is the smaller of its raw count
+    in this epoch and in the previous one: a country appears, or its count rises, only after two consecutive epochs
+    agree, and a decrease is shown at the first epoch that computes it. Only the previous epoch's per-country raw counts
+    are kept, never a per-miner history. Without the previous epoch (the first epoch after a start, an epoch that was
+    not computed, or one first computed less than half an epoch before this one) no miner is published yet. Network-wide `located` is the sum of the published counts and
+    `unknown` the rest of the registered miners, so the totals never show an unconfirmed appearance. Node counts are a
+    separate layer under the former rules: computed at the epoch, without the confirmation (§5.2 item 4).
 
     Without credentials (credentials=None) report() answers 503 and only the observer's peers are shown. Without a
     database nothing is located (database null, every node unlocated, every miner Unknown); reporters' peer countries
     are then not shown either, since the answer names no geolocation source. answer() is None while the holders
-    index has no registry snapshot or no block window (the route then answers 503).
+    index has no registry snapshot (the route then answers 503); nothing is cached then.
 
     `salt` keys the ids. With credentials it must be the credential's salt (None takes it): reporters compute their
     peers' ids with the same salt, so one node seen by several servers has one id. Without credentials None means a
-    random per-process salt (ids never leave memory). Per-country `miners.active` counts every located active record
-    and `miners.inactive` the active ones among them that are inactive (§2: inactive miners are active miners).
+    random per-process salt (ids never leave memory)."""
 
-    Network-wide, `miners.eligible` repeats `miners.active` (status 1, not punished, bond HELD or ACCRUING: the record may
-    mine) and `miners.sharedRecently` counts the eligible records with a share credited on chain within the last
-    Theta_inact blocks (Stage 4 Revision 5 §4.3, "actively mining (on-chain)"). Only the registry's lastShare counts as
-    mining: never a node connection, an operator report, a presence check-in or a block win, and not graceStart (a
-    newly registered record has mined nothing yet). `miners.inactive` keeps the registry's removal rule (graceStart
-    included), so sharedRecently <= active - inactive. Both are network-wide only: no per-country activity is added."""
-
-    def __init__(self, database, salt, network, holders_index, observer_status_fn, clock=time.time, credentials=None):
+    def __init__(self, database, salt, network, holders_index, observer_status_fn, clock=time.time, credentials=None,
+                 epoch_seconds=None):
         self.database = database
         self.credentials = credentials
         if credentials is not None and salt is not None and not hmac.compare_digest(salt, credentials.salt):
@@ -707,6 +703,9 @@ class Geography:
         if not isinstance(salt, bytes) or len(salt) < 16:
             raise ValueError('The geography salt must be at least 16 bytes')
         self.salt = salt
+        self.epoch_seconds = EPOCH_SECONDS if epoch_seconds is None else epoch_seconds
+        if type(self.epoch_seconds) is not int or not 1 <= self.epoch_seconds <= 86400:
+            raise ValueError('The epoch must be 1 to 86400 seconds')
         self.chain_id, self.genesis = network_identity(network)
         self.holders = holders_index
         self.observer_status_fn = observer_status_fn
@@ -717,6 +716,10 @@ class Geography:
         self.reported_at = {}              # reporter -> receivedAt of its newest accepted report
         self.observed = None               # (time, {id: country}, unlocated) of the last good observer reading
         self.observe_attempt = None        # time of the last observer read attempt (throttle)
+        self.epoch_lock = threading.Lock() # one computation per epoch, whatever the request rate
+        self.published = None              # (epoch, answer) of the newest computed epoch
+        self.raw = None                    # (epoch, {country: located miners}, time) of that epoch, before confirmation
+        self.stopping = threading.Event()
 
     @property
     def reports_enabled(self):
@@ -734,6 +737,25 @@ class Geography:
                     self.reports[report['reporter']] = report
                     self.reported_at[report['reporter']] = report['receivedAt']
         return status
+
+    def start(self):
+        """A daemon thread that computes each epoch's answer near the epoch's start, so the two-epoch confirmation
+        has the previous epoch even when nobody opens the map. A failed computation is tried again TICK_SECONDS
+        later; stop() ends the thread."""
+        def tick():
+            while True:
+                try:
+                    self.answer()
+                except Exception:
+                    pass
+                if self.stopping.wait(TICK_SECONDS):
+                    return
+        thread = threading.Thread(target=tick, name='pocol-miner-map-epochs', daemon=True)
+        thread.start()
+        return thread
+
+    def stop(self):
+        self.stopping.set()
 
     def _observe(self, now):
         """(time, {id: country} or None when stale, unlocated) of the newest good reading of the observer node's
@@ -763,33 +785,37 @@ class Geography:
         return observed
 
     def answer(self):
+        """This epoch's answer (a copy), computed at the epoch's first call, or None without a registry snapshot. A
+        clock that goes back keeps the newest computed answer: an epoch is never computed twice."""
         now = self.clock()
+        epoch = int(now // self.epoch_seconds)
+        with self.epoch_lock:
+            if self.published is None or self.published[0] < epoch:
+                computed = self._compute(now, epoch)
+                if computed is None:
+                    return None
+                value, raw = computed
+                self.published, self.raw = (epoch, value), (epoch, raw, now)
+            return copy.deepcopy(self.published[1])
+
+    def _compute(self, now, epoch):
+        """(answer, raw per-country located counts) of `epoch` at `now`, or None without a registry snapshot. Called
+        under epoch_lock."""
         together = getattr(self.holders, 'inputs', None)
         if together is not None:
-            # The registry, the blocks won and the rewards of one snapshot (gateway.HolderMapInputs): one answer
-            # never mixes block heights.
-            registry, window, rewards = together()
+            registry = together()[0]
         else:
             registry = self.holders.registry() if self.holders is not None else None
-            window = self.holders.winners(BLOCKS_WINDOW) if registry else None
-            rewards_fn = getattr(self.holders, 'miner_rewards', None)
-            rewards = rewards_fn() if rewards_fn is not None and registry and window else None
-        if not registry or not window:
+        if not registry:
             return None
-        records, winners, rewards = _holders_inputs(registry, window, rewards)
-        theta = registry['thetaInact']
-        # The index tip: the newer of the registry snapshot and the newest indexed block (a reporter's node head is
-        # compared with it for "connected"); inactivity is evaluated at the registry snapshot's own height.
-        height, tip = registry['height'], max(registry['height'], window['to'])
+        records = _registry_records(registry)
+        theta, height = registry['thetaInact'], registry['height']
 
-        def active(r):
+        def eligible(r):
             return r['status'] == 1 and r['tomb'] == 0 and r['bondState'] in (1, 4)
 
-        def inactive(r):
-            return active(r) and height + 1 >= max(r['lastShare'], r['graceStart']) + theta
-
         def shared_recently(r):
-            return active(r) and r['lastShare'] > 0 and height + 1 < r['lastShare'] + theta
+            return eligible(r) and r['lastShare'] > 0 and height + 1 < r['lastShare'] + theta
 
         with self.lock:
             for name in [n for n, r in self.reports.items() if now - r['receivedAt'] > FRESH_SECONDS]:
@@ -801,7 +827,7 @@ class Geography:
         # Miners: placed only by a fresh report naming a registry record as its node's miner. One miner reported by
         # several servers counts once; reports that place it in different countries leave it Unknown (the gateway
         # cannot tell which is true), and it is located only when every located report agrees.
-        claims, connected = {}, set()
+        claims = {}
         for r in reports:
             miner = r['miner']
             if miner is None or miner not in records:
@@ -809,9 +835,19 @@ class Geography:
             claims.setdefault(miner, set())
             if r['sourceCountry'] is not None and self.database is not None:
                 claims[miner].add(r['sourceCountry'])
-            if abs(r['head'][0] - tip) <= CONNECTED_BLOCKS:
-                connected.add(miner)
-        placed = {m: next(iter(c)) for m, c in claims.items() if len(c) == 1}
+        raw = {}
+        for c in claims.values():
+            if len(c) == 1:
+                code = next(iter(c))
+                raw[code] = raw.get(code, 0) + 1
+        # The two-epoch confirmation (§5.2 item 3): the smaller of this epoch's and the previous epoch's raw count. The
+        # previous epoch counts only when it was sampled at least half an epoch ago, so two samples a few seconds apart
+        # across a boundary (a previous epoch first computed late, e.g. while the holders index had no snapshot yet)
+        # never confirm an appearance.
+        previous = {}
+        if self.raw is not None and self.raw[0] == epoch - 1 and now - self.raw[2] >= self.epoch_seconds / 2:
+            previous = self.raw[1]
+        published = {code: min(n, previous.get(code, 0)) for code, n in raw.items()}
 
         # Nodes: the observer's peers, every reporter's peers and every reporter's own node, by keyed id. The
         # gateway's own lookup (observer peers, reporters' source addresses) decides an id's country; otherwise
@@ -830,63 +866,44 @@ class Geography:
                 claimed.setdefault(ident, set())
                 if country is not None:
                     claimed[ident].add(country)
-        node_country = {}
+        nodes_by_country = {}
+        located_nodes = 0
         for ident in set(own) | set(claimed):
             country = own.get(ident)
             if country is None and ident in claimed and len(claimed[ident]) == 1:
                 country = next(iter(claimed[ident]))
-            node_country[ident] = country if self.database is not None else None
+            if country is not None and self.database is not None:
+                nodes_by_country[country] = nodes_by_country.get(country, 0) + 1
+                located_nodes += 1
+        observed_nodes = len(set(own) | set(claimed)) + unlocated
 
-        countries = {}
-
-        def entry(code):
-            return countries.setdefault(code, {'code': code, 'miners': {'located': 0, 'active': 0, 'inactive': 0, 'connected': 0},
-                                               'nodes': 0, 'blocks': 0, 'rewards': 0})
-
-        for miner, code in placed.items():
-            e = entry(code)
-            e['miners']['located'] += 1
-            e['miners']['active'] += active(records[miner])
-            e['miners']['inactive'] += inactive(records[miner])
-            e['miners']['connected'] += miner in connected
-            e['blocks'] += winners.get(miner, 0)
-            if rewards is not None:
-                e['rewards'] += rewards.get(miner, 0)
-        for code in node_country.values():
-            if code is not None:
-                entry(code)['nodes'] += 1
-        total_blocks = window['blocks']
         rows = []
-        for e in sorted(countries.values(), key=lambda e: (-e['miners']['located'], -e['nodes'], e['code'])):
-            rows.append({'code': e['code'], 'miners': e['miners'], 'nodes': e['nodes'], 'blocks': e['blocks'],
-                         'blocksSharePercentE10': str(e['blocks'] * 10 ** 12 // total_blocks if total_blocks else 0),
-                         'rewardsWei': str(e['rewards']) if rewards is not None else None})
-        located_blocks = sum(e['blocks'] for e in countries.values())
-        located_nodes = sum(1 for c in node_country.values() if c is not None)
-        sources = [{'kind': 'observer', 'name': 'explorer',
-                    'fresh': observed is not None and observed[1] is not None,
-                    'reportedAt': int(observed[0]) if observed is not None else None}]
+        for code in set(published) | set(nodes_by_country):
+            miners, nodes = published.get(code, 0), nodes_by_country.get(code, 0)
+            if miners or nodes:
+                rows.append({'code': code, 'miners': miners, 'nodes': nodes})
+        rows.sort(key=lambda e: (-e['miners'], -e['nodes'], e['code']))
+        located = sum(published.values())
+        sources = [{'kind': 'observer', 'name': 'explorer', 'fresh': observed is not None and observed[1] is not None}]
         names = set(self.credentials.reporters) if self.credentials is not None else set()
         fresh = {r['reporter'] for r in reports}
         for name in sorted(names | set(reported_at)):
-            sources.append({'kind': 'operator', 'name': name, 'fresh': name in fresh, 'reportedAt': reported_at.get(name)})
+            sources.append({'kind': 'operator', 'name': name, 'fresh': name in fresh})
         values = list(records.values())
-        return {
-            'schema': ANSWER_SCHEMA, 'chainId': self.chain_id, 'genesisHash': self.genesis, 'generatedAt': int(now),
+        value = {
+            'schema': ANSWER_SCHEMA, 'chainId': self.chain_id, 'genesisHash': self.genesis,
+            'generatedAt': epoch * self.epoch_seconds, 'epochSeconds': self.epoch_seconds,
             'height': height, 'blockHash': registry['blockHash'].lower(),
             'database': self.database.descriptor() if self.database is not None else None,
-            'miners': {'registered': len(values), 'active': sum(map(active, values)), 'inactive': sum(map(inactive, values)),
-                       'eligible': sum(map(active, values)), 'sharedRecently': sum(map(shared_recently, values)),
+            'miners': {'registered': len(values), 'eligible': sum(map(eligible, values)),
+                       'sharedRecently': sum(map(shared_recently, values)),
                        'exited': sum(1 for r in values if r['status'] == 2), 'punished': sum(1 for r in values if r['tomb'] != 0),
-                       'located': len(placed), 'unknown': len(values) - len(placed), 'connected': len(connected),
-                       'thetaInact': theta},
-            'nodes': {'observed': len(node_country) + unlocated, 'located': located_nodes,
-                      'unlocated': len(node_country) - located_nodes + unlocated},
+                       'located': located, 'unknown': len(values) - located, 'thetaInact': theta},
+            'nodes': {'observed': observed_nodes, 'located': located_nodes, 'unlocated': observed_nodes - located_nodes},
             'sources': sources,
-            'blocksWindow': {'from': window['from'], 'to': window['to'], 'blocks': total_blocks},
             'countries': rows,
-            'unknown': {'miners': len(values) - len(placed), 'blocks': total_blocks - located_blocks},
         }
+        return value, raw
 
 
 # ---------------------------------------------------------------------------------------------------------------

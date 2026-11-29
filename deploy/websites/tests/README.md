@@ -76,15 +76,18 @@ countries}` from the bundle's own identity constants (`Ae`, `je`, so no identity
 Earth shapes. The views are a hand-written module, `assets/pocol-insights.js` and `.css` (index.html loads them with
 `?v=` content versions that `site_identity.py` keeps; both are in the S1 include list). It validates every answer of
 `/api/holders.php`, `/api/holders-stats.php` and `/api/miner-geography.php` (schema, the bundle's chain identity, shapes,
-integer strings, the supply identities, exact shares) before showing any of it, formats amounts from BigInt and
+integer strings, the supply identities, exact shares; for the map, `pocol-miners-geography-v3`'s exact keys, its time
+aligned to its epoch, counts that add up and the country order, so a v2 answer shows nothing) before showing any of it, formats amounts from BigInt and
 percentages from integer ratios, and is English or Arabic (RTL, Western digits, `localStorage`
 `pocol-explorer-language`) for these views only. `explorer_insights.test.mjs` replays the edits and tests the module's
-pure functions (validators with each broken field, clustering, zoom bounds, rings, choropleth ranges, text parity).
+pure functions (validators with each broken field, clustering, zoom bounds, markers with no eligibility split,
+choropleth ranges, text parity).
 `explorer_insights_browser.mjs` serves the snapshot with the gateway's CSP and contract-shaped fixtures: paging pinned to
 the snapshot, the order, type, search and size controls, copy, the account dialog, "Newer data available", the 409
 reset, a 429 retry, a refused answer, the completeness notice, the history empty state, Arabic and its persistence, the
 map's shapes, choropleth, clustering and its split on zoom, the country panel, layers, the country table with Unknown,
-the sources and limits, the Overview card, and no horizontal scroll at 360, 768, 1024 and 1440 px.
+the sources and limits, the epoch facts (updated every 30 minutes, next update), no block, reward, connected or
+report-time text in the map view (English and Arabic), a v2 answer refused, the Overview card, and no horizontal scroll at 360, 768, 1024 and 1440 px.
 `explorer_w7_browser.mjs` scenarios 3 and 7 and the smoke now check the new map in place of the old notice.
 The two chart colours, `#1aa9e4` and the explorer's inactive grey `#8298aa`, fail the dataviz palette check
 (normal-vision ΔE 10.6 < 15; the grey is below the chroma floor; CVD ΔE 8.7 passes), so they never carry meaning
@@ -117,7 +120,9 @@ checks `privacy.html` against `privacy.js` (English static text, Arabic for ever
 link on every page) and each statement of the policy against the code it describes; since 2026-11-25 that includes the
 Miners map item (`test_the_miner_map_geoip_statement_is_what_the_code_does`: only public addresses are looked up, in a
 local file, each replaced by its keyed id, the report's source after its signature, no write but the database build,
-no network import in `pocol_geoip.py`, an exact-key public answer, the DB-IP attribution in both languages). `explorer_insights_browser.mjs` checks the map's
+no network import in `pocol_geoip.py`, an exact-key public answer, the DB-IP attribution in both languages; since
+2026-11-29, the live-map contract `pocol-miners-geography-v3`: per country only located miners and nodes, a country
+shown even with one miner, 30-minute epochs and the two-epoch confirmation, in both languages). `explorer_insights_browser.mjs` checks the map's
 attribution in English and Arabic and on the Overview card: DB-IP's wording linked to db-ip.com, CC BY 4.0 linked to the
 licence, the conversion notice, and only Natural Earth without a database. `browser_security.mjs` renders the
 policy in both languages at 390 px. `api_security.php` counts HELD (1) and ACCRUING (4) members as eligible miners. Its reward vectors each balance (paid,
@@ -262,13 +267,14 @@ the miner map with a GeoIP database built from the synthetic `deploy/rewards/tes
 as a miner ID holding its bond; `/api/holders-stats.php` answers the same snapshot with the holder count, a sum of
 Total equal to the balances less the protocol burns, and the devnet's genesis difference (its `--accounts` and the
 founders' bonds are not the Mainnet profile's 10^24 wei per founder) published exactly as `unlocatedWei` with
-`complete: false`; `/api/miner-geography.php` counts every registered miner as Unknown with the observer as its only
-source; `POST /api/geo-report.php` is 503 and a holders size of 7 is 400. In the page, the Holders tab lists every
+`complete: false`; `/api/miner-geography.php` (`pocol-miners-geography-v3`, one answer per aligned 30-minute epoch, so
+its registry snapshot may predate the newcomer's registration) counts every registered miner of its snapshot as Unknown
+with the observer as its only source (kind, name and freshness) and no per-country block, reward or activity figure; `POST /api/geo-report.php` is 503 and a holders size of 7 is 400. In the page, the Holders tab lists every
 holder of the index (ranks, the newcomer as a Miner) with its statistics, the Miner map tab draws the map with the
 registry's count, the Unknown row and the DB-IP attribution and none of the old one-node notice, and the Overview's map
-card gives the same counts; the Holders tab joins the 390 and 1366 px scroll checks. Operator reports, the holders
-supply identity on a devnet's true genesis supply, rewards and reorganizations are checked in
-`deploy/explorer/e2e_explorer_devnet.py`. A failed run keeps its work directory's logs and inputs (`explorer-gateway.log`,
+card gives the same counts; the Holders tab joins the 390 and 1366 px scroll checks. Operator reports (with the
+live map's two-epoch confirmation, on shortened epochs in that test's gateway only), the holders supply identity on a
+devnet's true genesis supply, rewards and reorganizations are checked in `deploy/explorer/e2e_explorer_devnet.py`. A failed run keeps its work directory's logs and inputs (`explorer-gateway.log`,
 `caddy.log`, the `Caddyfile`, the devnet's node logs) in `$POCOL_E2E_KEEP` (CI: `evidence/kept`, uploaded) or
 `prototypes/pocol-extension/tests/failures/`.
 

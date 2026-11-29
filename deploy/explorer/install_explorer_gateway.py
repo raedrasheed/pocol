@@ -330,8 +330,8 @@ def tls(method, path, payload=None, headers=None):
 
 def verify_https(network, files, studio_route, faucet_route=False):
     """The public routes: every static file byte for byte with the explorer's headers, /api/health.php PASS,
-    /api/rpc.php and /rpc naming the network, /health, /api/holders.php and /api/miner-geography.php (their data or
-    their 503), hidden and server paths 404, and the Studio route and the faucet route (/faucet/status naming the
+    /api/rpc.php and /rpc naming the network, /health, /api/holders.php (pocol-holders-v1) and /api/miner-geography.php
+    (pocol-miners-geography-v3) (their data or their 503), hidden and server paths 404, and the Studio route and the faucet route (/faucet/status naming the
     network's chain ID; never a claim) if present."""
     for name, raw in sorted(files.items()):
         status, response, body = tls('GET', '/' + name)
@@ -358,8 +358,9 @@ def verify_https(network, files, studio_route, faucet_route=False):
         raise RuntimeError('HTTPS /health verification failed')
     # The holders and miner map reads answer through the gateway with the explorer headers: their data for this network,
     # or (while the holders index has no snapshot yet: right after a first install it indexes from genesis) the
-    # route's JSON 503.
-    for path, schema in (('/api/holders.php', 'pocol-holders-v1'), ('/api/miner-geography.php', 'pocol-miners-geography-v2')):
+    # route's JSON 503. The miner map is the live-map contract pocol-miners-geography-v3 (Stage 4 Revision 5 §5.2):
+    # the gateway and this explorer page ship together, so an older gateway's v2 answer fails the install.
+    for path, schema in (('/api/holders.php', 'pocol-holders-v1'), ('/api/miner-geography.php', 'pocol-miners-geography-v3')):
         status, response, body = tls('GET', path)
         value = json.loads(body) if status in (200, 503) else None
         data = value.get('data') if status == 200 and isinstance(value, dict) else None
@@ -593,7 +594,8 @@ def main(argv=None):
     try: removed = prune_sites(keep)
     except OSError as exc: removed = ['(not pruned: ' + str(exc) + ')']
     print(f'INSTALLED: explorer gateway on 127.0.0.1:{PORT} and the explorer site site-{ident} at https://{explorer_site.HOST}')
-    print('PASS: every static file, /api/rpc.php, /api/health.php, /api/holders.php, /api/miner-geography.php, /rpc and /health '
+    print('PASS: every static file, /api/rpc.php, /api/health.php, /api/holders.php, /api/miner-geography.php '
+          '(pocol-miners-geography-v3), /rpc and /health '
           'over HTTPS with trusted certificates' + (', and the Studio route' if studio_route else '')
           + (', and the faucet route' if faucet_route else '') + '.')
     print(f'Miner map: {geo}.')

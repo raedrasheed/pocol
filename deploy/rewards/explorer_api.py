@@ -112,15 +112,14 @@ STATS_KEYS = frozenset({'schema', 'chainId', 'genesisHash', 'snapshot', 'index',
                         'concentration', 'distribution', 'history', 'rewards'})
 SUPPLY_KEYS = ('genesisWei', 'issuedWei', 'mintedWei', 'baseFeeBurnedWei', 'protocolBurnedWei', 'totalBurnedWei',
                'currentSupplyWei', 'circulatingWei', 'availableWei', 'bondedWei', 'systemWei', 'pendingRewardsWei')
-GEOGRAPHY_V2_KEYS = frozenset({'schema', 'chainId', 'genesisHash', 'generatedAt', 'height', 'blockHash', 'database',
-                               'miners', 'nodes', 'sources', 'blocksWindow', 'countries', 'unknown'})
-MAP_MINER_KEYS = frozenset({'registered', 'active', 'inactive', 'exited', 'punished', 'located', 'unknown', 'connected',
+# The live-map contract (Stage 4 Revision 5 §5.2, PR D1): per country only the located miners and the network nodes; no
+# blocks, block share, rewards, activity split or "connected"; one answer per aligned epoch; sources by kind, name and
+# freshness only.
+GEOGRAPHY_V3_KEYS = frozenset({'schema', 'chainId', 'genesisHash', 'generatedAt', 'epochSeconds', 'height', 'blockHash',
+                               'database', 'miners', 'nodes', 'sources', 'countries'})
+MAP_MINER_KEYS = frozenset({'registered', 'eligible', 'sharedRecently', 'exited', 'punished', 'located', 'unknown',
                             'thetaInact'})
-# Stage 4 PR A2: the network-wide activity categories a gateway adds (eligible = active; sharedRecently = eligible with a
-# share credited within Theta_inact blocks). Accepted with or without them, so the explorer and the gateway can be
-# updated in either order.
-MAP_ACTIVITY_KEYS = frozenset({'eligible', 'sharedRecently'})
-COUNTRY_KEYS = frozenset({'code', 'miners', 'nodes', 'blocks', 'blocksSharePercentE10', 'rewardsWei'})
+COUNTRY_KEYS = frozenset({'code', 'miners', 'nodes'})
 
 
 def valid_origin(origin):
@@ -493,42 +492,44 @@ def holders_stats(value, network):
 
 
 def miner_geography(value, network):
-    """miner-geography.php: the miner map (pocol-miners-geography-v2) of this network, or None. Every key is the
-    contract's and every value a count, a flag, a country code, a decimal, a block hash or a reporter name, so no IP
-    address, keyed id or miner address can be in the public answer."""
-    if not _identity(value, 'pocol-miners-geography-v2', network) or set(value) != GEOGRAPHY_V2_KEYS:
+    """miner-geography.php: the live miner map (pocol-miners-geography-v3) of this network, or None. Every key is the
+    contract's and every value a count, a flag, a country code, a block hash or a reporter name, so no IP address,
+    keyed id or miner address can be in the public answer, and no per-country block, reward or activity figure either.
+    The counts must add up (located + unknown = registered, the countries' miners and nodes = the totals), and the
+    answer's time must be the start of its epoch."""
+    if not _identity(value, 'pocol-miners-geography-v3', network) or set(value) != GEOGRAPHY_V3_KEYS:
         return None
-    if not _n(value['generatedAt']) or not _n(value['height']) or not isinstance(value['blockHash'], str) \
-            or _LOWER_HASH.fullmatch(value['blockHash']) is None:
+    epoch = value['epochSeconds']
+    if not _n(epoch) or not 1 <= epoch <= 86400 or not _n(value['generatedAt']) or value['generatedAt'] % epoch \
+            or not _n(value['height']) or not isinstance(value['blockHash'], str) or _LOWER_HASH.fullmatch(value['blockHash']) is None:
         return None
     database = value['database']
     if database is not None and (not _keys(database, ('provider', 'release', 'license'))
                                  or not all(isinstance(database[k], str) and len(database[k]) <= 64 for k in database)):
         return None
     miners = value['miners']
-    if not (_keys(miners, MAP_MINER_KEYS) or _keys(miners, MAP_MINER_KEYS | MAP_ACTIVITY_KEYS)) or not all(_n(x) for x in miners.values()):
+    if not _keys(miners, MAP_MINER_KEYS) or not all(_n(x) for x in miners.values()) or miners['thetaInact'] < 1:
         return None
-    if 'eligible' in miners and (miners['eligible'] != miners['active'] or miners['inactive'] > miners['active']
-                                 or miners['sharedRecently'] > miners['active'] - miners['inactive']):
+    if miners['located'] + miners['unknown'] != miners['registered'] or miners['sharedRecently'] > miners['eligible'] \
+            or miners['eligible'] > miners['registered'] or miners['exited'] > miners['registered'] \
+            or miners['punished'] > miners['registered']:
         return None
-    if not _keys(value['nodes'], ('observed', 'located', 'unlocated')) or not all(_n(x) for x in value['nodes'].values()):
+    nodes = value['nodes']
+    if not _keys(nodes, ('observed', 'located', 'unlocated')) or not all(_n(x) for x in nodes.values()) \
+            or nodes['located'] + nodes['unlocated'] != nodes['observed']:
         return None
     sources = value['sources']
     if not isinstance(sources, list) or len(sources) > 64 or not all(
-            _keys(s, ('kind', 'name', 'fresh', 'reportedAt')) and s['kind'] in ('observer', 'operator')
-            and isinstance(s['name'], str) and _REPORTER.fullmatch(s['name']) and type(s['fresh']) is bool
-            and _n_or_null(s['reportedAt']) for s in sources):
-        return None
-    if not _keys(value['blocksWindow'], ('from', 'to', 'blocks')) or not all(_n(x) for x in value['blocksWindow'].values()):
+            _keys(s, ('kind', 'name', 'fresh')) and s['kind'] in ('observer', 'operator')
+            and isinstance(s['name'], str) and _REPORTER.fullmatch(s['name']) and type(s['fresh']) is bool for s in sources):
         return None
     countries = value['countries']
     if not isinstance(countries, list) or len(countries) > 512 or not all(
             _keys(c, COUNTRY_KEYS) and isinstance(c['code'], str) and re.fullmatch(r'[A-Z]{2}', c['code'])
-            and _keys(c['miners'], ('located', 'active', 'inactive', 'connected')) and all(_n(x) for x in c['miners'].values())
-            and _n(c['nodes']) and _n(c['blocks']) and _wei(c['blocksSharePercentE10'])
-            and (c['rewardsWei'] is None or _wei(c['rewardsWei'])) for c in countries):
+            and _n(c['miners']) and _n(c['nodes']) and c['miners'] + c['nodes'] > 0 for c in countries):
         return None
-    if not _keys(value['unknown'], ('miners', 'blocks')) or not all(_n(x) for x in value['unknown'].values()):
+    if len({c['code'] for c in countries}) != len(countries) or sum(c['miners'] for c in countries) != miners['located'] \
+            or sum(c['nodes'] for c in countries) != nodes['located']:
         return None
     return value
 

@@ -5,15 +5,17 @@ and the miner map (pocol_geoip.py: a GeoIP database built from the synthetic tes
 throwaway geo-reporters credential made for this run), transactions of every kind, the Transactions page newest first
 against the canonical chain, search, a pinned snapshot, a gateway restart, the Holders pages and statistics against
 the node's own state, an operator node report (pocol_geo_reporter.py's node read and report on node a) placing node
-a's miner, and a reorganization of the observer's chain (a partitioned devnet whose isolated branch loses): the
-transaction and holder pages pinned to the lost branch answer 409 reset and both indexes converge to the healed chain.
+a's miner on the live map (pocol-miners-geography-v3: one answer per epoch, an appearance confirmed by two consecutive
+epochs, counts only), and a reorganization of the observer's chain (a partitioned devnet whose isolated branch loses):
+the transaction and holder pages pinned to the lost branch answer 409 reset and both indexes converge to the healed
+chain.
 
     POCOLD=/path/to/pocold python3 -B deploy/explorer/e2e_explorer_devnet.py [WORK]
 
 devnet.py's fixed ports (30300-30302, 8540-8542) must be free; the observer's RPC and the gateway take free loopback
 ports. Local only, throwaway devnet accounts (pocol-sign --account, never a funded key), no request leaves loopback.
 
-Two devnet differences from Mainnet, both handled here and not in the products:
+Three devnet differences from Mainnet, all handled here and not in the products:
 - Genesis supply. The holders index's rule is the profile's (pocol_holders: |M_0List| x 10^24 wei, every founder's
   allocation plus its bond); a devnet (`pocold init-devnet`) also funds its --accounts and gives miners only their bond.
   The gateway is therefore started through GATEWAY_LAUNCH, which runs gateway.py's own main() with HolderIndex's
@@ -24,6 +26,10 @@ Two devnet differences from Mainnet, both handled here and not in the products:
   takes the client address from the last X-Forwarded-For hop of a loopback peer (gateway.client_address); this test,
   a loopback client, sends the report with an X-Forwarded-For naming an address the synthetic CSV places in FR, the way
   Caddy would forward a reporting server's public address. No product code has a test-only path for this.
+- Live-map epochs. The map's epoch is 30 minutes (pocol_geoip.EPOCH_SECONDS) and a miner appears only once two
+  consecutive epochs agree, so a run would wait an hour. GATEWAY_LAUNCH sets pocol_geoip.EPOCH_SECONDS to
+  MAP_EPOCH_SECONDS and pocol_geoip.TICK_SECONDS to 1 in this test's gateway process before gateway.py's main()
+  builds the map; the installed unit runs gateway.py directly and keeps the 30-minute epochs.
 
 Prints PASS/FAIL lines and a JSON summary; exit status 1 on any failure."""
 import contextlib
@@ -65,12 +71,22 @@ SYSTEM_ACCOUNTS = [REGISTRY, ESCROW, '0x0000000000000000000000000000000000c0c003
 REPORT_SOURCE, REPORT_COUNTRY = '5.0.2.7', 'FR'
 TEST_RELEASE = '2000-01'          # a release month no DB-IP file has: the database is the synthetic CSV
 HOLDERS_RESET = {'error': 'The holder snapshot changed. Refreshing.', 'reset': True}
-# gateway.py's main() with HolderIndex's genesis_wei (the devnet's genesis supply) as its default; argv: the rewards
-# folder, the genesis supply in wei, gateway.py and its arguments.
+# The live map's epoch in this test's gateway (test only; Mainnet's is pocol_geoip.EPOCH_SECONDS, 30 minutes). The
+# report below is fresh for pocol_geoip.FRESH_SECONDS (180 s), several such epochs.
+MAP_EPOCH_SECONDS = 20
+# The live-map contract (pocol-miners-geography-v3): its keys, and the v2 keys that must never reappear on the map.
+MAP_KEYS = {'schema', 'chainId', 'genesisHash', 'generatedAt', 'epochSeconds', 'height', 'blockHash', 'database', 'miners',
+            'nodes', 'sources', 'countries'}
+MAP_MINER_KEYS = {'registered', 'eligible', 'sharedRecently', 'exited', 'punished', 'located', 'unknown', 'thetaInact'}
+MAP_REMOVED = {'blocks', 'blocksSharePercentE10', 'rewardsWei', 'connected', 'active', 'inactive', 'blocksWindow', 'reportedAt'}
+# gateway.py's main() with HolderIndex's genesis_wei (the devnet's genesis supply) as its default and the live map's
+# epoch MAP_EPOCH_SECONDS (checked each second); argv: the rewards folder, the genesis supply in wei, gateway.py and its
+# arguments. Geography reads EPOCH_SECONDS when main() builds it and TICK_SECONDS in its epoch thread.
 GATEWAY_LAUNCH = '\n'.join([
     'import runpy, sys',
     'sys.path.insert(0, sys.argv[1])',
-    'import pocol_holders',
+    'import pocol_geoip, pocol_holders',
+    f'pocol_geoip.EPOCH_SECONDS, pocol_geoip.TICK_SECONDS = {MAP_EPOCH_SECONDS}, 1',
     'genesis_wei, _init = int(sys.argv[2]), pocol_holders.HolderIndex.__init__',
     'def init(self, *args, **options):',
     '    options.setdefault("genesis_wei", genesis_wei)',
@@ -141,6 +157,31 @@ def get(path):
                 time.sleep(1)
                 continue
             return status, value
+
+
+def map_read():
+    """GET /api/miner-geography.php: (the raw answer, its data); a busy answer (429, or 503 while the budget is spent)
+    is retried after a second, up to 20 times; any other error raises."""
+    for attempt in range(20):
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{GW}/api/miner-geography.php', timeout=15) as r:
+                raw = r.read().decode()
+            return raw, json.loads(raw)['data']
+        except urllib.error.HTTPError as e:
+            e.read()
+            if e.code in (429, 503) and attempt < 19:
+                time.sleep(1)
+                continue
+            raise
+
+
+def keys_of(value):
+    """Every object key anywhere in a JSON value."""
+    if isinstance(value, dict):
+        return set(value).union(*(keys_of(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(*(keys_of(v) for v in value))
+    return set()
 
 
 def post_report(body, headers):
@@ -576,40 +617,66 @@ def main():
             db.close()
         sent_from = {'X-PoCol-Reporter': 'founder-1', 'X-PoCol-Signature': signature, 'X-Forwarded-For': REPORT_SOURCE}
         forged = {**sent_from, 'X-PoCol-Signature': hmac.new(b'\1' * 32, body, hashlib.sha256).hexdigest()}
+        posted_epoch = int(time.time() // MAP_EPOCH_SECONDS)
         answers = {'bad signature': post_report(body, forged), 'with Origin': post_report(body, {**sent_from, 'Origin': 'http://127.0.0.1:8661'}),
                    'accepted': post_report(body, sent_from), 'replayed': post_report(body, sent_from)}
         ok('/api/geo-report.php: a bad signature is 401, an Origin header 400, the signed report 204, the same report again 409',
            answers == {'bad signature': 401, 'with Origin': 400, 'accepted': 204, 'replayed': 409}, json.dumps(answers))
-        report_head = json.loads(body)['head']['height']
+        # The two-epoch confirmation (Stage 4 Revision 5 §5.2 item 3). The epoch the report arrived in computed its
+        # answer either before the report (the miner is not in it) or after it as the first epoch that has it (the
+        # previous epoch's count is 0): its answer never places node a's miner. Measured when that epoch is the one read.
+        _, early = map_read()
+        same_epoch = early['generatedAt'] == posted_epoch * MAP_EPOCH_SECONDS
+        ok('the live map does not place node a\'s miner in the epoch its report arrived in (an appearance needs two consecutive epochs)',
+           not same_epoch or (early['miners']['located'] == 0 and all(c['miners'] == 0 for c in early['countries'])),
+           json.dumps({'generatedAt': early['generatedAt'], 'miners': early['miners'], 'countries': early['countries']})
+           + ('' if same_epoch else ' (not measured: an epoch boundary fell between the report and the read)'))
 
         def located():
-            # One answer and the observer's chain up to its window's last block, read again when the block at the
-            # answer's height is no longer canonical (a tip reorganization between the two reads). "Connected" is
-            # measured against the index tip, which can trail node a's head under load: the answer is read again
-            # until the index tip is within pocol_geoip.CONNECTED_BLOCKS of the report's head (the report is sent
-            # once here, while an operator's reporter sends a new one every interval).
-            with urllib.request.urlopen(f'http://127.0.0.1:{GW}/api/miner-geography.php', timeout=15) as r:
-                raw = r.read().decode()
-            value = json.loads(raw)['data']
-            chain_blocks = chain_to(OBS_RPC, value['blocksWindow']['to'])
-            return (value['miners']['located'] == 1 and value['height'] == value['blocksWindow']['to']
-                    and abs(report_head - value['height']) <= pocol_geoip.CONNECTED_BLOCKS
-                    and chain_blocks[value['height']]['hash'].lower() == value['blockHash'] and (value, raw, chain_blocks))
-        geo, raw_map, blocks = wait(located, 60, 'the miner map places node a\'s miner, its index tip within 6 blocks of the report\'s head')
-        window = blocks[max(1, geo['blocksWindow']['from']):]
-        a_blocks = sum(1 for b in window if b['miner'].lower() == a_id)
-        fr = geo['countries'][0] if geo['countries'] else {}
-        ok('/api/miner-geography.php: 3 registered, node a\'s miner located in FR from its report\'s source address, 2 Unknown, connected, its blocks of the window',
-           geo['schema'] == 'pocol-miners-geography-v2' and geo['chainId'] == chain and geo['genesisHash'] == genesis
+            # One epoch's answer once it places node a's miner, read twice in that epoch, with the registry read
+            # right after. Read again in a later epoch when the block at the answer's height is no longer canonical (a
+            # tip reorganization) or when an epoch boundary fell between the two reads. The report is sent once here
+            # (an operator's reporter sends a new one every interval): it stays fresh for FRESH_SECONDS, several epochs.
+            raw, value = map_read()
+            if value['miners']['located'] != 1:
+                return None
+            if rpc(OBS_RPC, 'eth_getBlockByNumber', [hex(value['height']), False])['hash'].lower() != value['blockHash']:
+                return None
+            again, second = map_read()
+            if second['generatedAt'] != value['generatedAt']:
+                return None
+            return value, raw, again, {r['id'].lower(): r for r in rpc(OBS_RPC, 'pocol_getMiners')}
+        geo, raw_map, raw_again, registry = wait(located, 7 * MAP_EPOCH_SECONDS,
+                                                 'the live map places node a\'s miner once two consecutive epochs agree')
+        ok('/api/miner-geography.php (pocol-miners-geography-v3): 3 registered, node a\'s miner located in FR from its report\'s source address, 2 Unknown; the FR row is only its counts',
+           geo['schema'] == 'pocol-miners-geography-v3' and geo['chainId'] == chain and geo['genesisHash'] == genesis
+           and set(geo) == MAP_KEYS and set(geo['miners']) == MAP_MINER_KEYS
            and geo['miners']['registered'] == 3 and geo['miners']['located'] == 1 and geo['miners']['unknown'] == 2
-           and geo['miners']['connected'] == 1 and fr.get('code') == REPORT_COUNTRY and fr['miners']['located'] == 1
-           and fr['miners']['active'] == 1 and fr['blocks'] == a_blocks and geo['blocksWindow']['blocks'] == len(window)
-           and geo['unknown'] == {'miners': 2, 'blocks': len(window) - a_blocks}
-           and int(fr['blocksSharePercentE10']) == a_blocks * 10 ** 12 // len(window), json.dumps(geo)[:400])
-        ok('the miner map names its sources (the observer, founder-1 fresh) and the test database; its node counts include the reporter\'s own node in FR',
+           and geo['countries'] == [{'code': REPORT_COUNTRY, 'miners': 1, 'nodes': 1}], json.dumps(geo)[:400])
+        # eligible: status 1, not punished, bond HELD or ACCRUING; sharedRecently: eligible with a share credited
+        # within the last thetaInact blocks of the answer's height. The registry is read at the head, after the
+        # answer: lastShare only grows, and every devnet miner keeps mining, so the counts are the same.
+        eligible = [r for r in registry.values() if r['status'] == 1 and not r['tomb'] and r['bondState'] in (1, 4)]
+        shared = sum(1 for r in eligible if r['lastShare'] > 0 and geo['height'] + 1 < r['lastShare'] + geo['miners']['thetaInact'])
+        ok('the live map\'s eligible, sharedRecently, exited and punished are the registry\'s',
+           sorted(registry) == sorted(m['id'] for m in miners) and geo['miners']['eligible'] == len(eligible)
+           and geo['miners']['sharedRecently'] == shared <= len(eligible)
+           and geo['miners']['exited'] == sum(1 for r in registry.values() if r['status'] == 2)
+           and geo['miners']['punished'] == sum(1 for r in registry.values() if r['tomb']),
+           json.dumps({'miners': geo['miners'], 'eligible': len(eligible), 'sharedRecently': shared}))
+        ok(f'one live-map answer per epoch: generatedAt is the start of a {MAP_EPOCH_SECONDS}-second epoch and two reads in it are byte-identical',
+           geo['epochSeconds'] == MAP_EPOCH_SECONDS and geo['generatedAt'] % MAP_EPOCH_SECONDS == 0
+           and geo['generatedAt'] <= time.time() and raw_map == raw_again,
+           json.dumps({'generatedAt': geo['generatedAt'], 'epochSeconds': geo['epochSeconds'], 'identical': raw_map == raw_again}))
+        ok('the miner map names its sources by kind, name and freshness only (the observer, founder-1 fresh) and the test database; its node counts include the reporter\'s own node in FR',
            geo['database'] == {'provider': 'DB-IP Lite', 'release': TEST_RELEASE, 'license': 'CC BY 4.0'}
-           and {(s['kind'], s['name'], s['fresh']) for s in geo['sources']} == {('observer', 'explorer', True), ('operator', 'founder-1', True)}
-           and fr.get('nodes') == 1 and geo['nodes']['located'] == 1 and geo['nodes']['observed'] >= 2, json.dumps({'sources': geo['sources'], 'nodes': geo['nodes']}))
+           and geo['sources'] == [{'kind': 'observer', 'name': 'explorer', 'fresh': True}, {'kind': 'operator', 'name': 'founder-1', 'fresh': True}]
+           and geo['nodes']['located'] == 1 and geo['nodes']['observed'] >= 2
+           and geo['nodes']['located'] + geo['nodes']['unlocated'] == geo['nodes']['observed'],
+           json.dumps({'sources': geo['sources'], 'nodes': geo['nodes']}))
+        removed = sorted(keys_of(json.loads(raw_map)) & MAP_REMOVED)
+        ok('the live map has no per-country blocks, block share, rewards or activity, no connected, active, inactive, blocks window or report time',
+           removed == [], removed)
         source_id = pocol_geoip.keyed_id(bytes.fromhex(salt), REPORT_SOURCE)
         leaks = [v for v in [REPORT_SOURCE, '127.0.0.1', source_id, key, salt] + [m['id'][2:] for m in miners] + [m['reward'][2:] for m in miners]
                  + [p['id'] for p in report['peers']] if v in raw_map]

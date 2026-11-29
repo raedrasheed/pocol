@@ -27,8 +27,9 @@
 // runs the holders index (POCOL_HOLDERS_DB) and the miner map with a GeoIP database built from the synthetic test CSV
 // (POCOL_GEOIP_DB) and no reporters' credential. /api/holders.php ranks the devnet's holders (the newcomer's bond on
 // its ID, the sum of Total equal to the current supply), /api/holders-stats.php answers the same snapshot,
-// /api/miner-geography.php counts every registered miner as Unknown (no operator report) with the observer as its
-// only source, and POST /api/geo-report.php is 503. In the page, the Holders tab (assets/pocol-insights.js) lists the
+// /api/miner-geography.php (pocol-miners-geography-v3, one answer per aligned 30-minute epoch) counts every registered
+// miner of its snapshot as Unknown (no confirmed operator report) with the observer as its only source, and POST
+// /api/geo-report.php is 503. In the page, the Holders tab (assets/pocol-insights.js) lists the
 // index's holders with its statistics, the Miner map tab shows the map with the registry's counts and the Unknown
 // row, and the Overview's map card the same counts; none of the old one-node notice is left. At 390 and 1366 px the
 // Overview, Blocks, Transactions, Miners, Holders and
@@ -258,16 +259,22 @@ async function main() {
       JSON.stringify({ supply: S, verification: V, devnetGenesis: String(devnetGenesis) }).slice(0, 400));
     await sleep(4500); // this test is one client of the gateway's budget (10 tokens a second): let it refill
     const members = await wait(() => rpc(EXPLORER_GW, 'pocol_getMembers', [0, 256], '/rpc'), 30000, 'a members page');
-    // The map's registry is the holders index's newest snapshot: on a devnet a heavier branch can be shorter, so the
-    // answer is read again until its snapshot holds every member of the page (the newcomer's registration included).
+    // The map (PR D1) is computed once per aligned 30-minute epoch and served unchanged until the next one, so its
+    // registry snapshot may predate the newcomer's registration: it holds every member of the page when its height is
+    // at or after the registration's block, else every member but the newcomer (the registerReplacing call reverts).
     let geoStatus = 0;
     const geoData = await wait(async () => { const [s, v] = await getJson('/api/miner-geography.php'); geoStatus = s;
-      return s === 200 && v.data.miners.registered === members.members.length && v.data; }, 60000, 'the miner map with every member').catch(() => ({}));
-    ok('/api/miner-geography.php: every registered miner Unknown (no operator report), the observer its only source, the test database named',
-      geoStatus === 200 && geoData.schema === 'pocol-miners-geography-v2' && !!geoData.miners && geoData.miners.registered === members.members.length && geoData.miners.located === 0
-      && geoData.miners.unknown === geoData.miners.registered && geoData.unknown.miners === geoData.miners.registered && geoData.countries.every((c) => c.miners.located === 0)
-      && JSON.stringify(geoData.sources.map((s) => s.kind)) === '["observer"]' && geoData.database?.release === '2000-01',
-      JSON.stringify({ members: members.members.length, membersHeight: members.height, height: geoData.height, miners: geoData.miners, unknown: geoData.unknown, sources: geoData.sources, database: geoData.database }));
+      return s === 200 && v.data; }, 60000, 'the miner map').catch(() => ({}));
+    const mapMembers = members.members.length - (geoData.height >= Number(receipts[0].blockNumber) ? 0 : 1);
+    ok('/api/miner-geography.php (v3): every registered miner of its snapshot Unknown (no confirmed operator report), the observer its only source (kind, name, freshness), the test database named, one answer per 30-minute epoch, no per-country block, reward or activity figure',
+      geoStatus === 200 && geoData.schema === 'pocol-miners-geography-v3' && geoData.epochSeconds === 1800 && geoData.generatedAt % 1800 === 0
+      && !!geoData.miners && geoData.miners.registered === mapMembers && geoData.miners.located === 0
+      && geoData.miners.unknown === geoData.miners.registered && geoData.miners.sharedRecently <= geoData.miners.eligible
+      && geoData.countries.every((c) => JSON.stringify(Object.keys(c).sort()) === '["code","miners","nodes"]' && c.miners === 0 && c.nodes > 0)
+      && !('blocksWindow' in geoData) && !('unknown' in geoData) && !('connected' in geoData.miners)
+      && JSON.stringify(geoData.sources) === JSON.stringify([{ kind: 'observer', name: 'explorer', fresh: geoData.sources[0]?.fresh }]) && typeof geoData.sources[0]?.fresh === 'boolean'
+      && geoData.database?.release === '2000-01',
+      JSON.stringify({ members: members.members.length, mapMembers, membersHeight: members.height, height: geoData.height, generatedAt: geoData.generatedAt, epochSeconds: geoData.epochSeconds, miners: geoData.miners, sources: geoData.sources, database: geoData.database }));
     const report = await fetch(`${base}/api/geo-report.php`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pocol-reporter': 'founder-1', 'x-pocol-signature': '0'.repeat(64) }, body: '{}' });
     const [badHolders] = await getJson('/api/holders.php?size=7');
     ok('without the reporters\' credential POST /api/geo-report.php is 503; a holders size outside 25/50/100 is 400', report.status === 503 && badHolders === 400, `${report.status} ${badHolders}`);
@@ -362,15 +369,17 @@ async function main() {
         && shownHolders.rows.some((r) => r.address === newcomer && r.text.includes('Miner')) && /PCOL holders/.test(shownHolders.t),
         JSON.stringify(shownHolders.rows.map((r) => r.rank + ' ' + r.address)).slice(0, 200) + ' ' + String(shownHolders.t).slice(0, 200));
       await page.click('nav button:has-text("Miner map")');
-      const registeredMiners = geoData.miners?.registered ?? -1;
+      // The page reads the same epoch's answer (read again here, in case an epoch ended since).
+      const registeredMiners = await getJson('/api/miner-geography.php').then(([s, v]) => (s === 200 ? v.data.miners.registered : -1)).catch(() => geoData.miners?.registered ?? -1);
       const map = await wait(async () => { const t = await text(); const m = await page.evaluate(() => document.querySelector('#pocol-miners-map')?.innerText || '');
-        return (await page.evaluate(() => !!document.querySelector('#pocol-miners-map .pocol-map-panel svg'))) && /Unknown \(no operator report\)/.test(m) && { t, m }; }, 60000, 'the Miner map').catch((e) => ({ t: e.message, m: '' }));
+        return (await page.evaluate(() => !!document.querySelector('#pocol-miners-map .pocol-map-panel svg'))) && /Unknown \(no confirmed operator report\)/.test(m) && { t, m }; }, 60000, 'the Miner map').catch((e) => ({ t: e.message, m: '' }));
       const unknownRow = await page.evaluate(() => document.querySelector('#pocol-miners-map tr.pocol-unknown-row')?.innerText.replace(/\s+/g, ' ') || '');
       const old = ['Miner locations are unavailable', 'Miner locations are not published', 'does not place peers by their IP addresses'].filter((c) => String(map.t).includes(c));
       const mapChecks = { subtitle: /Registered miners by country where an operator node reports it; every other miner is Unknown\./.test(map.t), noOldNotice: old.length === 0,
-        registered: new RegExp(`Registered miners\\s+${registeredMiners}\\b`).test(map.m), unknownRow: unknownRow.startsWith(`Unknown (no operator report) ${registeredMiners} `),
+        registered: new RegExp(`Registered miners\\s+${registeredMiners}\\b`).test(map.m), unknownRow: unknownRow.startsWith(`Unknown (no confirmed operator report) ${registeredMiners} `),
+        noRemoved: !/Connected miners|Blocks \(last|Blocks mined|Mining rewards|Block window|Last report/.test(map.m),
         noReporter: /No operator node reports a miner yet/.test(map.m), attribution: /IP Geolocation by\s*DB-IP/.test(map.m) };
-      ok(`the Miner map tab shows the map with the registry's counts (${registeredMiners} registered, all Unknown: no operator report), the GeoIP attribution and none of the old one-node notice`,
+      ok(`the Miner map tab shows the map with the registry's counts (${registeredMiners} registered, all Unknown: no confirmed operator report; no connected, block or reward figure), the GeoIP attribution and none of the old one-node notice`,
         Object.values(mapChecks).every(Boolean),
         `failed ${JSON.stringify(Object.keys(mapChecks).filter((k) => !mapChecks[k]))}; old ${JSON.stringify(old)}; unknown row "${unknownRow}"; ` + String(map.m).replace(/\s+/g, ' ').slice(-160));
       await page.click('nav button:has-text("Overview")');

@@ -97,8 +97,8 @@ directory they may not enter, and a `/srv/pocol-explorer` or `/opt/pocol-explore
 checks `/health`, `/api/rpc.php` and `/api/health.php` on loopback, then writes and reloads the Caddyfile and checks
 over HTTPS, with the public name and trusted certificates: every static file byte for byte, the headers of `/`,
 `/api/health.php` PASS, `/api/rpc.php` and `/rpc` naming the network, `/health`, `/api/holders.php` and
-`/api/miner-geography.php` (their data for the network, or their JSON 503 while the holders index has no snapshot yet),
-hidden and server paths 404, the
+`/api/miner-geography.php` (`pocol-miners-geography-v3`) (their data for the network, or their JSON 503 while the
+holders index has no snapshot yet), hidden and server paths 404, the
 Studio route when it is installed, and the faucet route when it is installed (`GET /faucet/status` answering with
 the network's chain ID; nothing is posted to `/faucet/claim`). On any failure it restores the previous Caddyfile, files, site copy and service
 state, and names what it could not restore together with the backup.
@@ -282,16 +282,32 @@ Mainnet; tested on a fake chain and on a local devnet (`e2e_explorer_devnet.py`,
 
 ## Miner map
 
-The Miner map tab and the Overview's map card (`/api/miner-geography.php`, schema `pocol-miners-geography-v2`) show
-registered miners and network nodes **by country only** (`deploy/rewards/pocol_geoip.py`, in the gateway's process).
+The Miner map tab and the Overview's map card (`/api/miner-geography.php`, schema `pocol-miners-geography-v3`, the
+live-map contract of Stage 4 Revision 5 §5.2) show registered miners and network nodes **by country only**
+(`deploy/rewards/pocol_geoip.py`, in the gateway's process).
 
-What is known exactly, for every miner: its registry state (registered, active, inactive, exited, punished) from the
-holders index's latest snapshot, its blocks in the last 8,640 blocks (about 24 h) and its mining rewards since the
-index start. What is not known: where a miner is. No protocol message ties a peer's IP address to a miner, so the
-gateway never infers one. A miner gets a country only from a fresh (at most 180 s old) signed report of an operator's
-node that names that miner as its own (`pocol_status.miner`, the registry record ID); the miner is then placed in the
+What is known exactly, network-wide: the registry state (registered, eligible, actively mining on-chain, exited,
+punished) from the holders index's latest snapshot. What is not known: where a miner is. No protocol message ties a
+peer's IP address to a miner, so the gateway never infers one. A miner gets a country only from a fresh (at most
+180 s old) signed report of an operator's node that names that miner as its own (`pocol_status.miner`, the registry record ID); the miner is then placed in the
 country of the report's source address. Every other registered miner is **Unknown**, and so is a miner whose fresh
-reports name different countries. "Connected" counts reported miners whose node head is within 6 blocks of the index.
+reports name different countries.
+
+Per country the answer has only two counts: located miners and network nodes. A country is shown with any number of
+located miners, including a single one. There are no per-country blocks, block share, mining rewards, activity split
+or "connected", and no network-wide "connected" (blocks and rewards by country are left to the later daily closed-day
+statistics with k = 3). The answer is computed once per aligned 30-minute epoch (`epochSeconds` 1800; the gateway's
+epoch thread computes each epoch even without a request) and served unchanged until the next one: `generatedAt` is the
+epoch's start, and a source shows only its kind, name and freshness. A country's located-miner count appears, or
+rises, only after two consecutive epochs agree (its published count is the smaller of this epoch's and the previous
+epoch's, the previous one counting only when it was sampled at least half an epoch earlier); a decrease is shown at
+once. So no miner is located in the first epoch after a gateway start, and a reported miner appears about
+30 to 60 minutes after its first fresh report. Network-wide `located` is the sum of the published counts. Network
+nodes are a separate layer, counted at each epoch without the confirmation, a reporting server's own node included.
+
+v3 is not backward compatible with v2 (the schema is bumped and the v2 per-country keys are removed): the gateway and
+the explorer page of the same commit ship together in one installer run, which checks the v3 schema over HTTPS. Any
+other reader of v2 breaks.
 
 Sources, each labelled in the answer:
 
@@ -348,7 +364,7 @@ when the budget is spent, 503 without the reporters' credential.
 |---|---|---|---|
 | `GET /api/holders.php` | `pocol-holders-v1` page | 2 | `page` 1..10^9, `size` 25/50/100, `order` balance_desc/balance_asc, `type`, `q` (address prefix), `height`+`hash` together; 400 bad or repeated key; 409 reset |
 | `GET /api/holders-stats.php` | `pocol-holders-stats-v1` | 1 | other query keys ignored; at most 4,096 bytes |
-| `GET /api/miner-geography.php` | `pocol-miners-geography-v2` | 5 | other query keys ignored; at most 4,096 bytes |
+| `GET /api/miner-geography.php` | `pocol-miners-geography-v3` | 5 | other query keys ignored; at most 4,096 bytes |
 | `POST /api/geo-report.php` | 204 | 1 | no relay slot; no node read |
 
 They share the gateway's token buckets (the node's 80 tokens at 20 a second; 40 at 10 a second per client) and the four

@@ -198,7 +198,14 @@ class PolicyMatchesTheCode(unittest.TestCase):
         gateway = (ROOT / 'deploy' / 'rewards' / 'gateway.py').read_text(encoding='utf-8')
         self.assertIn("GEOIP_DB = '/opt/pocol-explorer-gateway/geoip/dbip-country.bin'", gateway)
         api = (ROOT / 'deploy' / 'rewards' / 'explorer_api.py').read_text(encoding='utf-8')
-        self.assertIn("set(value) != GEOGRAPHY_V2_KEYS", api)
+        self.assertIn("set(value) != GEOGRAPHY_V3_KEYS", api)
+        # The live-map contract (Stage 4 Revision 5 §5.2, PR D1) the policy states: per country only the located
+        # miners and the nodes, a country shown even with one miner, one answer per 30 minutes, and an appearance or
+        # a rise only after two consecutive epochs agree.
+        self.assertIn("COUNTRY_KEYS = frozenset({'code', 'miners', 'nodes'})", api)
+        self.assertIn('EPOCH_SECONDS = 1800 ', geoip)
+        self.assertIn("published = {code: min(n, previous.get(code, 0)) for code, n in raw.items()}", geoip)
+        self.assertNotIn('only the number of miners per country', json.dumps(translations()['en']))
         self.assertEqual(re.findall(r'[(, ]source\)', api), [' source)', ' source)'])  # handle -> geo_report -> the gateway
         en, ar = (json.dumps(translations()[k], ensure_ascii=False) for k in ('en', 'ar'))
         for text in ('DB-IP IP to Country Lite, licensed CC BY 4.0; IP Geolocation by DB-IP, https://db-ip.com',
@@ -206,14 +213,21 @@ class PolicyMatchesTheCode(unittest.TestCase):
                      'The IP addresses of people who open the explorer are not looked up.',
                      "sends its node's newest block, its node's own mining address, and those codes and countries, never "
                      'an IP address; the gateway counts that mining address in the country of the address the report '
-                     'came from'):
+                     'came from',
+                     'For each country, the live map publishes only the number of located miners and the number of network '
+                     'nodes, even when a single miner is located there; it publishes no blocks, mining rewards or mining '
+                     'activity per country.',
+                     "computed once every 30 minutes; a country's number of located miners appears, or rises, only after "
+                     'two consecutive 30-minute periods agree, while network nodes, including the server of an operator '
+                     'that sends reports, are counted in each period without this wait.'):
             self.assertIn(text, en)
         self.assertNotIn('sends only those codes and countries', en)
         # The report's fields are exactly what the policy names: the node's head and mining address, keyed peers.
         self.assertIn("'head': {'height': head['height'], 'hash': head['hash'].lower()}", reporter)
         self.assertIn("'miner': miner.lower() if miner else None", reporter)
         for text in ('DB-IP IP to Country Lite', 'CC BY 4.0', 'IP Geolocation by DB-IP', 'https://db-ip.com', 'ولا يُكتب أي عنوان IP على القرص',
-                     'وعنوان التعدين الخاص بعقدتها', 'ولا ترسل أي عنوان IP'):
+                     'وعنوان التعدين الخاص بعقدتها', 'ولا ترسل أي عنوان IP', 'حتى لو لم يُعرف فيها موقع إلا معدّن واحد',
+                     'مرة كل 30 دقيقة', 'فترتان متتاليتان', 'أما عُقد الشبكة، ومنها خادم المشغّل الذي يرسل التقارير، فتُحتسب في كل فترة'):
             self.assertIn(text, ar)
 
     def test_the_explorer_still_loads_google_fonts_as_the_policy_says(self):

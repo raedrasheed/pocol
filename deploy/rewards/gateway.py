@@ -386,7 +386,7 @@ class Gateway:
         self.port = upstream_port
         # `geography`: a schema-v1 network geography module (pocol_getNetworkGeography, /api/miner-locations.php);
         # none exists, so main() never sets one. `holders`: the holders index (pocol_holders.HolderIndex);
-        # `miner_map`: the pocol-miners-geography-v2 answer and the operator reports (pocol_geoip.Geography).
+        # `miner_map`: the pocol-miners-geography-v3 answer and the operator reports (pocol_geoip.Geography).
         self.geography = geography
         self.transactions = transactions
         self.holders = holders
@@ -885,6 +885,9 @@ if __name__ == '__main__':
         gateway.miner_map = pocol_geoip.Geography(database, None, gateway.network,
                                                   HolderMapInputs(gateway.holders) if gateway.holders is not None else None,
                                                   gateway.observer_status, credentials=credentials)
+        # One answer per aligned 30-minute epoch (Stage 4 Revision 5 §5.2): computed near each epoch's start even
+        # without a request, so a country's count can be confirmed by two consecutive epochs.
+        gateway.miner_map.start()
     server = Server((args.bind, args.port), gateway, args.site_origin)
     print('PoCol explorer read-only gateway ready', flush=True)
     server.serve_forever(poll_interval=0.5)

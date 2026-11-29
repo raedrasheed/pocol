@@ -52,11 +52,10 @@ All amounts are integers in wei, carried as decimal strings, formatted with BigI
 | Holder | an account with Total > 0 |
 | Account types | `system` (0x…c0c001-0x…c0c005, PAY 0x…c0c0ff, SYSTEM 0xff…fe), `contract` (code ≠ 0x), `miner` (a registry record ID), `reward` (a record's reward address that is not itself a record ID), `wallet` (other) |
 | Registered miners | every registry record |
-| Active miners | status 1 (ActList), tomb 0, bondState ∈ {1,4} |
-| Inactive miners | active miners with h+1 ≥ max(lastShare, graceStart) + Θ_inact (the registry's removal rule; answer key `inactive`) |
-| Eligible miners | the active miners (answer key `eligible` = `active`): the record may mine; not proof that it mines |
+| Eligible miners | status 1 (ActList), tomb 0, bondState ∈ {1,4} (answer key `eligible`; schema v2 also carried it as `active`): the record may mine; not proof that it mines. Network-wide only |
 | Actively mining (on-chain) | eligible miners with lastShare > 0 and h+1 < lastShare + Θ_inact (answer key `sharedRecently`, Stage 4 Revision 5 §4.3). Only a share credited on chain counts: never a node connection, an operator report, a presence check-in or a block won, and not graceStart. Network-wide only |
-| Inactive (explorer card) | eligible − actively mining: eligible, with no share credited within Θ_inact blocks (a new record in its grace window included) |
+| Inactive (explorer card) | eligible − actively mining: eligible, with no share credited within Θ_inact blocks (a new record in its grace window included). The registry's removal rule (h+1 ≥ max(lastShare, graceStart) + Θ_inact, §1) is not in the map answer |
+| Located miners | registered miners that the live map places in a country, after its two-epoch confirmation (§4; answer key `located`, per country `miners`); every other registered miner is `unknown` |
 | Exited / punished | status 2 / tomb ≠ 0 |
 | Transactions (an account) | top-level transactions sent or received since genesis (internal transfers are not transactions) |
 | Blocks mined | blocks whose `miner` is the record ID, since genesis |
@@ -151,13 +150,33 @@ Sources, each labelled in the answer:
    Reports older than 180 s are dropped; a report naming a miner that is not a registry record is ignored.
 
 What is known per miner: its registry state (exact, every miner). Its country only when an operator node report for
-that miner is fresh; every other registered miner is **Unknown**. "Connected" = miners with a fresh operator report
-whose node head is within 6 blocks of the index tip. Peers are never counted as miners, the same miner reported by
-several servers counts once (by address), and the same peer seen by several servers counts once (by keyed id).
+that miner is fresh and the two-epoch confirmation below has published it; every other registered miner is
+**Unknown**. Peers are never counted as miners, the same miner reported by several servers counts once (by address),
+and the same peer seen by several servers counts once (by keyed id).
 
-Per country (located miners only): miners located/active/inactive/connected, nodes, blocks mined by those miners in
-the last 8,640 blocks (about 24 h) and their share of all blocks in that window, and their mining rewards since the
-index start (null when not exact).
+The live-map contract (Stage 4 Revision 5 §5.2, decision 11, PR D1):
+
+- **Per country only counts:** the number of located miners and the number of network nodes. A country is shown with
+  any number of located miners, including a single one, with exact counts, and only when it has a located miner or a
+  located node. There are no per-country blocks, block share, mining rewards, eligibility or activity split and no
+  "connected", per country or network-wide: for a country with one located miner each of them would point straight
+  to that miner's public win count, rewards, `lastShare` or online times. Blocks and rewards by country belong only
+  to the later daily closed-day statistics with k = 3 (PR D3).
+- **Aligned 30-minute epochs** (`EPOCH_SECONDS` 1800, `epochSeconds` in the answer). An epoch's answer is computed
+  once, from the reports fresh at that moment, at the epoch's first request or by the gateway's epoch thread
+  (`Geography.start()`, which checks every 10 s, so each epoch is computed even when nobody opens the map), and the
+  same answer is served to every client until the next epoch. `generatedAt` is the epoch's start; a source shows only
+  its kind, name and freshness.
+- **Two-epoch confirmation.** A country's published miner count is the smaller of its raw count in this epoch and in
+  the previous epoch, taken as 0 when the previous epoch was not computed or was first computed less than half an
+  epoch before this one (two samples seconds apart across a boundary never confirm). A country's located-miner count
+  appears, or rises, only after two consecutive epochs agree; a decrease is shown at the first epoch that computes it. Only the previous
+  epoch's per-country raw counts are kept, never a per-miner history. So no miner is located in the first epoch after
+  a gateway start. Network-wide `located` is the sum of the published counts and `unknown` = registered − located, so
+  the totals never show an unconfirmed appearance.
+- **Nodes** are a separate layer under the former rules (§5.2 item 4): counted when the epoch is computed, without the
+  confirmation. This includes a reporting server's own node, so the nodes layer can show that server's country one
+  epoch before its miner is confirmed; under PR D1 no reporter is enabled.
 
 ### 4.1 Report ingestion `POST /api/geo-report.php`
 
@@ -231,26 +250,33 @@ before the index start is shown or estimated.
 ### 5.3 `GET /api/miner-geography.php`
 
 ```json
-{"schema":"pocol-miners-geography-v2","chainId":…,"genesisHash":"…","generatedAt":1795300000,
+{"schema":"pocol-miners-geography-v3","chainId":…,"genesisHash":"…","generatedAt":1795300200,"epochSeconds":1800,
  "height":30000,"blockHash":"0x…",
  "database":{"provider":"DB-IP Lite","release":"2026-11","license":"CC BY 4.0"}|null,
- "miners":{"registered":4,"active":4,"inactive":0,"eligible":4,"sharedRecently":3,"exited":0,"punished":0,"located":3,
-           "unknown":1,"connected":3,"thetaInact":360},
+ "miners":{"registered":4,"eligible":4,"sharedRecently":3,"exited":0,"punished":0,"located":3,"unknown":1,
+           "thetaInact":360},
  "nodes":{"observed":5,"located":5,"unlocated":0},
- "sources":[{"kind":"observer","name":"explorer","fresh":true,"reportedAt":…},
-            {"kind":"operator","name":"founder-1","fresh":true,"reportedAt":…}],
- "blocksWindow":{"from":21361,"to":30000,"blocks":8640},
- "countries":[{"code":"US","miners":{"located":3,"active":3,"inactive":0,"connected":3},"nodes":5,
-               "blocks":6480,"blocksSharePercentE10":"…","rewardsWei":"…"|null}],
- "unknown":{"miners":1,"blocks":2160}}
+ "sources":[{"kind":"observer","name":"explorer","fresh":true},
+            {"kind":"operator","name":"founder-1","fresh":true}],
+ "countries":[{"code":"US","miners":2,"nodes":3},{"code":"DE","miners":1,"nodes":2}]}
 ```
 
-`eligible` and `sharedRecently` (Stage 4 PR A2) are network-wide only and optional for readers: `explorer_api.py` and
-the page accept an answer with or without them (both or neither; eligible = active, sharedRecently ≤ active − inactive),
-so the gateway and the explorer can be updated in either order. The page then shows Registered, Eligible, Actively mining
-(on-chain), Inactive and Exited / punished network-wide, and per country only Located and Eligible: no country shows a
-mining activity, and the former "Active, sharing" figure (active − inactive) is gone from the cards, markers, panel, table
-and legend.
+`generatedAt` is the epoch's start (a multiple of `epochSeconds`), and `height` and `blockHash` are the registry
+snapshot the epoch was computed from. `countries` are sorted by located miners, then nodes (both descending), then
+code; a country is listed only when `miners + nodes > 0`. `explorer_api.miner_geography` and the page accept exactly
+these keys and check that located + unknown = registered, sharedRecently ≤ eligible ≤ registered, exited and punished
+≤ registered, nodes located + unlocated = observed, the countries' `miners` add up to `miners.located` and their
+`nodes` to `nodes.located`, and that codes are unique (the page also checks the order). Removed against v2, and not
+to reappear on the live map: per-country `blocks`, `blocksSharePercentE10`, `rewardsWei` and the per-country
+`miners.active`, `inactive` and `connected`; network-wide `active`, `inactive` and `connected`; `blocksWindow`; the
+top-level `unknown` object; a source's `reportedAt`. The page shows Registered, Eligible, Actively mining (on-chain),
+Inactive and Exited / punished network-wide, and per country only Located miners and Network nodes.
+
+**Compatibility.** PR A2's v2 answer (with the optional `eligible` and `sharedRecently`) let the gateway and the
+explorer be updated in either order. D1 is not backward compatible, by design: the schema is bumped to v3 and every
+v2 per-country key is removed, so the gateway and the explorer page of the same commit ship together in one installer
+run (`install_explorer_gateway.py` checks the v3 schema over HTTPS, and an older gateway's v2 answer fails the
+install). A v3 page shows nothing of a v2 answer, and any other reader of v2 breaks.
 
 No IP, no keyed id, no miner address, no coordinate finer than a country centroid is ever in a public answer.
 The old `/api/miner-locations.php` (schema v1) stays as it is (503), so older clients keep their behaviour.
@@ -276,8 +302,9 @@ The old `/api/miner-locations.php` (schema v1) stays as it is (503), so older cl
   (`#page=Holders&q=<address>`). Auto-refresh every 15 s while visible: page 1 follows the newest snapshot; deeper
   pages keep their pinned snapshot and offer "Newer data available". Shows "Data at block #h · updated …".
 - Miners map: the 240 country paths, a choropleth of located miners, glowing circular markers at country centroids,
-  distance-based clustering at the current zoom with counts, active (blue) versus inactive (grey) segments, zoom
-  (wheel, pinch, buttons, keyboard) and pan, a layer switch (Miners / Network nodes), auto-refresh every 30 s, a
+  distance-based clustering at the current zoom with counts (one blue core and ring: no per-country activity), zoom
+  (wheel, pinch, buttons, keyboard) and pan, a layer switch (Miners / Network nodes), auto-refresh every 30 s (the
+  gateway's answer changes once per 30-minute epoch), a
   country panel on click, the statistics cards, a country table with counts and percentages (Unknown included as its
   own row), the data sources and their freshness, and the attribution "Map: Natural Earth · IP Geolocation by DB-IP, licensed under CC BY 4.0 and converted to PoCol's
   internal format" (in Arabic, DB-IP's wording kept, with the licence and the notice in Arabic).
@@ -288,8 +315,9 @@ The old `/api/miner-locations.php` (schema v1) stays as it is (503), so older cl
 
 ## 7. Limits stated in the product
 
-1. Miner countries are known only for miners whose node runs an operator reporter. Without reporters, every miner is
-   Unknown and the map shows only the network nodes the explorer's own node is connected to.
+1. Miner countries are known only for miners whose node runs an operator reporter, and are shown only after two
+   consecutive 30-minute epochs agree (§4). Without reporters, every miner is Unknown and the map shows only the
+   network nodes the explorer's own node is connected to.
 2. A node's country is the GeoIP country of its public IP (VPN exit, NAT and hosting providers can differ from the
    operator's country).
 3. Mining rewards are exact only from the index start; there is no exact total since genesis over RPC.
