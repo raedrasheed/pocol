@@ -1137,7 +1137,9 @@ def encode_batch(bt):
     return rlp_list(batch_unsigned(bt) + [rlp_bytes(unhx(bt['sig']))])
 
 
-ATT_SHAPE = [('record', 20), ('country', (0, 2)), ('dbRelease', 7), ('observedAt', 'u64'), ('configSequence', 'u64'), ('key', 20),
+# The country is exactly 0 bytes (not locatable) or 2 bytes: a set of lengths, never a range (VA-SPEC §8.12).
+COUNTRY_LENGTHS = frozenset({0, 2})
+ATT_SHAPE = [('record', 20), ('country', COUNTRY_LENGTHS), ('dbRelease', 7), ('observedAt', 'u64'), ('configSequence', 'u64'), ('key', 20),
              ('anchorHash', 32), ('anchorTime', 'u64'), ('notAfter', 'u64'), ('cNonce', 32), ('x', 18), ('sNonce', 32),
              ('minerSig', 65)]
 
@@ -1181,6 +1183,10 @@ def decode_batch(raw):
                 if len(v) != kind:
                     raise Refused('batch-shape', name)
                 d[name] = v.decode('latin-1') if name == 'dbRelease' else hx(v)
+            elif isinstance(kind, frozenset):
+                if len(v) not in kind:
+                    raise Refused('batch-shape', name)
+                d[name] = v.decode('latin-1')
             else:
                 if not kind[0] <= len(v) <= kind[1]:
                     raise Refused('batch-shape', name)
@@ -2004,6 +2010,8 @@ def attestation_vectors(gen, checkin):
     batch('batch-replay', [], 'batchSeq not above the last one accepted for this observer and key.', batchSeq=6)
     batch('attestation-country-three-letters', [att, dict(att, country='DEU')],
           'An attestation field of the wrong size is a malformed batch: the whole batch is refused.')
+    batch('attestation-country-one-letter', [att, dict(att_sb, country='D')],
+          'A one-byte country is neither 0 nor 2 bytes: the whole batch is refused, not just that attestation.')
     batch('key-revoked', [att], 'The batch key is in the node\'s revoked set (beacon-fed, revision 5 §2.3).',
           c=dict(actx, revoked=[ADDR['obs-1-active']]))
     batch('key-unknown', [att], 'A key outside the adopted configuration.', key='attacker')
@@ -2369,7 +2377,7 @@ INTENT = {
     'batches': {'key-revoked': 'batch-key-revoked', 'key-unknown': 'batch-key-unknown', 'other-genesis': 'batch-network',
                 'batch-trailing': 'batch-rlp', 'batch-sig-': 'batch-sig', 'batch-stale': 'batch-stale',
                 'batch-replay': 'batch-replay', 'batch-wrong-arity': 'batch-shape', 'batch-size': 'batch-size',
-                'attestation-country-three': 'batch-shape'},
+                'attestation-country-three': 'batch-shape', 'attestation-country-one': 'batch-shape'},
     'frames': {'length-': 'frame', 'rlp-': 'rlp', 'type-': 'type', 'version-': 'version', 'arity-': 'arity',
                'cnonce-': 'field', 'ticket-': 'field', 'result-retry-above': 'field', 'config-above': 'frame',
                'config-kind-': 'field', 'challenge-id-': 'field'},
@@ -2469,6 +2477,29 @@ def primitive_self_test():
     assert rlp_list([]) == b'\xc0' and rlp_bytes(b'\x00') == b'\x00'
 
 
+DECISIONS = os.path.join(HERE, '..', '..', '..', 'development', 'decisions')
+SOURCE_DOCUMENTS = {'STAGE4-GLOBAL-GEOLOCATION-ARCHITECTURE.md':
+                    'eade432f64c17e7dddcdc14bfa0b9606175cfc63fbebad6827433e02fd2be16e',
+                    'STAGE4-REVISION5-AND-IMPLEMENTATION-PLAN.md':
+                    'd36e8510688982318479b4efba0c50eb2e9801013094d99f6eb293251c17eeb3'}
+
+
+def check_source_documents():
+    """The approved revision 4 and 5 documents (VA-SPEC §8) keep their original bytes: SHA256SUMS.txt lists exactly
+    them, with the hashes VA-SPEC cites, and each file matches."""
+    problems = []
+    with open(os.path.join(DECISIONS, 'SHA256SUMS.txt'), 'rb') as f:
+        lines = f.read().decode('ascii').splitlines()
+    listed = {name: digest for digest, name in (line.split('  ', 1) for line in lines)}
+    if listed != SOURCE_DOCUMENTS:
+        problems.append('development/decisions/SHA256SUMS.txt does not list exactly the approved hashes')
+    for name, want in SOURCE_DOCUMENTS.items():
+        with open(os.path.join(DECISIONS, name), 'rb') as f:
+            if hashlib.sha256(f.read()).hexdigest() != want:
+                problems.append('development/decisions/%s changed: its SHA-256 is not the approved one' % name)
+    return problems
+
+
 def serialize(doc):
     """One top-level key per line and one vector per line: compact, diffable, ASCII, LF only."""
     def c(v):
@@ -2496,6 +2527,10 @@ def main(argv):
             f.write(data)
         print('wrote %s (%d bytes, sha256 %s)' % (OUT, len(data), hashlib.sha256(data).hexdigest()))
         return 0
+    sums_problems = check_source_documents()
+    if sums_problems:
+        print('\n'.join(sums_problems))
+        return 1
     with open(OUT, 'rb') as f:
         on_disk = f.read()
     if on_disk != data:

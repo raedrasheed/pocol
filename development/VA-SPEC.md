@@ -511,9 +511,10 @@ merging it enables nothing. B2 (configuration and revocation library, owner tool
 (`STAGE4-GLOBAL-GEOLOCATION-ARCHITECTURE.md`, SHA-256
 `eade432f64c17e7dddcdc14bfa0b9606175cfc63fbebad6827433e02fd2be16e`), as amended by revision 5
 (`STAGE4-REVISION5-AND-IMPLEMENTATION-PLAN.md`, SHA-256
-`d36e8510688982318479b4efba0c50eb2e9801013094d99f6eb293251c17eeb3`), which wins where they differ. Both are held by the
-owner and are not in the repository; this section restates every rule B2–B6 need, and revision 4 stays normative
-only where a rule here points to it. Details that revision 4 left as drafts "to be fixed with test vectors" are fixed
+`d36e8510688982318479b4efba0c50eb2e9801013094d99f6eb293251c17eeb3`), which wins where they differ. Both are kept byte
+for byte in `development/decisions/` with `development/decisions/SHA256SUMS.txt`, which the vector self-check verifies
+(§8.16). This section restates every rule B2–B6 need, and revision 4 stays normative only where a rule here points
+to it. Details that revision 4 left as drafts "to be fixed with test vectors" are fixed
 here; §8.17 lists each such choice for review.
 
 ### 8.1 Scope, isolation and compatibility
@@ -824,8 +825,9 @@ verified Challenge and capped at 5 minutes.
   ids with constants that B5 sets with an A13 term. It carries no record.
 
 ### 8.12 Attestations and batches
-- **Attestation** (13 byte strings): `record` 20, `country` 0 or 2 (two upper-case ASCII letters; empty for not
-  locatable), `dbRelease` 7 (`YYYY-MM`), `observedAt`, `configSequence`, `challengeKey` 20 (the key that signed the
+- **Attestation** (13 byte strings): `record` 20, `country` exactly 0 bytes (not locatable) or exactly 2 bytes (two
+  upper-case ASCII letters); these are the only two allowed lengths, not a range, so a 1- or 3-byte country is a
+  size error (`batch-shape`), `dbRelease` 7 (`YYYY-MM`), `observedAt`, `configSequence`, `challengeKey` 20 (the key that signed the
   Challenge), `anchorHash` 32, `anchorTime`, `notAfter`, `cNonce` 32, `X` 18, `sNonce` 32, `minerSig` 65: the fields
   that recompute the challenge digest, so the aggregator verifies the miner's signature itself, also for attestations
   made before an active/standby swap. X is the observer's own address, never the miner's. No IP is in any
@@ -850,7 +852,8 @@ verified Challenge and capped at 5 minutes.
   after `notAfter`), `observed-future` (more than 60 s after the aggregator's now), `observed-stale` (more than
   `freshSec` before the aggregator's now: old proofs cannot be re-batched), `lifetime`, `db-format`,
   `db-below-min` (below `geoip.minRelease`), `db-too-old` (more than two calendar months older than `observedAt`'s
-  UTC month), `db-future` (later than the current UTC month), `country-format`, `miner-sig`; otherwise `located` or
+  UTC month), `db-future` (later than the current UTC month), `country-format` (two bytes that are not upper-case
+  ASCII letters), `miner-sig`; otherwise `located` or
   `not-locatable`. Accepted sNonces are remembered until at least their `notAfter` + 11,700 s (the compiled maximum
   `freshSec`, 3 · 3600 + 900), so everything `observed-stale` admits under any configuration is covered by
   `duplicate`.
@@ -905,7 +908,8 @@ bound, endpoint, time, rotation, epoch and signature cases), revocations, beacon
 Challenges, Presences, batches, the answer filter, dialling, endpoints and URLs, assignment, tickets, consent and the
 gate, and the signature records. Test keys come from public labels and must never be used elsewhere.
 - `python3 -B prototypes/pocold/tests/presence_vectors.py --check` regenerates the file in memory, compares it byte
-  for byte and re-checks every vector (CI, Linux and Windows).
+  for byte, re-checks every vector, and verifies the two source documents against `SHA256SUMS.txt` (CI, Linux and
+  Windows).
 - `cargo test --release --test presence_vectors` checks the file against the node's own primitives: test keys,
   domains, root-set hashes and the beacon address; every recorded signature (digest, `recover_address`, and the
   RFC 6979 bytes of `txsign::Key`); every signature entry of every configuration, revocation and beacon document,
