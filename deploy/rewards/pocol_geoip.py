@@ -686,7 +686,14 @@ class Geography:
     `salt` keys the ids. With credentials it must be the credential's salt (None takes it): reporters compute their
     peers' ids with the same salt, so one node seen by several servers has one id. Without credentials None means a
     random per-process salt (ids never leave memory). Per-country `miners.active` counts every located active record
-    and `miners.inactive` the active ones among them that are inactive (§2: inactive miners are active miners)."""
+    and `miners.inactive` the active ones among them that are inactive (§2: inactive miners are active miners).
+
+    Network-wide, `miners.eligible` repeats `miners.active` (status 1, not punished, bond HELD or ACCRUING: the record may
+    mine) and `miners.sharedRecently` counts the eligible records with a share credited on chain within the last
+    Theta_inact blocks (Stage 4 Revision 5 §4.3, "actively mining (on-chain)"). Only the registry's lastShare counts as
+    mining: never a node connection, an operator report, a presence check-in or a block win, and not graceStart (a
+    newly registered record has mined nothing yet). `miners.inactive` keeps the registry's removal rule (graceStart
+    included), so sharedRecently <= active - inactive. Both are network-wide only: no per-country activity is added."""
 
     def __init__(self, database, salt, network, holders_index, observer_status_fn, clock=time.time, credentials=None):
         self.database = database
@@ -781,6 +788,9 @@ class Geography:
         def inactive(r):
             return active(r) and height + 1 >= max(r['lastShare'], r['graceStart']) + theta
 
+        def shared_recently(r):
+            return active(r) and r['lastShare'] > 0 and height + 1 < r['lastShare'] + theta
+
         with self.lock:
             for name in [n for n, r in self.reports.items() if now - r['receivedAt'] > FRESH_SECONDS]:
                 del self.reports[name]
@@ -866,6 +876,7 @@ class Geography:
             'height': height, 'blockHash': registry['blockHash'].lower(),
             'database': self.database.descriptor() if self.database is not None else None,
             'miners': {'registered': len(values), 'active': sum(map(active, values)), 'inactive': sum(map(inactive, values)),
+                       'eligible': sum(map(active, values)), 'sharedRecently': sum(map(shared_recently, values)),
                        'exited': sum(1 for r in values if r['status'] == 2), 'punished': sum(1 for r in values if r['tomb'] != 0),
                        'located': len(placed), 'unknown': len(values) - len(placed), 'connected': len(connected),
                        'thetaInact': theta},

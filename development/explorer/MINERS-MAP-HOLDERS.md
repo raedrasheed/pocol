@@ -53,7 +53,10 @@ All amounts are integers in wei, carried as decimal strings, formatted with BigI
 | Account types | `system` (0x…c0c001-0x…c0c005, PAY 0x…c0c0ff, SYSTEM 0xff…fe), `contract` (code ≠ 0x), `miner` (a registry record ID), `reward` (a record's reward address that is not itself a record ID), `wallet` (other) |
 | Registered miners | every registry record |
 | Active miners | status 1 (ActList), tomb 0, bondState ∈ {1,4} |
-| Inactive miners | active miners with h+1 ≥ max(lastShare, graceStart) + Θ_inact |
+| Inactive miners | active miners with h+1 ≥ max(lastShare, graceStart) + Θ_inact (the registry's removal rule; answer key `inactive`) |
+| Eligible miners | the active miners (answer key `eligible` = `active`): the record may mine; not proof that it mines |
+| Actively mining (on-chain) | eligible miners with lastShare > 0 and h+1 < lastShare + Θ_inact (answer key `sharedRecently`, Stage 4 Revision 5 §4.3). Only a share credited on chain counts: never a node connection, an operator report, a presence check-in or a block won, and not graceStart. Network-wide only |
+| Inactive (explorer card) | eligible − actively mining: eligible, with no share credited within Θ_inact blocks (a new record in its grace window included) |
 | Exited / punished | status 2 / tomb ≠ 0 |
 | Transactions (an account) | top-level transactions sent or received since genesis (internal transfers are not transactions) |
 | Blocks mined | blocks whose `miner` is the record ID, since genesis |
@@ -231,8 +234,8 @@ before the index start is shown or estimated.
 {"schema":"pocol-miners-geography-v2","chainId":…,"genesisHash":"…","generatedAt":1795300000,
  "height":30000,"blockHash":"0x…",
  "database":{"provider":"DB-IP Lite","release":"2026-11","license":"CC BY 4.0"}|null,
- "miners":{"registered":4,"active":4,"inactive":0,"exited":0,"punished":0,"located":3,"unknown":1,"connected":3,
-           "thetaInact":360},
+ "miners":{"registered":4,"active":4,"inactive":0,"eligible":4,"sharedRecently":3,"exited":0,"punished":0,"located":3,
+           "unknown":1,"connected":3,"thetaInact":360},
  "nodes":{"observed":5,"located":5,"unlocated":0},
  "sources":[{"kind":"observer","name":"explorer","fresh":true,"reportedAt":…},
             {"kind":"operator","name":"founder-1","fresh":true,"reportedAt":…}],
@@ -241,6 +244,13 @@ before the index start is shown or estimated.
                "blocks":6480,"blocksSharePercentE10":"…","rewardsWei":"…"|null}],
  "unknown":{"miners":1,"blocks":2160}}
 ```
+
+`eligible` and `sharedRecently` (Stage 4 PR A2) are network-wide only and optional for readers: `explorer_api.py` and
+the page accept an answer with or without them (both or neither; eligible = active, sharedRecently ≤ active − inactive),
+so the gateway and the explorer can be updated in either order. The page then shows Registered, Eligible, Actively mining
+(on-chain), Inactive and Exited / punished network-wide, and per country only Located and Eligible: no country shows a
+mining activity, and the former "Active, sharing" figure (active − inactive) is gone from the cards, markers, panel, table
+and legend.
 
 No IP, no keyed id, no miner address, no coordinate finer than a country centroid is ever in a public answer.
 The old `/api/miner-locations.php` (schema v1) stays as it is (503), so older clients keep their behaviour.
