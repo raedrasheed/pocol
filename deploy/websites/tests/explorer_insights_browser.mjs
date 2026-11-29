@@ -14,10 +14,15 @@
 //    completeness notice; one history point shows the empty state naming its block.
 // 3. Arabic: the switch sets lang="ar" dir="rtl" on the new views only, keeps Western digits, and is remembered
 //    (localStorage pocol-explorer-language) across a reload.
-// 4. Miners map: 240 country shapes, a choropleth, markers clustered at the world view and split after zooming into
-//    the cluster, a country panel on click, the Miners / Network nodes layers, the country table with Unknown as its own
-//    row and percentages of registered miners, the sources, the attribution and the limits; without operator reports
-//    the page says every miner is Unknown and opens on the nodes layer. The Overview card links to the page.
+// 4. Miners map (the live-map contract, pocol-miners-geography-v3): 240 country shapes, a choropleth, markers clustered
+//    at the world view and split after zooming into the cluster (one blue marker per country, labelled with its located
+//    count only, a single located miner included), a country panel on click (located miners, share of registered,
+//    network nodes), the Miners / Network nodes layers, the seven cards (no Connected card), the country table with
+//    Unknown as its own row and percentages of registered miners, the sources (Fresh / Not fresh only) with the epoch
+//    facts (block, period start, every 30 minutes, next update), the attribution and the limits; no block, reward,
+//    connected or report-time text anywhere in the map view (EN and AR); a v2 answer of an older gateway shows the
+//    "failed validation" state; without operator reports the page says every miner is Unknown and opens on the nodes
+//    layer. The Overview card links to the page.
 // 5. No horizontal page scroll at 360, 768, 1024 and 1440 px; no uncaught error, no CSP violation, no request outside
 //    the origin (the font stylesheet is aborted like any other), and the old v1 map endpoint is never asked.
 import assert from 'node:assert/strict';
@@ -110,27 +115,42 @@ function statsOf(state) {
     history: { from: points.length ? points[0].height : null, points }, rewards: { from: 5, to: snap.height } };
 }
 const COUNTRIES = [
-  // code, located, active, inactive, connected, nodes, blocks
-  ['US', 3, 3, 1, 2, 5, 3000], ['DE', 2, 2, 0, 1, 3, 2000], ['FR', 1, 1, 0, 1, 1, 500], ['JP', 1, 0, 0, 0, 1, 400], ['NL', 0, 0, 0, 0, 2, 0], ['GI', 0, 0, 0, 0, 1, 0],
+  // code, located miners, nodes (the live-map contract, pocol-miners-geography-v3: nothing else per country)
+  ['US', 3, 5], ['DE', 2, 3], ['FR', 1, 1], ['JP', 1, 1], ['NL', 0, 2], ['GI', 0, 1],
 ];
+const EPOCH = 1800, EPOCH_START = Math.floor(NOW / EPOCH) * EPOCH;
 function geography(state) {
   // state.extra: countries a test adds to the fixture (same columns as COUNTRIES), e.g. between two refreshes.
   // state.noDatabase: the gateway has no GeoIP database (database null, nothing located, no operator report).
-  // state.noActivity: a gateway from before Stage 4 PR A2, without the eligible and sharedRecently counts.
-  const window = 8640, rows = state.noDatabase ? [] : (state.reporters ? COUNTRIES : COUNTRIES.map(([c, , , , , n]) => [c, 0, 0, 0, 0, n, 0])).concat(state.extra || []);
-  const located = rows.reduce((a, r) => a + r[1], 0), blocks = rows.reduce((a, r) => a + r[6], 0), nodes = rows.reduce((a, r) => a + r[5], 0);
-  return { schema: 'pocol-miners-geography-v2', ...identity, generatedAt: NOW, height: window, blockHash: hash('b', window),
+  // state.v2: a gateway from before PR D1 (pocol-miners-geography-v2, with per-country blocks, rewards and activity).
+  if (state.v2) return geographyV2();
+  const rows = (state.noDatabase ? [] : (state.reporters ? COUNTRIES : COUNTRIES.map(([c, , n]) => [c, 0, n])).concat(state.extra || []))
+    .filter(([, m, n]) => m + n > 0).sort((a, b) => b[1] - a[1] || b[2] - a[2] || (a[0] < b[0] ? -1 : 1));
+  const located = rows.reduce((a, r) => a + r[1], 0), nodes = rows.reduce((a, r) => a + r[2], 0);
+  return { schema: 'pocol-miners-geography-v3', ...identity, generatedAt: EPOCH_START, epochSeconds: EPOCH, height: 8640, blockHash: hash('b', 8640),
     database: state.noDatabase ? null : { provider: 'DB-IP Lite', release: '2026-11', license: 'CC BY 4.0' },
-    miners: { registered: 10, active: 8, inactive: 2, ...(state.noActivity ? {} : { eligible: 8, sharedRecently: 5 }), exited: 1, punished: 1, located, unknown: 10 - located,
-      connected: state.reporters ? 4 : 0, thetaInact: 360 },
+    miners: { registered: 10, eligible: 8, sharedRecently: 5, exited: 1, punished: 1, located, unknown: 10 - located, thetaInact: 360 },
     nodes: { observed: nodes + 2, located: nodes, unlocated: 2 },
-    sources: [{ kind: 'observer', name: 'explorer', fresh: true, reportedAt: NOW - 4 },
-      ...(state.reporters ? [{ kind: 'operator', name: 'founder-1', fresh: true, reportedAt: NOW - 20 }, { kind: 'operator', name: 'founder-2', fresh: false, reportedAt: NOW - 900 }] : []),
-      { kind: 'operator', name: 'founder-3', fresh: false, reportedAt: null }],
-    blocksWindow: { from: 1, to: window, blocks: window },
-    countries: rows.map(([code, l, a, i, c, n, b]) => ({ code, miners: { located: l, active: a, inactive: i, connected: c }, nodes: n, blocks: b, blocksSharePercentE10: share(BigInt(b), BigInt(window)), rewardsWei: (BigInt(b) * 2n * WEI).toString() })),
-    unknown: { miners: 10 - located, blocks: window - blocks } };
+    sources: [{ kind: 'observer', name: 'explorer', fresh: true },
+      ...(state.reporters ? [{ kind: 'operator', name: 'founder-1', fresh: true }, { kind: 'operator', name: 'founder-2', fresh: false }] : []),
+      { kind: 'operator', name: 'founder-3', fresh: false }],
+    countries: rows.map(([code, miners, n]) => ({ code, miners, nodes: n })) };
 }
+function geographyV2() {
+  return { schema: 'pocol-miners-geography-v2', ...identity, generatedAt: NOW, height: 8640, blockHash: hash('b', 8640),
+    database: { provider: 'DB-IP Lite', release: '2026-11', license: 'CC BY 4.0' },
+    miners: { registered: 10, active: 8, inactive: 2, eligible: 8, sharedRecently: 5, exited: 1, punished: 1, located: 3, unknown: 7, connected: 3, thetaInact: 360 },
+    nodes: { observed: 5, located: 5, unlocated: 0 }, sources: [{ kind: 'observer', name: 'explorer', fresh: true, reportedAt: NOW - 4 }],
+    blocksWindow: { from: 1, to: 8640, blocks: 8640 },
+    countries: [{ code: 'US', miners: { located: 3, active: 3, inactive: 1, connected: 3 }, nodes: 5, blocks: 6480, blocksSharePercentE10: '750000000000', rewardsWei: (12n * WEI).toString() }],
+    unknown: { miners: 7, blocks: 2160 } };
+}
+// The map view's text without its notes (which say what is not published), and the words it must never show again.
+const mapViewText = (page) => page.evaluate(() => { const c = document.querySelector('#pocol-miners-map').cloneNode(true); c.querySelectorAll('.map-note').forEach((n) => n.remove()); return c.textContent; });
+const GONE_EN = /connected|block window|blocks \(last|blocks mined|% of blocks|reward|last report|no report yet|located, not eligible|eligible \(registry\)/i;
+const GONE_AR = /متصل|الكتل المعدّنة|الكتل \(آخر|من الكتل|نافذة الكتل|مكافآت|آخر تقرير|لا تقرير بعد|غير مؤهل|مؤهل \(السجل\)/;
+// A time as the module writes it, formatted in the page (its time zone and Intl data).
+const timeIn = (page, t) => page.evaluate((u) => new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(u * 1000)), t);
 
 // ---- the fake chain the bundle reads (the Overview's refresh and the account dialog) ----
 function rpc(call) {
@@ -375,10 +395,10 @@ try {
   {
     const { page, state, close } = await open(newState(), { hash: '#page=Miner%20map', clock: true });
     await until(page, () => document.querySelectorAll('#pocol-miners-map .pocol-marker').length > 0, 20000, 'the map');
-    const jp = await page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-marker[data-codes="JP"] .pocol-marker-core').getAttribute('class'));
-    check('a country whose located miner is not eligible is not drawn in the eligible blue (F2)', jp === 'pocol-marker-core is-other', jp);
-    const us = await page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-marker[data-codes="US"] .pocol-marker-core').getAttribute('class'));
-    check('a country with eligible miners keeps the blue core', us === 'pocol-marker-core', us);
+    const cores = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-marker')].map((m) => [m.querySelector('.pocol-marker-core').getAttribute('class'),
+      [...m.querySelectorAll('.pocol-ring')].map((r) => r.getAttribute('class')).join(',')].join('|')));
+    check('every miner marker has the blue core and one full ring: no eligible / other split (PR D1)', cores.length > 0 && cores.every((c) => c === 'pocol-marker-core|pocol-ring is-active'), JSON.stringify(cores));
+    check('a country with a single located miner is shown, labelled with its located count only', await page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-marker[data-codes="JP"]')?.getAttribute('aria-label')) === 'Japan: 1 located miners');
     await page.focus('#pocol-miners-map .pocol-marker[data-codes="JP"]');
     await page.keyboard.press('Enter');
     await until(page, () => document.querySelector('#pocol-miners-map .pocol-country-panel h3')?.textContent === 'Japan', 5000, 'the Japan panel');
@@ -405,7 +425,7 @@ try {
     await close();
     const ov = await open(newState());
     const legend = await until(ov.page, () => document.querySelector('#pocol-miners-map-compact .map-legend')?.innerText, 20000, 'the Overview legend');
-    check('the Overview legend names the "Located, not eligible" key when a country has one', /Located, not eligible/.test(legend) && /Eligible \(registry\)/.test(legend), legend);
+    check('the Overview legend has the located-miners key and no eligibility key', /Located miners/.test(legend) && !/Located, not eligible|Eligible \(registry\)/.test(legend), legend);
     await ov.close();
   }
   {
@@ -418,7 +438,7 @@ try {
     await until(page, () => document.querySelector('#pocol-miners-map .pocol-marker.is-selected')?.getAttribute('data-codes') === 'DE FR', 5000, 'France selected in the Germany and France cluster');
     await page.focus('#pocol-miners-map .pocol-marker[data-codes="DE FR"]');
     // Poland now has the most located miners: it seeds a cluster with Germany and France is left on its own.
-    state.extra = [['PL', 3, 2, 0, 0, 1, 100]];
+    state.extra = [['PL', 3, 1]];
     const geographyAsked = () => state.asked.filter((a) => a.includes('miner-geography')).length, loads = geographyAsked();
     await page.clock.fastForward(31000);
     const split = await until(page, () => { const c = [...document.querySelectorAll('#pocol-miners-map .pocol-marker')].map((m) => m.getAttribute('data-codes')); return c.includes('FR') && c.some((x) => x.split(' ').includes('PL') && x.split(' ').includes('DE')) && c; }, 10000, 'the split cluster after the refresh');
@@ -439,20 +459,26 @@ try {
     const text = await page.evaluate(() => document.querySelector('#pocol-miners-map').innerText);
     check('the map page has the bundle subtitle, not the old notice', (await page.evaluate(() => document.querySelector('.page-heading p').textContent)) === 'Registered miners by country where an operator node reports it; every other miner is Unknown.'
       && !/Miner locations are unavailable/.test(await page.evaluate(() => document.body.innerText)));
-    check('the statistics: 10 registered, 7 located (3 Unknown), 4 connected, network nodes', /Registered miners\s+10/.test(text) && /Located miners\s+7/.test(text) && /3 Unknown/.test(text) && /Connected miners\s+4/.test(text) && /Network nodes\s+15/.test(text), text.slice(0, 600));
+    check('the statistics: 10 registered, 7 located (3 Unknown, no confirmed operator report), network nodes; no Connected card', /Registered miners\s+10/.test(text) && /Located miners\s+7\s+3 Unknown \(no confirmed operator report\)/.test(text)
+      && /Network nodes\s+15\s+13 located · 2 not locatable/.test(text) && !/Connected/.test(text), text.slice(0, 600));
     // Stage 4 PR A2: the registry's own categories, network-wide; activity only from shares credited on chain.
     check('the activity categories: 8 eligible, 5 actively mining (on-chain), 3 inactive, 1 exited / 1 punished, each with its definition',
       /Eligible miners\s+8\s+Active record, not punished, bond held or accruing: allowed to mine, not proof of mining/.test(text)
       && /Actively mining \(on-chain\)\s+5\s+A share credited on chain within the last 360 blocks\. Connections and reports never count\./.test(text)
       && /Inactive miners\s+3\s+Eligible, with no share credited within the last 360 blocks/.test(text) && /Exited \/ punished\s+1 \/ 1/.test(text), text.slice(0, 1200));
     check('no "Active, sharing" figure is left', !/Active, sharing|active and sharing/i.test(text), text.slice(0, 1200));
-    check('the metric cards keep the explorer\'s layout: two full rows of four', await page.evaluate(() => document.querySelectorAll('#pocol-miners-map .pocol-metrics > .metric').length) === 8);
+    const cards = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-metrics > .metric')].map((m) => m.querySelector('.metric-label').textContent));
+    check('the seven metric cards: registered, eligible, actively mining (on-chain), inactive, exited / punished, located, network nodes',
+      JSON.stringify(cards) === JSON.stringify(['Registered miners', 'Eligible miners', 'Actively mining (on-chain)', 'Inactive miners', 'Exited / punished', 'Located miners', 'Network nodes']), JSON.stringify(cards));
+    const grid = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-metrics > .metric')].map((m) => Math.round(m.getBoundingClientRect().top)));
+    check('at 1440 px the explorer\'s grid lays them out as a row of four and a row of three', new Set(grid.slice(0, 4)).size === 1 && new Set(grid.slice(4)).size === 1 && grid[4] > grid[0], JSON.stringify(grid));
+    check('the map subtitle says it is updated every 30 minutes', /Registered miners by country, where an operator node reports it · updated every 30 minutes · block #8,640/.test(text));
     check('the choropleth colours the countries with located miners', await page.evaluate(() => ['US', 'DE', 'FR', 'JP'].every((c) => document.querySelector(`#pocol-miners-map path[data-country="${c}"]`).classList.contains('has-miners'))
       && !document.querySelector('#pocol-miners-map path[data-country="NL"]').classList.contains('has-miners')));
     const world = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-marker')].map((m) => m.getAttribute('data-codes')));
     check('at the world view Germany and France are one cluster with their count', world.some((c) => c.split(' ').includes('DE') && c.split(' ').includes('FR')) && world.includes('US'), JSON.stringify(world));
-    check('the US marker shows its eligible miners and no activity segment', await page.evaluate(() => { const m = document.querySelector('#pocol-miners-map .pocol-marker[data-codes="US"]'); return !!m.querySelector('.pocol-ring.is-active') && !m.querySelector('.pocol-ring.is-inactive') && /3 located miners, 3 eligible$/.test(m.getAttribute('aria-label')); }));
-    check('a country without an eligible located miner has the "located, not eligible" ring', await page.evaluate(() => { const m = document.querySelector('#pocol-miners-map .pocol-marker[data-codes="JP"]'); return !!m.querySelector('.pocol-ring.is-other') && !m.querySelector('.pocol-ring.is-active') && /1 located miners, 0 eligible$/.test(m.getAttribute('aria-label')); }));
+    check('the US marker shows its located miners only', await page.evaluate(() => { const m = document.querySelector('#pocol-miners-map .pocol-marker[data-codes="US"]'); return m.querySelectorAll('.pocol-ring').length === 1 && !!m.querySelector('.pocol-ring.is-active') && m.getAttribute('aria-label') === 'United States of America: 3 located miners'; }));
+    check('the legend has the located-miners key, no "Located, not eligible" key', await page.evaluate(() => { const l = document.querySelector('#pocol-miners-map .map-legend').innerText; return /Located miners/.test(l) && !/not eligible|Eligible/.test(l) && !document.querySelector('#pocol-miners-map .pocol-key.is-other'); }));
     await page.focus('#pocol-miners-map .pocol-marker.is-cluster');
     await page.keyboard.press('Enter');
     const zoomed = await until(page, () => { const c = [...document.querySelectorAll('#pocol-miners-map .pocol-marker')].map((m) => m.getAttribute('data-codes')); return c.includes('DE') && c.includes('FR') && c; }, 5000, 'the split cluster');
@@ -468,12 +494,24 @@ try {
     check('a click on a country without miners opens its panel saying so', panel === 'Brazil' && /No miner is located in Brazil/.test(await page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-country-panel').innerText)));
     await page.click('#pocol-miners-map .pocol-country-table button[aria-label="Show United States of America on the map"]');
     const us = await page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-country-panel').innerText);
-    check('the table selects a country: its panel gives located, share of registered, eligible, connected, nodes, blocks and rewards, and no activity',
-      /United States of America/.test(us) && /Share of registered miners\s+30.00%/.test(us) && /Eligible\s+3/.test(us) && !/Active|Inactive/.test(us) && /Network nodes\s+5/.test(us) && /Blocks mined \(last 8,640 blocks\)\s+3,000/.test(us), us);
+    const panelRows = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-country-stats > div')].map((d) => d.innerText.replace(/\s+/g, ' ')));
+    check('the table selects a country: its panel gives located miners, share of registered miners and network nodes only',
+      /United States of America/.test(us) && JSON.stringify(panelRows) === JSON.stringify(['Located miners 3', 'Share of registered miners 30.00%', 'Network nodes 5']) && !/Eligible|Connected|Blocks|rewards|Active|Inactive/.test(us), JSON.stringify(panelRows));
     const table = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-country-table tbody tr')].map((r) => r.innerText.replace(/\s+/g, ' ')));
-    check('the country table has every country and Unknown as its own row, with % of registered miners and the eligible count', table.length === COUNTRIES.length + 1 && /^US United States of America 3 30.00% 3 2 5 /.test(table[0]) && /^Unknown \(no operator report\) 3 30.00% 2 /.test(table.at(-1)), JSON.stringify(table));
-    check('the country table heads Located, %, Eligible, Connected: no Active or Inactive column', (await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-country-table thead th')].map((t) => t.textContent).join('|'))) === 'Country|Located miners|% of registered|Eligible|Connected|Nodes|Blocks (last 8,640)|% of blocks|Mining rewards');
-    check('the sources list the observer and each operator with freshness; the database and window are named', /Observer node of this explorer/.test(text) && /founder-1/.test(text) && /Not fresh/.test(text) && /No report yet/.test(text) && /DB-IP Lite 2026-11 · CC BY 4.0/.test(text), text.slice(-900));
+    check('the country table has every country and Unknown as its own row: located miners, % of registered, nodes; Unknown with its unlocated nodes',
+      table.length === COUNTRIES.length + 1 && table[0].trim() === 'US United States of America 3 30.00% 5' && table[3].trim() === 'JP Japan 1 10.00% 1'
+      && table.at(-1).trim() === 'Unknown (no confirmed operator report) 3 30.00% 2', JSON.stringify(table));
+    check('the country table heads Country, Located miners, % of registered, Nodes', (await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-country-table thead th')].map((t) => t.textContent).join('|'))) === 'Country|Located miners|% of registered|Nodes');
+    const sources = await page.evaluate(() => ({ head: [...document.querySelectorAll('#pocol-miners-map .pocol-sources thead th')].map((t) => t.textContent).join('|'),
+      rows: [...document.querySelectorAll('#pocol-miners-map .pocol-sources tbody tr')].map((r) => r.innerText.replace(/\s+/g, ' ').trim()),
+      facts: [...document.querySelectorAll('#pocol-miners-map .pocol-facts > div')].map((d) => d.innerText.replace(/\s+/g, ' ').trim()) }));
+    check('the sources list each source with its kind and status Fresh / Not fresh only (no report time)', sources.head === 'Source|Kind|Status'
+      && JSON.stringify(sources.rows) === JSON.stringify(['explorer Observer node of this explorer Fresh', 'founder-1 Operator node report Fresh', 'founder-2 Operator node report Not fresh', 'founder-3 Operator node report Not fresh']), JSON.stringify(sources));
+    check('the facts: the answer\'s block and epoch start, updated every 30 minutes with the next update, the country database; no block window',
+      JSON.stringify(sources.facts) === JSON.stringify([`Answer Block #8,640 · period from ${await timeIn(page, EPOCH_START)}`, `Updated Computed once every 30 minutes · next update ${await timeIn(page, EPOCH_START + EPOCH)}`,
+        'Country database DB-IP Lite 2026-11 · CC BY 4.0 · converted to PoCol’s internal format']), JSON.stringify(sources.facts));
+    const view = await mapViewText(page);
+    check('the map view shows no blocks, rewards, connected or report-time text (PR D1)', !GONE_EN.test(view), (GONE_EN.exec(view) || [''])[0] + ' … ' + view.slice(0, 300));
     const at = await attributionOf(page, '#pocol-miners-map');
     check('the attribution gives DB-IP\'s wording linked to db-ip.com, the CC BY 4.0 licence linked and the conversion notice',
       at.text === ATTRIBUTION_EN && linksAre(at.links, ATTRIBUTION_LINKS), JSON.stringify(at));
@@ -481,6 +519,10 @@ try {
       at.sources === 'DB-IP Lite 2026-11 · CC BY 4.0 · converted to PoCol’s internal format' && linksAre(at.sourceLinks, [['DB-IP Lite 2026-11', 'https://db-ip.com'], ['CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/']]), JSON.stringify(at));
     check('the attribution and the stated limits are shown', /Map: Natural Earth · IP Geolocation by DB-IP, licensed under CC BY 4.0 and converted to PoCol’s internal format/.test(text.replace(/\s+/g, ' ')) && /known only for miners whose node runs an operator reporter/.test(text) && /VPN exits, NAT and hosting providers/.test(text), text.slice(-1500));
     check('the stated limits say eligibility is not mining and that connections, reports and blocks never count as mining', /Eligible means a registry record may mine; it does not show that its miner is mining/.test(text) && /node connections, operator reports and blocks won never count as mining/.test(text));
+    check('the notes state the 30-minute epochs, the two-period confirmation, the single-miner rule and that nothing else is published per country; no rewards note',
+      /The map is computed once every 30 minutes/.test(text) && /number of located miners appears, or rises, only after two consecutive periods of 30 minutes agree; a decrease is shown at once/.test(text)
+      && /A country is shown even when a single located miner is there/.test(text) && /no blocks, mining rewards or mining activity/.test(text) && !/exact only from the index start/.test(text)
+      && (await page.evaluate(() => document.querySelectorAll('#pocol-miners-map .map-note p').length)) === 6, text.slice(-1500));
     await page.click('#pocol-miners-map .pocol-segmented button[data-layer="nodes"]');
     const nodes = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-marker')].map((m) => m.getAttribute('data-codes')).join(' '));
     check('the Network nodes layer places nodes (the Netherlands too) and leaves out a country without a shape', nodes.includes('NL') && !nodes.includes('GI'), nodes);
@@ -493,6 +535,14 @@ try {
     check('the Arabic map names countries in Arabic', /الولايات المتحدة/.test(arText));
     check('the Arabic activity categories use the same terms', /المعدّنون المؤهلون\s+8/.test(arText) && /يعدّنون فعليًا \(على السلسلة\)\s+5/.test(arText) && /المعدّنون غير النشطين\s+3/.test(arText)
       && /خرجوا \/ معاقَبون\s+1 \/ 1/.test(arText) && !/نشط ويشارك/.test(arText), arText.slice(0, 1200));
+    const arCards = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-metrics > .metric .metric-label')].map((m) => m.textContent));
+    check('the seven Arabic cards: located miners and network nodes in the repository\'s terms, no connected card', arCards.length === 7 && arCards[5] === 'معدّنون معروفو الموقع' && arCards[6] === 'عقد الشبكة' && !arCards.some((c) => /متصل/.test(c)), JSON.stringify(arCards));
+    check('the Arabic table heads, panel rows and sources say the same', (await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-country-table thead th')].map((t) => t.textContent).join('|'))) === 'الدولة|معروفو الموقع|% من المسجّلين|العقد'
+      && /عقد الشبكة/.test(await page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-country-panel').innerText))
+      && /يُحسب مرة واحدة كل 30 دقيقة · التحديث التالي/.test(arText) && /الفترة من/.test(arText) && /غير معروف \(لا تقرير مؤكَّد من مشغّل\)/.test(arText)
+      && /تُحسب الخريطة مرة واحدة كل 30 دقيقة/.test(arText) && /تُعرض الدولة حتى لو كان فيها معدّن واحد معروف الموقع/.test(arText), arText.slice(-1500));
+    const arView = await mapViewText(page);
+    check('the Arabic map view shows no blocks, rewards, connected or report-time text', !GONE_AR.test(arView), (GONE_AR.exec(arView) || [''])[0]);
     const atAr = await attributionOf(page, '#pocol-miners-map');
     check('the Arabic attribution keeps DB-IP\'s wording and both links, with the licence and the conversion notice in Arabic',
       atAr.text === ATTRIBUTION_AR && linksAre(atAr.links, ATTRIBUTION_LINKS)
@@ -501,17 +551,18 @@ try {
     await shot(page, 'map-ar-1440');
     await page.click('#pocol-miners-map .pocol-lang button[data-lang="en"]');
     await close();
-    // A gateway from before PR A2: the activity cards say the figure is not reported, and nothing is guessed.
-    const older = await open(newState({ noActivity: true }), { hash: '#page=Miner%20map' });
-    const t0 = await until(older.page, () => document.querySelectorAll('#pocol-miners-map .pocol-marker').length > 0 && document.querySelector('#pocol-miners-map').innerText, 20000, 'the map from an older gateway');
-    check('an older gateway: eligible shown, actively mining and inactive not reported (—)', /Eligible miners\s+8/.test(t0) && /Actively mining \(on-chain\)\s+—\s+Not reported by this gateway version/.test(t0)
-      && /Inactive miners\s+—\s+Not reported by this gateway version/.test(t0), t0.slice(0, 1200));
+    // A gateway from before PR D1 (a v2 answer): refused whole, nothing of it shown (gateway and page ship together).
+    const older = await open(newState({ v2: true }), { hash: '#page=Miner%20map' });
+    const t0 = await until(older.page, () => /failed validation/.test(document.querySelector('#pocol-miners-map')?.innerText || '') && document.querySelector('#pocol-miners-map').innerText, 20000, 'the map from an older gateway');
+    check('an older (v2) gateway: the answer failed validation (schema) and no card, marker, country or reward is shown',
+      /Miner geography is unavailable/.test(t0) && /The answer failed validation \(schema\), so none of it is shown\./.test(t0) && !/Registered miners|Located miners|United States|PCOL|reward/i.test(t0)
+      && (await older.page.evaluate(() => document.querySelectorAll('#pocol-miners-map .pocol-marker, #pocol-miners-map .metric, #pocol-miners-map table').length)) === 0, t0.slice(0, 600));
     await older.close();
     // Without operator reports.
     const none = await open(newState({ reporters: false }), { hash: '#page=Miner%20map' });
     const t2 = await until(none.page, () => document.querySelectorAll('#pocol-miners-map .pocol-marker').length > 0 && document.querySelector('#pocol-miners-map').innerText, 20000, 'the map without reporters');
     check('without operator reports every miner is Unknown, the page says so and opens on the nodes layer',
-      /No operator node reports a miner yet, so every registered miner is Unknown/.test(t2) && (await none.page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-segmented [aria-pressed="true"]').dataset.layer)) === 'nodes', t2.slice(0, 500));
+      /No operator node reports a miner yet, or no reported country is confirmed yet \(two consecutive periods of 30 minutes\), so every registered miner is Unknown/.test(t2) && (await none.page.evaluate(() => document.querySelector('#pocol-miners-map .pocol-segmented [aria-pressed="true"]').dataset.layer)) === 'nodes', t2.slice(0, 500));
     await none.close();
     // Without a GeoIP database: only the map's own source is credited; no DB-IP or licence link is shown.
     const nodb = await open(newState({ reporters: false, noDatabase: true }), { hash: '#page=Miner%20map' });
@@ -548,6 +599,12 @@ try {
       const wide = sw <= iw + 1 ? [] : await page.evaluate((w) => [...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > w + 1 && !e.parentElement.closest('.table-wrap'))
         .slice(0, 6).map((e) => `${e.tagName}.${e.getAttribute('class')} ${Math.round(e.getBoundingClientRect().right)}`), iw);
       check(`${tab.replace('%20', ' ')} at ${width} px (${lang}) has no horizontal page scroll`, sw <= iw + 1, `${sw} > ${iw}: ${wide.join(' | ')}`);
+      if (id === 'pocol-miners-map') {
+        // The seven cards in the explorer's own grid: equal widths, no overlap, each inside the page.
+        const r = await page.evaluate(() => [...document.querySelectorAll('#pocol-miners-map .pocol-metrics > .metric')].map((m) => { const b = m.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; }));
+        const overlap = r.some((a, i) => r.some((b, j) => j > i && a[0] < b[2] - 1 && b[0] < a[2] - 1 && a[1] < b[3] - 1 && b[1] < a[3] - 1));
+        check(`the map's seven cards at ${width} px (${lang}) keep the grid: equal widths, no overlap`, r.length === 7 && !overlap && r.every((b) => Math.abs((b[2] - b[0]) - (r[0][2] - r[0][0])) < 1.5 && b[0] >= 0 && b[2] <= iw + 1), JSON.stringify(r.map((b) => b.map(Math.round))));
+      }
       if (width !== 1440) await shot(page, `${id.replace('pocol-', '')}-${lang}-${width}`);
       await close();
     }

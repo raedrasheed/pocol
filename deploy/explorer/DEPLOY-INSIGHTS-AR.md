@@ -353,8 +353,10 @@ sudo python3 deploy/explorer/install_explorer_gateway.py --site "$D" --geoip-db 
 يحفظ نسخة احتياطية مما يستبدله في `/var/backups/pocol-explorer-gateway/<التاريخ>-<الوقت>-<pid>/`
 (`Caddyfile.before` و `file-<n>.before` و `state.json`)، ويكتب الملفات والقاعدة والوحدة، ويعيد تشغيل البوابة ويفحصها
 محليًا، ثم يعيد تحميل Caddy ويفحص عبر HTTPS بالاسم العام وشهادة موثوقة كل ملف ثابت والترويسات و `/api/health.php`
-و `/api/rpc.php` و `/rpc` و `/health` و `/api/holders.php` و `/api/miner-geography.php` (بياناتهما أو 503 ما دام الفهرس
-بلا لقطة) والمسارات المخفية ومسارَي Studio والصنبور إن وُجدا. يطبع `INSTALLED` و `PASS` و `Miner map` و
+و `/api/rpc.php` و `/rpc` و `/health` و `/api/holders.php` و `/api/miner-geography.php` (`pocol-miners-geography-v3`)
+(بياناتهما أو 503 ما دام الفهرس بلا لقطة) والمسارات المخفية ومسارَي Studio والصنبور إن وُجدا. ويثبّت هذا التشغيل الواحد
+خريطة المعدّنين في البوابة وصفحة المستكشف من هذه النسخة معًا: صيغة الخريطة v3، وهي غير متوافقة مع v2، فلا تعرض الصفحة
+شيئًا من رد v2 ويفشل فحص HTTPS عليه. يطبع `INSTALLED` و `PASS` و `Miner map` و
 `Backup: /var/backups/pocol-explorer-gateway/...`. **دوّن مسار النسخة الاحتياطية.** عند أي فشل يسترجع الحالة السابقة
 وحده (`INSTALL FAILED`)؛ وإذا تعثّرت خطوة استرجاع يطبع `ROLLBACK INCOMPLETE`، فاتبع عندها 6.2.
 
@@ -376,8 +378,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/j
 - عند الجاهزية: `"chainId"` بمعرّف السلسلة المعلن، وارتفاع اللقطة قريب من رأس العقدة، و `verification.complete` صحيحة مع
   `unlocatedWei` تساوي "0". الحسابات الوحيدة في تكوين PoCol Mainnet هي المؤسسون الأربعة، فأي فرق يعني حسابًا لا يمكن
   اكتشافه (F-104): يُنشر ولا يُخفى؛ سجّله مع ارتفاعه.
-- `/api/miner-geography.php`: `miners.registered` يساوي عدد سجلات المعدّنين، و `located` صفر و `unknown` يساوي
-  `registered` (لا مبلّغين)، والمصدر `explorer` حديث، و `database.release` هو الشهر الذي بنيته (أو `database` تساوي
+- `/api/miner-geography.php`: `schema` تساوي `pocol-miners-geography-v3`، و `generatedAt` بداية الفترة الحالية
+  ومدتها 30 دقيقة (من مضاعفات `epochSeconds` التي تساوي 1800؛ ويُقدَّم الرد نفسه حتى الفترة التالية)، و
+  `miners.registered` يساوي عدد سجلات المعدّنين، و `located` صفر و `unknown` يساوي `registered` (لا مبلّغين)، والمصدر `explorer` حديث، و `database.release` هو الشهر الذي بنيته (أو `database` تساوي
   null بلا قاعدة). لا يظهر في الرد أي عنوان IP أو رمز مشتق بمفتاح أو عنوان معدّن.
 - رمز الاستجابة الأخير 503 (التقارير غير مفعّلة).
 - في المتصفح: قسم Holders وقسم Miner map وبطاقة الخريطة في Overview، بالإنجليزية وبالعربية (مفتاح EN | العربية).
@@ -463,8 +466,10 @@ sudo systemctl start pocol-explorer-gateway.service
    واحدة للعقدة في كل تشغيل) ويشغّل قبل بدء المؤقّت تجربة جافة يطبع تقريرها للمراجعة: رأس سلسلة العقدة وعنوان التعدين الخاص بها ورموز أقرانها ودولهم، بلا أي عنوان IP، ولا يُرسل منها شيء. يحتاج الخادم اتصال HTTPS
    صادرًا إلى explorer.pocol.net، وأي تغيير في الجدار الناري قرار المالك.
 4. تحقّق: `systemctl list-timers pocol-geo-reporter.timer` و `journalctl -u pocol-geo-reporter.service -n 5`
-   (`SENT: ...`)، وفي `/api/miner-geography.php` يظهر المصدر `founder-N` حديثًا ويُحتسب معدّن ذلك الخادم في
-   `miners.located`. المؤسس 4 (حاسوب المالك بنظام Windows) بلا أداة تقارير، فيبقى معدّنه «غير معروف».
+   (`SENT: ...`)، وفي `/api/miner-geography.php` (رد واحد لكل فترة مدتها 30 دقيقة): يظهر المصدر `founder-N` حديثًا
+   منذ أول فترة تُحسب بعد أول تقرير من الخادم، ويُحتسب معدّن ذلك الخادم في `miners.located` منذ الفترة التي تليها، بعد
+   أن تتفق فترتان متتاليتان (بعد نحو 30 إلى 60 دقيقة من أول تقرير؛ ولا يحدث ذلك أبدًا في الفترة الأولى بعد إعادة تشغيل
+   البوابة، ومنها ما بعد الخطوة 2). ولا يعرض صف الدولة عندها إلا معدّنيها معروفي الموقع وعقد الشبكة فيها. المؤسس 4 (حاسوب المالك بنظام Windows) بلا أداة تقارير، فيبقى معدّنه «غير معروف».
 5. الإزالة: `sudo python3 deploy/explorer/install_geo_reporter.py --uninstall` على الخادم (يبقى ملف الاعتماد)؛ وعلى
    البوابة احذف `geo-reporters.json` ثم أعد الخطوات 2 إلى 4 (يُحذف ملف الإضافة أيضًا؛ وحذف الملف دون إعادة تشغيل المثبّت
    يمنع البوابة من البدء لأن `LoadCredential=` يحتاجه).

@@ -155,8 +155,13 @@ contract) add four paths that never had a PHP relay:
   repeated key; 409 `{"error":"The holder snapshot changed. Refreshing.","reset":true}` for a pinned snapshot that is
   gone or no longer canonical; 503 without the index or before its first snapshot.
 - `/api/holders-stats.php`: GET or HEAD; the statistics of the newest snapshot (`pocol-holders-stats-v1`).
-- `/api/miner-geography.php`: GET or HEAD; the miner map (`pocol-miners-geography-v2`): registry counts, located and
-  Unknown miners, network nodes by country and the sources; 503 before the holders index has a registry snapshot.
+- `/api/miner-geography.php`: GET or HEAD; the live miner map (`pocol-miners-geography-v3`, Stage 4 Revision 5 §5.2):
+  network-wide registry counts, located and Unknown miners and network nodes, per country only the located miners and
+  the network nodes (no blocks, rewards, activity or "connected"), and the sources by kind, name and freshness; one
+  answer per aligned 30-minute epoch, a country's located-miner count published, when it appears or rises, once two consecutive epochs agree (nodes without
+  this wait); 503
+  before the holders index has a registry snapshot. Not backward compatible with v2: the gateway and the explorer page
+  ship together in one installer run.
 - `/api/geo-report.php`: POST only; an operator node report signed with its reporter's key (204, or 400, 401, 409, 413,
   415, 429, 503 without the reporters' credential).
 

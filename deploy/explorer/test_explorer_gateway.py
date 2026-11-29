@@ -370,15 +370,17 @@ class InstallerTests(unittest.TestCase):
         good = SimpleNamespace(getheader=good_headers.get)
         data = lambda schema, **kw: json.dumps({'data': dict({'schema': schema, **params}, **kw)}).encode()
         ok = {('GET', '/api/holders.php'): (200, good, data('pocol-holders-v1')),
-              ('GET', '/api/miner-geography.php'): (200, good, data('pocol-miners-geography-v2'))}
+              ('GET', '/api/miner-geography.php'): (200, good, data('pocol-miners-geography-v3'))}
         with patch.object(installer, 'tls', side_effect=answers(ok)) as tls:
             installer.verify_https(network, files, False)
             asked = [c.args[:2] for c in tls.call_args_list]
             self.assertIn(('GET', '/api/holders.php'), asked); self.assertIn(('GET', '/api/miner-geography.php'), asked)
-        for path, schema in (('/api/holders.php', 'pocol-holders-v1'), ('/api/miner-geography.php', 'pocol-miners-geography-v2')):
+        # The miner map is pocol-miners-geography-v3 (the live-map contract): an older gateway's v2 answer fails.
+        for path, schema, older in (('/api/holders.php', 'pocol-holders-v1', 'pocol-holders-v2'),
+                                    ('/api/miner-geography.php', 'pocol-miners-geography-v3', 'pocol-miners-geography-v2')):
             for answer in ((502, good, b''), (404, good, b'{"error":"Not found"}'), (503, bare, b'{"error":"x"}'),
                            (503, good, b'{}'), (200, good, data(schema, chainId=NET['chainId'] + 1)),
-                           (200, good, data('pocol-holders-v2')), (200, good, b'{"error":"x"}')):
+                           (200, good, data(older)), (200, good, data('pocol-holders-v2')), (200, good, b'{"error":"x"}')):
                 with self.subTest(path=path, answer=answer[2][:40]), \
                         patch.object(installer, 'tls', side_effect=answers({('GET', path): answer})), \
                         self.assertRaisesRegex(RuntimeError, 'did not answer for the network'):

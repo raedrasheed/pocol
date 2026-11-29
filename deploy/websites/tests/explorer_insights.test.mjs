@@ -11,7 +11,8 @@
 //    HTML from strings.
 // 3. The module's pure functions (imported from a copy, as the browser ignores its exports): amounts from BigInt,
 //    percentages from integer ratios, the validators of the three answers (each broken field refused), clustering,
-//    zoom bounds, ring segments, choropleth ranges, axis ticks, the language choice, and EN/AR text parity.
+//    zoom bounds, choropleth ranges, axis ticks, the language choice, and EN/AR text parity (the live-map contract's
+//    v3 answer only: a v2 answer, a misaligned epoch, bad sums, a duplicate or empty country row are refused).
 // The pages themselves run in explorer_insights_browser.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -214,46 +215,81 @@ test('the statistics are validated: identities of the supply, shares, buckets, h
   })) { const d = statsFixture(); change(d.verification); assert.throws(() => M.validateStats(d, SHARED), M.Invalid, what); }
 });
 
+// The live-map contract (pocol-miners-geography-v3, Stage 4 Revision 5 §5.2): per country only the located miners and
+// the network nodes, one answer per aligned 30-minute epoch, sources by kind, name and freshness.
 function geoFixture() {
+  return { schema: 'pocol-miners-geography-v3', ...ID, generatedAt: 1795300200, epochSeconds: 1800, height: 8640, blockHash: h64('c'),
+    database: { provider: 'DB-IP Lite', release: '2026-11', license: 'CC BY 4.0' },
+    miners: { registered: 6, eligible: 4, sharedRecently: 3, exited: 1, punished: 1, located: 4, unknown: 2, thetaInact: 360 },
+    nodes: { observed: 8, located: 6, unlocated: 2 },
+    sources: [{ kind: 'observer', name: 'explorer', fresh: true }, { kind: 'operator', name: 'founder-1', fresh: true }, { kind: 'operator', name: 'founder-2', fresh: false }],
+    countries: [{ code: 'US', miners: 3, nodes: 3 }, { code: 'FR', miners: 1, nodes: 1 }, { code: 'DE', miners: 0, nodes: 1 }, { code: 'NL', miners: 0, nodes: 1 }] };
+}
+// The v2 answer of a gateway from before PR D1 (A2's fields included).
+function geoV2() {
   return { schema: 'pocol-miners-geography-v2', ...ID, generatedAt: 100, height: 8640, blockHash: h64('c'),
     database: { provider: 'DB-IP Lite', release: '2026-11', license: 'CC BY 4.0' },
-    miners: { registered: 4, active: 4, inactive: 1, exited: 0, punished: 0, located: 3, unknown: 1, connected: 3, thetaInact: 360 },
+    miners: { registered: 4, active: 4, inactive: 1, eligible: 4, sharedRecently: 3, exited: 0, punished: 0, located: 3, unknown: 1, connected: 3, thetaInact: 360 },
     nodes: { observed: 5, located: 5, unlocated: 0 },
-    sources: [{ kind: 'observer', name: 'explorer', fresh: true, reportedAt: 99 }, { kind: 'operator', name: 'founder-1', fresh: true, reportedAt: 90 }, { kind: 'operator', name: 'founder-2', fresh: false, reportedAt: null }],
+    sources: [{ kind: 'observer', name: 'explorer', fresh: true, reportedAt: 99 }],
     blocksWindow: { from: 1, to: 8640, blocks: 8640 },
     countries: [{ code: 'US', miners: { located: 3, active: 3, inactive: 1, connected: 3 }, nodes: 5, blocks: 6480, blocksSharePercentE10: '750000000000', rewardsWei: '12' }],
     unknown: { miners: 1, blocks: 2160 } };
 }
 
-test('the geography answer is validated: counts add up, shares are exact, nothing finer than a country', () => {
+test('the geography answer (v3) is validated: exactly its keys, aligned to its epoch, counts that add up, nothing finer than a country', () => {
   const ok = M.validateGeography(geoFixture(), SHARED);
-  assert.equal(ok.countries[0].blocksShare, 750000000000n); assert.equal(ok.unknownActive, 1);
-  // Stage 4 PR A2: a gateway without the activity categories leaves them null (the page then shows no activity figure).
-  assert.equal(ok.miners.eligible, null); assert.equal(ok.miners.sharedRecently, null);
-  const activity = geoFixture(); Object.assign(activity.miners, { eligible: 4, sharedRecently: 3 });
-  assert.deepEqual([M.validateGeography(activity, SHARED).miners.eligible, M.validateGeography(activity, SHARED).miners.sharedRecently], [4, 3]);
+  assert.deepEqual(Object.keys(ok).sort(), ['blockHash', 'countries', 'database', 'epochSeconds', 'generatedAt', 'height', 'miners', 'nodes', 'sources'].sort(), 'only v3 fields');
+  assert.deepEqual(ok.countries[0], { code: 'US', miners: 3, nodes: 3 }, 'per country only the located miners and the nodes');
+  assert.deepEqual(ok.sources[1], { kind: 'operator', name: 'founder-1', fresh: true }, 'a source is its kind, name and freshness');
+  assert.deepEqual(Object.keys(ok.miners).sort(), ['eligible', 'exited', 'located', 'punished', 'registered', 'sharedRecently', 'thetaInact', 'unknown']);
+  assert.equal(ok.epochSeconds, 1800); assert.equal(ok.generatedAt % 1800, 0);
   const noDb = geoFixture(); noDb.database = null; assert.equal(M.validateGeography(noDb, SHARED).database, null);
+  const lone = geoFixture(); lone.countries[1] = { code: 'FR', miners: 1, nodes: 0 }; lone.nodes = { observed: 7, located: 5, unlocated: 2 };
+  assert.equal(M.validateGeography(lone, SHARED).countries[1].miners, 1, 'a country with a single located miner is shown');
+  const none = geoFixture(); Object.assign(none.miners, { located: 0, unknown: 6 }); none.countries = [{ code: 'US', miners: 0, nodes: 3 }, { code: 'DE', miners: 0, nodes: 1 }, { code: 'FR', miners: 0, nodes: 1 }, { code: 'NL', miners: 0, nodes: 1 }];
+  assert.equal(M.validateGeography(none, SHARED).miners.located, 0, 'no miner located (no confirmed report): only nodes');
+  const minute = geoFixture(); minute.epochSeconds = 60; minute.generatedAt = 1795300260; assert.equal(M.validateGeography(minute, SHARED).epochSeconds, 60);
+  // An answer of a gateway from before PR D1 is refused whole: the page shows the "failed validation" state.
+  assert.throws(() => M.validateGeography(geoV2(), SHARED), /schema/, 'a v2 answer');
+  const v2named = geoV2(); v2named.schema = 'pocol-miners-geography-v3';
+  assert.throws(() => M.validateGeography(v2named, SHARED), M.Invalid, 'v2 fields under the v3 name');
   const broken = {
-    'located + unknown': (d) => { d.miners.unknown = 2; }, 'inactive ≤ active': (d) => { d.miners.inactive = 5; }, 'nodes': (d) => { d.nodes.unlocated = 1; },
-    'country code': (d) => { d.countries[0].code = 'usa'; }, 'country totals': (d) => { d.countries[0].nodes = 4; }, 'block share': (d) => { d.countries[0].blocksSharePercentE10 = '1'; },
-    'blocks add up': (d) => { d.unknown.blocks = 1; }, 'database': (d) => { d.database.provider = 'Other'; }, 'release': (d) => { d.database.release = '2026-13'; },
-    'source kind': (d) => { d.sources[0].kind = 'peer'; }, 'fresh without time': (d) => { d.sources[1].reportedAt = null; }, 'duplicate source': (d) => { d.sources[2].name = 'founder-1'; },
-    'window': (d) => { d.blocksWindow.blocks = 9000; }, 'country miners': (d) => { d.countries[0].miners.active = 4; },
-    'blocks without a located miner': (d) => { d.countries.push({ code: 'DE', miners: { located: 0, active: 0, inactive: 0, connected: 0 }, nodes: 0, blocks: 1, blocksSharePercentE10: '1157407407', rewardsWei: '0' }); d.unknown.blocks -= 1; },
-    'rewards known for some only': (d) => { d.nodes = { observed: 6, located: 6, unlocated: 0 }; d.countries.push({ code: 'DE', miners: { located: 0, active: 0, inactive: 0, connected: 0 }, nodes: 1, blocks: 0, blocksSharePercentE10: '0', rewardsWei: null }); },
-    'chain': (d) => { d.genesisHash = h64('d'); },
-    'eligible without sharedRecently': (d) => { d.miners.eligible = 4; }, 'sharedRecently without eligible': (d) => { d.miners.sharedRecently = 0; },
-    'eligible is not active': (d) => { Object.assign(d.miners, { eligible: 3, sharedRecently: 0 }); },
-    'sharedRecently above active − inactive': (d) => { Object.assign(d.miners, { eligible: 4, sharedRecently: 4 }); },
-    'sharedRecently not a count': (d) => { Object.assign(d.miners, { eligible: 4, sharedRecently: -1 }); },
+    'schema v1': (d) => { d.schema = 'pocol-miners-geography-v1'; }, 'chain': (d) => { d.genesisHash = h64('d'); }, 'chain ID': (d) => { d.chainId += 1; },
+    'misaligned generatedAt': (d) => { d.generatedAt += 1; }, 'epoch 0': (d) => { d.epochSeconds = 0; d.generatedAt = 0; },
+    'epoch over a day': (d) => { d.epochSeconds = 86401; d.generatedAt = 86401 * 20000; }, 'epoch not an integer': (d) => { d.epochSeconds = 1800.5; },
+    'no epoch': (d) => { delete d.epochSeconds; }, 'negative time': (d) => { d.generatedAt = -1800; },
+    'block hash': (d) => { d.blockHash = '0x12'; }, 'height': (d) => { d.height = -1; },
+    'located + unknown ≠ registered': (d) => { d.miners.unknown = 3; }, 'sharedRecently > eligible': (d) => { d.miners.sharedRecently = 5; },
+    'eligible > registered': (d) => { d.miners.eligible = 7; d.miners.sharedRecently = 0; }, 'exited > registered': (d) => { d.miners.exited = 7; },
+    'punished > registered': (d) => { d.miners.punished = 7; }, 'thetaInact 0': (d) => { d.miners.thetaInact = 0; },
+    'miners count negative': (d) => { d.miners.exited = -1; },
+    'nodes sum': (d) => { d.nodes.unlocated = 1; },
+    'countries miners ≠ located': (d) => { d.countries[0].miners = 2; }, 'countries nodes ≠ nodes.located': (d) => { d.countries[0].nodes = 2; d.countries[0].nodes = 4; },
+    'duplicate code': (d) => { d.countries[3].code = 'DE'; }, 'empty country row': (d) => { d.countries.push({ code: 'JP', miners: 0, nodes: 0 }); },
+    'country code': (d) => { d.countries[0].code = 'usa'; }, 'country miners an object (v2)': (d) => { d.countries[0].miners = { located: 3 }; },
+    'country order': (d) => { [d.countries[2], d.countries[3]] = [d.countries[3], d.countries[2]]; },
+    'country order by miners': (d) => { [d.countries[0], d.countries[1]] = [d.countries[1], d.countries[0]]; },
+    'database': (d) => { d.database.provider = 'Other'; }, 'release': (d) => { d.database.release = '2026-13'; }, 'database key': (d) => { d.database.url = 'x'; },
+    'source kind': (d) => { d.sources[0].kind = 'peer'; }, 'source name': (d) => { d.sources[1].name = 'Founder_1'; }, 'duplicate source': (d) => { d.sources[2].name = 'founder-1'; },
+    'source fresh': (d) => { d.sources[0].fresh = 1; },
   };
-  for (const [what, change] of Object.entries(broken)) { const d = geoFixture(); change(d); assert.throws(() => M.validateGeography(d, SHARED), M.Invalid, what); }
+  // Every key removed versus v2 is refused if it comes back, wherever it was.
+  const removed = {
+    'blocksWindow': (d) => { d.blocksWindow = { from: 1, to: 8640, blocks: 8640 }; }, 'unknown object': (d) => { d.unknown = { miners: 2, blocks: 0 }; },
+    'network-wide active': (d) => { d.miners.active = 4; }, 'network-wide inactive': (d) => { d.miners.inactive = 1; }, 'network-wide connected': (d) => { d.miners.connected = 3; },
+    'country blocks': (d) => { d.countries[0].blocks = 10; }, 'country block share': (d) => { d.countries[0].blocksSharePercentE10 = '0'; },
+    'country rewards': (d) => { d.countries[0].rewardsWei = '0'; }, 'country active': (d) => { d.countries[0].active = 3; },
+    'country connected': (d) => { d.countries[0].connected = 3; }, 'source reportedAt': (d) => { d.sources[0].reportedAt = 1795300199; },
+    'missing sharedRecently': (d) => { delete d.miners.sharedRecently; },
+  };
+  for (const [what, change] of Object.entries({ ...broken, ...removed })) { const d = geoFixture(); change(d); assert.throws(() => M.validateGeography(d, SHARED), M.Invalid, what); }
   assert.throws(() => M.readShared(undefined), M.Invalid, 'without the bundle\'s identity nothing is checked');
   assert.throws(() => M.readShared({ chainId: '1', genesisHash: h64('a'), countries: [] }), M.Invalid);
   assert.equal(SHARED.shapes.get('US').name, 'United States of America');
 });
 
-test('the map: projection, zoom bounds, clustering at the current zoom, ring segments, choropleth ranges', () => {
+test('the map: projection, zoom bounds, clustering at the current zoom, choropleth ranges; the marker has no eligibility split', () => {
   assert.deepEqual(M.project(-180, 90), [0, 0]); assert.deepEqual(M.project(180, -90), [1000, 500]); assert.deepEqual(M.project(0, 0), [500, 250]);
   assert.deepEqual(M.clampView({ x: -50, y: 900, w: 4000 }), { x: 0, y: 0, w: 1000, h: 500 });
   const z = M.zoomView({ x: 0, y: 0, w: 1000, h: 500 }, 2, 250, 125);
@@ -264,20 +300,13 @@ test('the map: projection, zoom bounds, clustering at the current zoom, ring seg
   const world = M.cluster(pts, 1000 / 1100), zoomed = M.cluster(pts, 250 / 1100);
   assert.deepEqual(world.map((c) => c.members.map((m) => m.key)), [['US'], ['DE', 'FR']], 'close countries share a marker at the world view');
   assert.equal(zoomed.length, 3, 'and separate once zoomed in');
-  // Stage 4 PR A2: a country shows eligible and other located miners, never a mining activity (network-wide only).
-  assert.deepEqual(M.ringSegments(4, 3).map((s) => [s.kind, +s.from.toFixed(3), +s.length.toFixed(3)]), [['active', 0, 0.75], ['other', 0.75, 0.25]]);
-  assert.deepEqual(M.ringSegments(3, 3).map((s) => s.kind), ['active']);
-  assert.deepEqual(M.ringSegments(0, 0), []);
-  // The marker core follows the legend: blue while a located miner is eligible (F2).
-  assert.equal(M.markerCore(null), '', 'the nodes layer is blue');
-  assert.equal(M.markerCore({ located: 3, active: 1 }), '');
-  assert.equal(M.markerCore({ located: 1, active: 0 }), 'is-other', 'located, none eligible: not the eligible blue');
-  assert.match(CSS, /\.pocol-marker-core\.is-other \{ fill: #fff; stroke: #c9d6e0; \}/);
-  // Each doc comment sits directly above the function it describes.
-  assert.match(SOURCE, /\/\*\* Ring segments [^/]*\*\/\nexport function ringSegments\(/, 'the ring segments comment is above ringSegments');
-  assert.match(SOURCE, /\/\*\* The marker core's class [^/]*\*\/\nexport function markerCore\(/, 'the marker core comment is above markerCore');
+  // PR D1: a marker shows a country's located count only; the eligible / other ring split and its legend key are gone.
+  assert.equal(M.ringSegments, undefined); assert.equal(M.markerCore, undefined);
+  assert.doesNotMatch(SOURCE, /is-other|legOther|legEligible|ringSegments|markerCore/);
+  assert.match(SOURCE, /marker\.append\(s\('circle', \{ class: 'pocol-marker-core', r \}\)\);/);
   assert.deepEqual(M.choroplethLevels(3), [{ level: 1, lo: 1, hi: 1 }, { level: 2, lo: 2, hi: 2 }, { level: 3, lo: 3, hi: 3 }]);
   assert.deepEqual(M.choroplethLevels(100).map((l) => [l.lo, l.hi]), [[1, 25], [26, 50], [51, 75], [76, 100]]);
+  assert.deepEqual(M.choroplethLevels(1), [{ level: 1, lo: 1, hi: 1 }], 'a single located miner has its own colour step');
   assert.deepEqual(M.choroplethLevels(0), []);
   assert.deepEqual(M.niceTicks(52), [0, 20, 40, 60]); assert.deepEqual(M.niceTicks(3), [0, 1, 2, 3]); assert.deepEqual(M.niceTicks(0), [0, 1]);
 });
@@ -287,11 +316,39 @@ test('the language: stored choice first, else the browser\'s; every text in both
   assert.equal(M.pickLanguage(null, 'ar-SA'), 'ar'); assert.equal(M.pickLanguage(null, 'fr'), 'en'); assert.equal(M.pickLanguage('xx', undefined), 'en');
   const keys = (o, p = '') => Object.entries(o).flatMap(([k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? keys(v, p + k + '.') : [p + k])).sort();
   assert.deepEqual(keys(M.TEXTS.ar), keys(M.TEXTS.en), 'the same keys in Arabic and English');
-  for (const k of ['notes', 'mapNotes', 'attribution']) assert.equal(M.TEXTS.ar[k].length, M.TEXTS.en[k].length, k);
+  for (const k of ['notes', 'attribution']) assert.equal(M.TEXTS.ar[k].length, M.TEXTS.en[k].length, k);
+  assert.equal(M.TEXTS.ar.mapNotes('p').length, M.TEXTS.en.mapNotes('p').length, 'mapNotes');
   const arabic = JSON.stringify(Object.values(M.TEXTS.ar).map((v) => (typeof v === 'function' ? v(1, 2, 3, 4) : v)));
   assert.doesNotMatch(arabic, /[٠-٩]/, 'Western digits only');
   // The stated limits (§7) are in both languages.
-  assert.equal(M.TEXTS.en.mapNotes.length, 5); assert.equal(M.TEXTS.en.notes.length, 5);
+  assert.equal(M.TEXTS.en.mapNotes('30 minutes').length, 6); assert.equal(M.TEXTS.en.notes.length, 5);
+  // PR D1 (§5.2): the map's texts name no connected miner, no block window and no rewards; the notes say only that none
+  // is published per country, and state the 30-minute epochs, the two-period confirmation and the single-miner rule.
+  const mapKeys = (lang) => { const k = Object.keys(M.TEXTS[lang]); return k.slice(k.indexOf('mapBar')); };
+  assert.deepEqual(mapKeys('ar'), mapKeys('en'));
+  const shown = (v) => (typeof v === 'function' ? v(1, 2, 3, 4) : v);
+  for (const [lang, banned] of [['en', /Connected|connected miners|Blocks \(last|Blocks mined|rewards|Last report|No report yet/i], ['ar', /متصل(?!ة)|الكتل \(آخر|الكتل المعدّنة|مكافآت|آخر تقرير|لا تقرير بعد/]]) {
+    for (const k of mapKeys(lang).filter((k) => k !== 'mapNotes' && k !== 'noReporter')) assert.doesNotMatch(JSON.stringify(shown(M.TEXTS[lang][k])), banned, `${lang}.${k}`);
+    const notes = M.TEXTS[lang].mapNotes(M.TEXTS[lang].period(1800)), rewards = lang === 'en' ? /rewards/ : /مكافآت/;
+    assert.deepEqual(notes.map((n, i) => (rewards.test(n) ? i : -1)).filter((i) => i >= 0), [3], `${lang}: only the "not per country" note names rewards`);
+  }
+  const [en, ar] = [M.TEXTS.en.mapNotes('30 minutes'), M.TEXTS.ar.mapNotes('30 دقيقة')];
+  assert.match(en[2], /computed once every 30 minutes/); assert.match(en[2], /number of located miners appears, or rises, only after two consecutive periods of 30 minutes agree; a decrease is shown at once/);
+  assert.match(en[2], /Network nodes, including the server of an operator that sends reports, are counted in each period without this wait/);
+  assert.match(ar[2], /وتُحتسب عقد الشبكة، ومنها خادم المشغّل الذي يرسل التقارير، في كل فترة دون هذا الانتظار/);
+  // The texts follow the answer's epoch: another epoch length is never stated as 30 minutes.
+  for (const lang of ['en', 'ar']) {
+    const p = M.TEXTS[lang].period(20);
+    assert.doesNotMatch(JSON.stringify([M.TEXTS[lang].mapNotes(p), M.TEXTS[lang].noReporter(p)]), /30/, lang);
+  }
+  assert.match(en[3], /shown even when a single located miner is there/); assert.match(en[3], /no blocks, mining rewards or mining activity/);
+  assert.match(ar[2], /تُحسب الخريطة مرة واحدة كل 30 دقيقة/); assert.match(ar[2], /فترتان متتاليتان/); assert.match(ar[2], /أما الانخفاض فيظهر فورًا/);
+  assert.match(ar[3], /معدّن واحد معروف الموقع/); assert.match(ar[3], /لا كتل ولا مكافآت تعدين ولا نشاط تعدين/);
+  assert.doesNotMatch(en.join(' '), /exact only from the index start/, 'the mining-rewards note is gone from the map');
+  assert.equal(M.TEXTS.en.marker('France', 1), 'France: 1 located miners'); assert.equal(M.TEXTS.ar.marker('فرنسا', 1), 'فرنسا: 1 معدّن معروف الموقع');
+  assert.equal(M.TEXTS.en.period(1800), '30 minutes'); assert.equal(M.TEXTS.ar.period(1800), '30 دقيقة');
+  assert.equal(M.TEXTS.en.mapSub(8640, '30 minutes'), 'Registered miners by country, where an operator node reports it · updated every 30 minutes · block #8,640');
+  assert.equal(M.TEXTS.ar.mLocated, 'معدّنون معروفو الموقع'); assert.equal(M.TEXTS.ar.mNodes, 'عقد الشبكة');
   // Stage 4 PR A2: the activity labels name what they count; no "Active, sharing" figure remains.
   for (const lang of ['en', 'ar']) assert.doesNotMatch(JSON.stringify(Object.values(M.TEXTS[lang]).map((v) => (typeof v === 'function' ? v(1, 2, 3) : v))), /Active, sharing|نشط ويشارك/, lang);
   assert.equal(M.TEXTS.en.mMining, 'Actively mining (on-chain)'); assert.equal(M.TEXTS.ar.mMining, 'يعدّنون فعليًا (على السلسلة)');

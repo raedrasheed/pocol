@@ -9,7 +9,7 @@
 // simulated or estimated. Text is set with textContent only. The new views are English or Arabic (RTL); the rest of
 // the explorer stays English.
 
-const SCHEMA = { holders: 'pocol-holders-v1', stats: 'pocol-holders-stats-v1', geography: 'pocol-miners-geography-v2' };
+const SCHEMA = { holders: 'pocol-holders-v1', stats: 'pocol-holders-stats-v1', geography: 'pocol-miners-geography-v3' };
 const API = { holders: '/api/holders.php', stats: '/api/holders-stats.php', geography: '/api/miner-geography.php' };
 const WEI = 10n ** 18n, E10 = 10n ** 10n, E12 = 10n ** 12n;
 const SIZES = [25, 50, 100], ORDERS = ['balance_desc', 'balance_asc'];
@@ -95,47 +95,46 @@ const TEXT = {
     ],
     // Miners map
     mapBar: 'Country level only: no IP address, node ID or miner address is published.',
-    mapTitle: 'Miners around the world', mapSub: (h) => `Registered miners by country, where an operator node reports it · block #${fmtInt(h)}`,
+    mapTitle: 'Miners around the world', mapSub: (h, p) => `Registered miners by country, where an operator node reports it · updated every ${p} · block #${fmtInt(h)}`,
+    period: (s) => (s % 60 ? `${fmtInt(s)} seconds` : s === 60 ? '1 minute' : `${fmtInt(s / 60)} minutes`),
     layerAria: 'Map layer', layerMiners: 'Miners', layerNodes: 'Network nodes',
     mRegistered: 'Registered miners', mRegisteredNote: 'Every registry record, whatever its state',
     mEligible: 'Eligible miners', mEligibleNote: 'Active record, not punished, bond held or accruing: allowed to mine, not proof of mining',
     mMining: 'Actively mining (on-chain)', mMiningNote: (t) => `A share credited on chain within the last ${fmtInt(t)} blocks. Connections and reports never count.`,
     mIdle: 'Inactive miners', mIdleNote: (t) => `Eligible, with no share credited within the last ${fmtInt(t)} blocks`,
     mExited: 'Exited / punished', mExitedNote: 'Exited: left the active set (its bond is refunded later). Punished: penalised by the registry, no longer eligible.',
-    mUnreported: 'Not reported by this gateway version',
-    mLocated: 'Located miners', mLocatedNote: (u) => `${fmtInt(u)} Unknown (no operator report)`,
-    mConnected: 'Connected miners', mConnectedNote: 'Fresh operator report, node within 6 blocks of the index',
+    mLocated: 'Located miners', mLocatedNote: (u) => `${fmtInt(u)} Unknown (no confirmed operator report)`,
     mNodes: 'Network nodes', mNodesNote: (l, u) => `${fmtInt(l)} located · ${fmtInt(u)} not locatable`,
-    legEligible: 'Eligible (registry)', legOther: 'Located, not eligible',
+    legMiners: 'Located miners',
     legNodes: 'Network nodes', legCluster: 'Countries close together: zoom in', legScaleMiners: 'Located miners per country',
     legScaleNodes: 'Network nodes per country',
     attribution: ['Map: ', 'Natural Earth', ' · ', 'IP Geolocation by DB-IP', ', licensed under ', 'CC BY 4.0', ' and converted to PoCol’s internal format'],
     zoomIn: 'Zoom in', zoomOut: 'Zoom out', zoomReset: 'Show the whole world',
     mapAria: 'World map. Use + and − to zoom, the arrow keys to pan and 0 to show the whole world.',
-    marker: (name, n, e) => `${name}: ${fmtInt(n)} located miners, ${fmtInt(e)} eligible`,
+    marker: (name, n) => `${name}: ${fmtInt(n)} located miners`,
     markerNodes: (name, n) => `${name}: ${fmtInt(n)} network nodes`,
     clusterAria: (n, c) => `${fmtInt(c)} countries with ${fmtInt(n)} in total. Select to zoom in.`,
     kicker: 'COUNTRY', pickHint: 'Select a country on the map or in the table to see its miners.',
-    pLocated: 'Located miners', pShare: 'Share of registered miners', pEligible: 'Eligible',
-    pConnected: 'Connected', pNodes: 'Network nodes', pBlocks: (n) => `Blocks mined (last ${fmtInt(n)} blocks)`,
-    pBlocksShare: 'Share of those blocks', pRewards: 'Mining rewards since the index start',
+    pLocated: 'Located miners', pShare: 'Share of registered miners', pNodes: 'Network nodes',
     pNone: (name) => `No miner is located in ${name}.`, pNoShape: 'This country has no shape in the map data; it is listed in the table only.',
     clear: 'Clear selection', zoomTo: 'Zoom to this country',
     tTitle: 'Miners by country', tSub: 'Located miners per country with Unknown as its own row; percentages of all registered miners',
-    tCountry: 'Country', tLocated: 'Located miners', tPct: '% of registered', tEligible: 'Eligible',
-    tConnected: 'Connected', tNodes: 'Nodes', tBlocks: (n) => `Blocks (last ${fmtInt(n)})`, tBlocksPct: '% of blocks', tRewards: 'Mining rewards',
-    tUnknown: 'Unknown (no operator report)', tSelect: (name) => `Show ${name} on the map`, tEmpty: 'No country is known for any miner or node yet.',
+    tCountry: 'Country', tLocated: 'Located miners', tPct: '% of registered', tNodes: 'Nodes',
+    tUnknown: 'Unknown (no confirmed operator report)', tSelect: (name) => `Show ${name} on the map`, tEmpty: 'No country is known for any miner or node yet.',
     sTitle: 'Data sources', sObserver: 'Observer node of this explorer', sOperator: 'Operator node report',
-    sFresh: 'Fresh', sStale: 'Not fresh', sNever: 'No report yet', sAge: (s) => `${fmtInt(s)} s before this answer`,
+    sFresh: 'Fresh', sStale: 'Not fresh',
     sDb: (p, r) => `${p} ${r}`, sDbConverted: 'converted to PoCol’s internal format',
     sNoDb: 'No GeoIP database is installed on the gateway, so no country can be determined.',
-    sDbLabel: 'Country database', sWindow: 'Block window', sWindowValue: (a, b, n) => `#${fmtInt(a)}–#${fmtInt(b)} (${fmtInt(n)} blocks)`,
-    sAnswer: 'Answer', sAnswerValue: (h, t) => `Block #${fmtInt(h)} · ${t}`, sSource: 'Source', sKind: 'Kind', sStatus: 'Status', sLast: 'Last report',
-    noReporter: 'No operator node reports a miner yet, so every registered miner is Unknown. The Network nodes layer shows the nodes the explorer’s own node is connected to.',
-    mapNotes: [
+    sDbLabel: 'Country database',
+    sAnswer: 'Answer', sAnswerValue: (h, t) => `Block #${fmtInt(h)} · period from ${t}`,
+    sUpdated: 'Updated', sUpdatedValue: (p, t) => `Computed once every ${p} · next update ${t}`,
+    sSource: 'Source', sKind: 'Kind', sStatus: 'Status',
+    noReporter: (p) => `No operator node reports a miner yet, or no reported country is confirmed yet (two consecutive periods of ${p}), so every registered miner is Unknown. The Network nodes layer shows the nodes the explorer’s own node is connected to.`,
+    mapNotes: (p) => [
       'Miner countries are known only for miners whose node runs an operator reporter. Without reporters, every miner is Unknown and the map shows only the network nodes the explorer’s own node is connected to.',
       'A node’s country is the GeoIP country of its public IP address; VPN exits, NAT and hosting providers can place it elsewhere than its operator.',
-      'Mining rewards are exact only from the index start; there is no exact total since genesis over RPC.',
+      `The map is computed once every ${p} and the same answer is shown until the next one. A country’s number of located miners appears, or rises, only after two consecutive periods of ${p} agree; a decrease is shown at once. Network nodes, including the server of an operator that sends reports, are counted in each period without this wait.`,
+      'A country is shown even when a single located miner is there. Only the number of located miners and of network nodes is published per country: no blocks, mining rewards or mining activity.',
       'Network nodes are never counted as miners. A miner reported by several servers counts once, and so does a node seen by several servers.',
       'Eligible means a registry record may mine; it does not show that its miner is mining. Actively mining (on-chain) counts only shares credited on chain within the window the cards above state; node connections, operator reports and blocks won never count as mining. These activity figures are network-wide only.',
     ],
@@ -208,47 +207,46 @@ const TEXT = {
       'المعاملات هي المعاملات من المستوى الأعلى المرسلة أو المستلمة منذ التكوين؛ والتحويلات الداخلية ليست معاملات.',
     ],
     mapBar: 'على مستوى الدولة فقط: لا يُنشر أي عنوان IP أو معرّف عقدة أو عنوان معدّن.',
-    mapTitle: 'المعدّنون حول العالم', mapSub: (h) => `المعدّنون المسجّلون حسب الدولة، حيث تبلّغ عنها عقدة مشغّل · الكتلة #${fmtInt(h)}`,
+    mapTitle: 'المعدّنون حول العالم', mapSub: (h, p) => `المعدّنون المسجّلون حسب الدولة، حيث تبلّغ عنها عقدة مشغّل · يُحدَّث كل ${p} · الكتلة #${fmtInt(h)}`,
+    period: (s) => (s % 60 ? `${fmtInt(s)} ثانية` : s === 60 ? 'دقيقة' : `${fmtInt(s / 60)} دقيقة`),
     layerAria: 'طبقة الخريطة', layerMiners: 'المعدّنون', layerNodes: 'عقد الشبكة',
     mRegistered: 'المعدّنون المسجّلون', mRegisteredNote: 'كل السجلات في السجل، أيًّا كانت حالتها',
     mEligible: 'المعدّنون المؤهلون', mEligibleNote: 'سجل نشط غير معاقَب، وضمانه محتجَز أو قيد التراكم: مسموح له بالتعدين، وليس ذلك دليلًا على التعدين',
     mMining: 'يعدّنون فعليًا (على السلسلة)', mMiningNote: (t) => `مشاركة مُحتسَبة على السلسلة خلال آخر ${fmtInt(t)} كتلة. لا تُحتسب الاتصالات ولا التقارير أبدًا.`,
     mIdle: 'المعدّنون غير النشطين', mIdleNote: (t) => `مؤهلون، دون مشاركة مُحتسَبة خلال آخر ${fmtInt(t)} كتلة`,
     mExited: 'خرجوا / معاقَبون', mExitedNote: 'الخارج غادر المجموعة النشطة (ويُستردّ ضمانه لاحقًا). والمعاقَب عاقبه السجل فلم يعد مؤهلًا.',
-    mUnreported: 'لا تبلّغ عنه إصدارة هذه البوابة',
-    mLocated: 'معدّنون معروفو الموقع', mLocatedNote: (u) => `${fmtInt(u)} غير معروف (لا تقرير من مشغّل)`,
-    mConnected: 'معدّنون متصلون', mConnectedNote: 'تقرير مشغّل حديث، والعقدة ضمن 6 كتل من الفهرس',
+    mLocated: 'معدّنون معروفو الموقع', mLocatedNote: (u) => `${fmtInt(u)} غير معروف (لا تقرير مؤكَّد من مشغّل)`,
     mNodes: 'عقد الشبكة', mNodesNote: (l, u) => `${fmtInt(l)} معروفة الموقع · ${fmtInt(u)} لا يمكن تحديد موقعها`,
-    legEligible: 'مؤهل (السجل)', legOther: 'معروف الموقع، غير مؤهل',
+    legMiners: 'معدّنون معروفو الموقع',
     legNodes: 'عقد الشبكة', legCluster: 'دول متقاربة: كبّر الخريطة', legScaleMiners: 'المعدّنون معروفو الموقع لكل دولة',
     legScaleNodes: 'عقد الشبكة لكل دولة',
     attribution: ['الخريطة: ', 'Natural Earth', ' · ', 'IP Geolocation by DB-IP', '، مرخّصة بموجب ', 'CC BY 4.0', ' ومحوّلة إلى صيغة PoCol الداخلية'],
     zoomIn: 'تكبير', zoomOut: 'تصغير', zoomReset: 'اعرض العالم كله',
     mapAria: 'خريطة العالم. استخدم + و− للتكبير والتصغير، ومفاتيح الأسهم للتحريك، و0 لعرض العالم كله.',
-    marker: (name, n, e) => `${name}: ${fmtInt(n)} معدّن معروف الموقع، ${fmtInt(e)} مؤهل`,
+    marker: (name, n) => `${name}: ${fmtInt(n)} معدّن معروف الموقع`,
     markerNodes: (name, n) => `${name}: ${fmtInt(n)} عقدة شبكة`,
     clusterAria: (n, c) => `${fmtInt(c)} دول بإجمالي ${fmtInt(n)}. اختر للتكبير.`,
     kicker: 'الدولة', pickHint: 'اختر دولة على الخريطة أو في الجدول لعرض معدّنيها.',
-    pLocated: 'معدّنون معروفو الموقع', pShare: 'الحصة من المعدّنين المسجّلين', pEligible: 'مؤهل',
-    pConnected: 'متصل', pNodes: 'عقد الشبكة', pBlocks: (n) => `الكتل المعدّنة (آخر ${fmtInt(n)} كتلة)`,
-    pBlocksShare: 'الحصة من تلك الكتل', pRewards: 'مكافآت التعدين منذ بدء الفهرس',
+    pLocated: 'معدّنون معروفو الموقع', pShare: 'الحصة من المعدّنين المسجّلين', pNodes: 'عقد الشبكة',
     pNone: (name) => `لا يوجد معدّن معروف الموقع في ${name}.`, pNoShape: 'ليس لهذه الدولة شكل في بيانات الخريطة؛ فهي مدرجة في الجدول فقط.',
     clear: 'امسح الاختيار', zoomTo: 'كبّر إلى هذه الدولة',
     tTitle: 'المعدّنون حسب الدولة', tSub: 'المعدّنون معروفو الموقع لكل دولة، وغير المعروف في صف مستقل؛ والنسب من كل المعدّنين المسجّلين',
-    tCountry: 'الدولة', tLocated: 'معروفو الموقع', tPct: '% من المسجّلين', tEligible: 'مؤهل',
-    tConnected: 'متصل', tNodes: 'العقد', tBlocks: (n) => `الكتل (آخر ${fmtInt(n)})`, tBlocksPct: '% من الكتل', tRewards: 'مكافآت التعدين',
-    tUnknown: 'غير معروف (لا تقرير من مشغّل)', tSelect: (name) => `اعرض ${name} على الخريطة`, tEmpty: 'لا تُعرف بعد دولة أي معدّن أو عقدة.',
+    tCountry: 'الدولة', tLocated: 'معروفو الموقع', tPct: '% من المسجّلين', tNodes: 'العقد',
+    tUnknown: 'غير معروف (لا تقرير مؤكَّد من مشغّل)', tSelect: (name) => `اعرض ${name} على الخريطة`, tEmpty: 'لا تُعرف بعد دولة أي معدّن أو عقدة.',
     sTitle: 'مصادر البيانات', sObserver: 'عقدة المراقبة لهذا المستكشف', sOperator: 'تقرير عقدة مشغّل',
-    sFresh: 'حديث', sStale: 'غير حديث', sNever: 'لا تقرير بعد', sAge: (s) => `قبل هذا الرد بـ ${fmtInt(s)} ث`,
+    sFresh: 'حديث', sStale: 'غير حديث',
     sDb: (p, r) => `${p} ${r}`, sDbConverted: 'محوّلة إلى صيغة PoCol الداخلية',
     sNoDb: 'لا توجد قاعدة بيانات GeoIP مثبّتة على البوابة، فلا يمكن تحديد أي دولة.',
-    sDbLabel: 'قاعدة بيانات الدول', sWindow: 'نافذة الكتل', sWindowValue: (a, b, n) => `#${fmtInt(a)}–#${fmtInt(b)} (${fmtInt(n)} كتلة)`,
-    sAnswer: 'الرد', sAnswerValue: (h, t) => `الكتلة #${fmtInt(h)} · ${t}`, sSource: 'المصدر', sKind: 'النوع', sStatus: 'الحالة', sLast: 'آخر تقرير',
-    noReporter: 'لا تبلّغ أي عقدة مشغّل عن معدّن بعد، لذا فكل المعدّنين المسجّلين غير معروفي الموقع. تعرض طبقة «عقد الشبكة» العقد المتصلة بعقدة المستكشف نفسه.',
-    mapNotes: [
+    sDbLabel: 'قاعدة بيانات الدول',
+    sAnswer: 'الرد', sAnswerValue: (h, t) => `الكتلة #${fmtInt(h)} · الفترة من ${t}`,
+    sUpdated: 'التحديث', sUpdatedValue: (p, t) => `يُحسب مرة واحدة كل ${p} · التحديث التالي ${t}`,
+    sSource: 'المصدر', sKind: 'النوع', sStatus: 'الحالة',
+    noReporter: (p) => `لا تبلّغ أي عقدة مشغّل عن معدّن بعد، أو لم تُؤكَّد بعد أي دولة مُبلَّغ عنها (فترتان متتاليتان مدة كل منهما ${p})، لذا فكل المعدّنين المسجّلين غير معروفي الموقع. تعرض طبقة «عقد الشبكة» العقد المتصلة بعقدة المستكشف نفسه.`,
+    mapNotes: (p) => [
       'لا تُعرف دولة المعدّن إلا إذا كانت عقدته تشغّل أداة تقارير المشغّل. ومن دونها يكون كل معدّن غير معروف الموقع، ولا تعرض الخريطة إلا عقد الشبكة المتصلة بعقدة المستكشف نفسه.',
       'دولة العقدة هي دولة عنوان IP العام لها وفق GeoIP؛ وقد تضعها شبكات VPN وNAT ومزوّدو الاستضافة في غير دولة مشغّلها.',
-      'مكافآت التعدين دقيقة فقط منذ بدء الفهرس؛ ولا يوجد إجمالي دقيق منذ التكوين عبر RPC.',
+      `تُحسب الخريطة مرة واحدة كل ${p}، ويُعرض الرد نفسه حتى الحساب التالي. لا يظهر عدد المعدّنين معروفي الموقع في دولة، ولا يرتفع، إلا بعد أن تتفق عليه فترتان متتاليتان مدة كل منهما ${p}؛ أما الانخفاض فيظهر فورًا. وتُحتسب عقد الشبكة، ومنها خادم المشغّل الذي يرسل التقارير، في كل فترة دون هذا الانتظار.`,
+      'تُعرض الدولة حتى لو كان فيها معدّن واحد معروف الموقع. ولا يُنشر لكل دولة إلا عدد المعدّنين معروفي الموقع وعدد عقد الشبكة: لا كتل ولا مكافآت تعدين ولا نشاط تعدين.',
       'لا تُحتسب عقد الشبكة معدّنين أبدًا. والمعدّن الذي تبلّغ عنه عدة خوادم يُحتسب مرة واحدة، وكذلك العقدة التي تراها عدة خوادم.',
       'المؤهل يعني أن سجلًّا في السجل يجوز له التعدين، ولا يدل على أن معدّنه يعدّن. ولا يُحتسب «يعدّنون فعليًا (على السلسلة)» إلا بمشاركات مُحتسَبة على السلسلة خلال النافذة المذكورة في البطاقات أعلاه؛ ولا تُعدّ اتصالات العقد ولا تقارير المشغّلين ولا الكتل الفائزة تعدينًا أبدًا. وأرقام النشاط هذه على مستوى الشبكة كلها فقط.',
     ],
@@ -320,6 +318,9 @@ const signedDec = (v, what) => (typeof v === 'string' && /^-?(?:0|[1-9][0-9]{0,7
 const hash32 = (v, what) => (typeof v === 'string' && /^0x[0-9a-f]{64}$/.test(v) ? v : fail(what));
 const address = (v, what) => (typeof v === 'string' && /^0x[0-9a-f]{40}$/.test(v) ? v : fail(what));
 const percentE10 = (v, what) => { const x = dec(v, what); return x <= 100n * E10 ? x : fail(what); };
+/** Exactly these keys (an object with no other key and none missing). */
+const exactKeys = (v, keys, what) => { if (!isObj(v) || Object.keys(v).length !== keys.length || !keys.every((k) => Object.prototype.hasOwnProperty.call(v, k))) fail(what); };
+const REPORTER = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;   // pocol_geoip.REPORTER_NAME
 
 /** The network identity the bundle exposes (its own identity variables and country shapes), checked. */
 export function readShared(value = globalThis.PocolExplorerShared) {
@@ -460,71 +461,59 @@ export function validateStats(d, shared) {
   return { snapshot, index, supply: s, verification, holders, concentration, distribution, history: { from, points }, rewards };
 }
 
-/** A /api/miner-geography.php answer. */
+/** A /api/miner-geography.php answer (pocol-miners-geography-v3, the live-map contract of Stage 4 Revision 5 §5.2): the
+ * checks of explorer_api.miner_geography. Exactly the contract's keys, so no per-country block, reward or activity
+ * figure, no "connected" and no report time can reach the page; one answer per aligned epoch (generatedAt is the
+ * epoch's start); the counts add up. An answer of another schema (v2 included) fails, and nothing of it is shown. */
 export function validateGeography(d, shared) {
   identity(d, SCHEMA.geography, shared);
+  exactKeys(d, ['schema', 'chainId', 'genesisHash', 'generatedAt', 'epochSeconds', 'height', 'blockHash', 'database', 'miners', 'nodes', 'sources', 'countries'], 'answer keys');
+  const epochSeconds = nat(d.epochSeconds, 'epoch', 1);
+  if (epochSeconds > 86400) fail('epoch');
   const generatedAt = nat(d.generatedAt, 'answer time'), height = nat(d.height, 'height');
+  if (generatedAt % epochSeconds !== 0) fail('answer time');
   hash32(d.blockHash, 'block hash');
   let database = null;
   if (d.database !== null) {
-    if (!isObj(d.database) || d.database.provider !== 'DB-IP Lite' || d.database.license !== 'CC BY 4.0'
+    exactKeys(d.database, ['provider', 'release', 'license'], 'database');
+    if (d.database.provider !== 'DB-IP Lite' || d.database.license !== 'CC BY 4.0'
         || typeof d.database.release !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(d.database.release)) fail('database');
     database = { provider: d.database.provider, release: d.database.release, license: d.database.license };
   }
-  const m = d.miners;
-  if (!isObj(m)) fail('miners');
+  const keys = ['registered', 'eligible', 'sharedRecently', 'exited', 'punished', 'located', 'unknown', 'thetaInact'];
+  exactKeys(d.miners, keys, 'miners');
   const miners = {};
-  for (const k of ['registered', 'active', 'inactive', 'exited', 'punished', 'located', 'unknown', 'connected', 'thetaInact']) miners[k] = nat(m[k], 'miners ' + k);
-  if (miners.located + miners.unknown !== miners.registered || miners.inactive > miners.active || miners.active > miners.registered
-      || miners.connected > miners.registered || miners.exited > miners.registered || miners.punished > miners.registered) fail('miner counts');
-  // Stage 4 PR A2: the network-wide activity categories (eligible = active; sharedRecently = eligible with a share credited
-  // on chain within thetaInact blocks), both or neither; null from a gateway that does not report them.
-  if ((m.eligible === undefined) !== (m.sharedRecently === undefined)) fail('miner activity');
-  miners.eligible = m.eligible === undefined ? null : nat(m.eligible, 'miners eligible');
-  miners.sharedRecently = m.sharedRecently === undefined ? null : nat(m.sharedRecently, 'miners sharedRecently');
-  if (miners.eligible !== null && (miners.eligible !== miners.active || miners.sharedRecently > miners.active - miners.inactive)) fail('miner activity');
-  const no = d.nodes;
-  if (!isObj(no)) fail('nodes');
-  const nodes = { observed: nat(no.observed, 'nodes'), located: nat(no.located, 'nodes'), unlocated: nat(no.unlocated, 'nodes') };
+  for (const k of keys) miners[k] = nat(d.miners[k], 'miners ' + k);
+  if (miners.thetaInact < 1 || miners.located + miners.unknown !== miners.registered || miners.sharedRecently > miners.eligible
+      || miners.eligible > miners.registered || miners.exited > miners.registered || miners.punished > miners.registered) fail('miner counts');
+  exactKeys(d.nodes, ['observed', 'located', 'unlocated'], 'nodes');
+  const nodes = { observed: nat(d.nodes.observed, 'nodes'), located: nat(d.nodes.located, 'nodes'), unlocated: nat(d.nodes.unlocated, 'nodes') };
   if (nodes.located + nodes.unlocated !== nodes.observed) fail('node counts');
   if (!Array.isArray(d.sources) || d.sources.length > 64) fail('sources');
   const names = new Set();
   const sources = d.sources.map((x) => {
-    if (!isObj(x) || !['observer', 'operator'].includes(x.kind) || typeof x.name !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(x.name)
+    exactKeys(x, ['kind', 'name', 'fresh'], 'source');
+    if (!['observer', 'operator'].includes(x.kind) || typeof x.name !== 'string' || !REPORTER.test(x.name)
         || typeof x.fresh !== 'boolean' || names.has(x.kind + ':' + x.name)) fail('source');
     names.add(x.kind + ':' + x.name);
-    const reportedAt = natOrNull(x.reportedAt, 'source time');
-    if (x.fresh && reportedAt === null) fail('source time');
-    return { kind: x.kind, name: x.name, fresh: x.fresh, reportedAt };
+    return { kind: x.kind, name: x.name, fresh: x.fresh };
   });
-  const w = d.blocksWindow;
-  if (!isObj(w)) fail('block window');
-  const window = { from: nat(w.from, 'block window'), to: nat(w.to, 'block window'), blocks: nat(w.blocks, 'block window') };
-  if (window.from > window.to || window.blocks > window.to - window.from + 1) fail('block window');
   if (!Array.isArray(d.countries) || d.countries.length > 512) fail('countries');
-  const codes = new Set(), sum = { located: 0, active: 0, inactive: 0, connected: 0, nodes: 0, blocks: 0 };
+  const codes = new Set(), sum = { miners: 0, nodes: 0 };
+  let prev = null;
   const countries = d.countries.map((c) => {
-    if (!isObj(c) || typeof c.code !== 'string' || !/^[A-Z]{2}$/.test(c.code) || codes.has(c.code) || !isObj(c.miners)) fail('country');
+    exactKeys(c, ['code', 'miners', 'nodes'], 'country');
+    if (typeof c.code !== 'string' || !/^[A-Z]{2}$/.test(c.code) || codes.has(c.code)) fail('country');
     codes.add(c.code);
-    const cm = { located: nat(c.miners.located, 'country miners'), active: nat(c.miners.active, 'country miners'),
-      inactive: nat(c.miners.inactive, 'country miners'), connected: nat(c.miners.connected, 'country miners') };
-    if (cm.inactive > cm.active || cm.active > cm.located || cm.connected > cm.located) fail('country miners');
-    const row = { code: c.code, miners: cm, nodes: nat(c.nodes, 'country nodes'), blocks: nat(c.blocks, 'country blocks'),
-      blocksShare: percentE10(c.blocksSharePercentE10, 'country block share'), rewardsWei: decOrNull(c.rewardsWei, 'country rewards') };
-    if (row.blocksShare !== shareE10(row.blocks, window.blocks) || (cm.located === 0 && (row.blocks > 0 || (row.rewardsWei ?? 0n) > 0n))) fail('country blocks');
-    for (const k of ['located', 'active', 'inactive', 'connected']) sum[k] += cm[k];
-    sum.nodes += row.nodes; sum.blocks += row.blocks;
+    const row = { code: c.code, miners: nat(c.miners, 'country miners'), nodes: nat(c.nodes, 'country nodes') };
+    if (row.miners + row.nodes === 0) fail('empty country');
+    // Sorted by located miners, then nodes (both descending), then code.
+    if (prev && (row.miners - prev.miners || row.nodes - prev.nodes || (prev.code < row.code ? -1 : 1)) > 0) fail('country order');
+    sum.miners += row.miners; sum.nodes += row.nodes; prev = row;
     return row;
   });
-  const u = d.unknown;
-  if (!isObj(u)) fail('unknown');
-  const unknown = { miners: nat(u.miners, 'unknown miners'), blocks: nat(u.blocks, 'unknown blocks') };
-  if (sum.located !== miners.located || sum.active > miners.active || sum.inactive > miners.inactive || sum.connected > miners.connected
-      || unknown.miners !== miners.unknown || sum.nodes !== nodes.located || sum.blocks + unknown.blocks !== window.blocks) fail('country totals');
-  const rewardsKnown = countries.every((c) => c.rewardsWei !== null) || countries.every((c) => c.rewardsWei === null);
-  if (!rewardsKnown) fail('country rewards');
-  return { generatedAt, height, blockHash: d.blockHash, database, miners, nodes, sources, window, countries, unknown,
-    unknownActive: miners.active - sum.active, unknownConnected: miners.connected - sum.connected };
+  if (sum.miners !== miners.located || sum.nodes !== nodes.located) fail('country totals');
+  return { generatedAt, epochSeconds, height, blockHash: d.blockHash, database, miners, nodes, sources, countries };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -550,21 +539,6 @@ export function cluster(points, unitsPerPx, radiusPx = CLUSTER_PX) {
     if (best) best.members.push(p); else out.push({ x: p.x, y: p.y, members: [p] });
   }
   return out;
-}
-/** The marker core's class from a country's miner counts (the legend's keys): blue (no class) while any located miner is
- *  eligible, the "located, not eligible" key when none is; the nodes layer (counts null) is blue. A country shows no
- *  mining activity: "actively mining (on-chain)" is network-wide only (Stage 4 PR A2). */
-export function markerCore(counts) {
-  if (!counts || counts.active > 0) return '';
-  return 'is-other';
-}
-/** Ring segments [{kind, from, length}] in fractions of the circle for eligible (`active`) and other located miners
- * (located − active). */
-export function ringSegments(located, active) {
-  if (located <= 0) return [];
-  const parts = [['active', active], ['other', located - active]].filter(([, n]) => n > 0);
-  let at = 0;
-  return parts.map(([kind, n]) => { const seg = { kind, from: at, length: n / located }; at += n / located; return seg; });
 }
 /** Choropleth classes: up to four equal ranges of 1..max; [{level, lo, hi}] with empty ranges dropped. */
 export function choroplethLevels(max) {
@@ -1385,28 +1359,20 @@ class WorldMap {
     const had = focused && this.markerLayer.contains(focused) ? focused.getAttribute('data-codes').split(' ') : null;
     this.markerLayer.replaceChildren();
     for (const g of groups) {
-      const codes = g.members.map((p) => p.key), rows = codes.map((c) => m.byCode.get(c));
+      const codes = g.members.map((p) => p.key);
       const total = g.members.reduce((a, p) => a + p.weight, 0);
-      const counts = m.layer === 'miners' ? rows.reduce((a, r) => ({ located: a.located + r.miners.located, active: a.active + r.miners.active }), { located: 0, active: 0 }) : null;
       const r = Math.min(15, 6.5 + 2.4 * Math.log2(total));
       const label = codes.length > 1 ? this.view.t('clusterAria', total, codes.length)
-        : m.layer === 'miners' ? this.view.t('marker', countryName(this.view.lang, codes[0], this.view.shared), counts.located, counts.active)
+        : m.layer === 'miners' ? this.view.t('marker', countryName(this.view.lang, codes[0], this.view.shared), total)
           : this.view.t('markerNodes', countryName(this.view.lang, codes[0], this.view.shared), total);
       const sel = codes.includes(this.selected);
       const marker = s('g', { class: 'pocol-marker' + (sel ? ' is-selected' : '') + (codes.length > 1 ? ' is-cluster' : ''), transform: `translate(${g.x.toFixed(2)} ${g.y.toFixed(2)}) scale(${k.toFixed(5)})`,
         tabindex: this.compact ? null : 0, role: this.compact ? null : 'button', 'aria-label': label, 'data-codes': codes.join(' '),
         'data-focus': this.compact ? null : 'marker:' + codes.join(' ') });
       marker.append(s('circle', { class: 'pocol-marker-hit', r: Math.max(14, r + 8) }), s('circle', { class: 'pocol-marker-glow' + (reduced ? '' : ' is-animated'), r: r + 7 }));
-      const core = markerCore(counts);
-      marker.append(s('circle', { class: 'pocol-marker-core' + (core ? ' ' + core : ''), r }));
-      if (counts) {
-        const ring = r + 4.5, C = 2 * Math.PI * ring, segs = ringSegments(counts.located, counts.active), gap = segs.length > 1 ? 2 : 0;
-        for (const seg of segs) {
-          const len = Math.max(0.5, seg.length * C - gap);
-          marker.append(s('circle', { class: 'pocol-ring is-' + seg.kind, r: ring, 'stroke-dasharray': `${len.toFixed(2)} ${(C - len).toFixed(2)}`,
-            'stroke-dashoffset': (-(seg.from * C) + C / 4).toFixed(2) }));
-        }
-      }
+      // Per country only the located count (§5.2): one blue core, and on the miners layer one full ring.
+      marker.append(s('circle', { class: 'pocol-marker-core', r }));
+      if (m.layer === 'miners') marker.append(s('circle', { class: 'pocol-ring is-active', r: r + 4.5 }));
       if (total > 1 || codes.length > 1) marker.append(s('text', { class: 'pocol-marker-count', 'text-anchor': 'middle', dy: '0.35em', 'font-size': total >= 100 ? 8.5 : 10, text: fmtInt(total) }));
       if (!this.compact) {
         marker.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.activateMarker(marker); } });
@@ -1467,7 +1433,7 @@ class MapView extends View {
   }
   model(d) {
     const layer = this.layer, values = new Map(), byCode = new Map();
-    for (const c of d.countries) { byCode.set(c.code, c); const n = layer === 'miners' ? c.miners.located : c.nodes; if (n > 0) values.set(c.code, n); }
+    for (const c of d.countries) { byCode.set(c.code, c); const n = layer === 'miners' ? c.miners : c.nodes; if (n > 0) values.set(c.code, n); }
     const max = Math.max(0, ...values.values());
     return { layer, values, byCode, levels: choroplethLevels(max), max };
   }
@@ -1478,7 +1444,7 @@ class MapView extends View {
   countryLine(code) {
     const d = geo.data, c = d?.countries.find((x) => x.code === code), name = countryName(this.lang, code, this.shared);
     if (!c) return this.layer === 'miners' ? this.t('pNone', name) : this.t('markerNodes', name, 0);
-    return this.layer === 'miners' ? this.t('marker', name, c.miners.located, c.miners.active) : this.t('markerNodes', name, c.nodes);
+    return this.layer === 'miners' ? this.t('marker', name, c.miners) : this.t('markerNodes', name, c.nodes);
   }
   select(code) {
     this.selectedCode = code;
@@ -1494,7 +1460,7 @@ class MapView extends View {
     const map = this.ensureMap();
     map.setModel(this.model(d));
     this.root.querySelector('.pocol-compact-sub').textContent = this.t('compactSummary', d.miners.registered, d.miners.located, d.miners.unknown, d.nodes.observed);
-    const note = d.miners.located === 0 ? h('p', { class: 'pocol-compact-note' }, icon('info', 13), h('span', { text: this.t('noReporter') })) : null;
+    const note = d.miners.located === 0 ? h('p', { class: 'pocol-compact-note' }, icon('info', 13), h('span', { text: this.t('noReporter', this.t('period', d.epochSeconds)) })) : null;
     this.body.replaceChildren(err ? this.staleLine(err) : '', map.el, note || '', this.legend(d, true));
   }
   staleLine(err) { return h('div', { class: 'map-alert', role: 'status' }, icon('alert', 15), h('span', { text: errorText(this.lang, err) })); }
@@ -1502,41 +1468,36 @@ class MapView extends View {
     const map = this.ensureMap(), model = this.model(d);
     map.setModel(model);
     map.select(this.selectedCode);
-    const M = d.miners, big = (v) => h('span', { class: 'pocol-big' }, bdi(v)), reported = M.sharedRecently !== null;
+    const M = d.miners, big = (v) => h('span', { class: 'pocol-big' }, bdi(v));
     // Registered, eligible, actively mining (on-chain: a credited share within thetaInact blocks), inactive (eligible
-    // without one) and exited / punished: the registry's own records, network-wide (Stage 4 PR A2). A gateway without
-    // the activity fields leaves the two activity cards empty rather than guess them.
+    // without one) and exited / punished: the registry's own records, network-wide only; then the located miners and
+    // the network nodes. No card counts connections (§5.2).
     const metrics = h('div', { class: 'metrics pocol-metrics' },
       metric(this.t('mRegistered'), big(fmtInt(M.registered)), this.t('mRegisteredNote'), true, 'users'),
-      metric(this.t('mEligible'), big(fmtInt(M.active)), this.t('mEligibleNote'), false, 'check'),
-      metric(this.t('mMining'), big(reported ? fmtInt(M.sharedRecently) : '—'), reported ? this.t('mMiningNote', M.thetaInact) : this.t('mUnreported'), false, 'activity'),
-      metric(this.t('mIdle'), big(reported ? fmtInt(M.active - M.sharedRecently) : '—'), reported ? this.t('mIdleNote', M.thetaInact) : this.t('mUnreported'), false, 'pause'),
+      metric(this.t('mEligible'), big(fmtInt(M.eligible)), this.t('mEligibleNote'), false, 'check'),
+      metric(this.t('mMining'), big(fmtInt(M.sharedRecently)), this.t('mMiningNote', M.thetaInact), false, 'activity'),
+      metric(this.t('mIdle'), big(fmtInt(M.eligible - M.sharedRecently)), this.t('mIdleNote', M.thetaInact), false, 'pause'),
       metric(this.t('mExited'), big(`${fmtInt(M.exited)} / ${fmtInt(M.punished)}`), this.t('mExitedNote'), false, 'exit'),
-      metric(this.t('mLocated'), h('span', { class: 'pocol-big' }, bdi(fmtInt(M.located))), this.t('mLocatedNote', M.unknown), false, 'pin'),
-      metric(this.t('mConnected'), h('span', { class: 'pocol-big' }, bdi(fmtInt(M.connected))), this.t('mConnectedNote'), false, 'link'),
-      metric(this.t('mNodes'), h('span', { class: 'pocol-big' }, bdi(fmtInt(d.nodes.observed))), this.t('mNodesNote', d.nodes.located, d.nodes.unlocated), false, 'server'));
+      metric(this.t('mLocated'), big(fmtInt(M.located)), this.t('mLocatedNote', M.unknown), false, 'pin'),
+      metric(this.t('mNodes'), big(fmtInt(d.nodes.observed)), this.t('mNodesNote', d.nodes.located, d.nodes.unlocated), false, 'server'));
     const layerSwitch = h('div', { class: 'pocol-segmented', role: 'group', 'aria-label': this.t('layerAria') },
       [['miners', 'layerMiners', 'users'], ['nodes', 'layerNodes', 'server']].map(([k, label, ic]) => h('button', { type: 'button', 'aria-pressed': String(this.layer === k), 'data-layer': k,
         'data-focus': 'layer:' + k, onclick: () => { if (this.layer !== k) { this.layer = k; this.update(); this.root.querySelector(`[data-layer="${k}"]`)?.focus(); } } }, icon(ic, 14), this.t(label))));
     this.panelBox = h('aside', { class: 'map-detail-list pocol-country-panel', 'aria-live': 'polite' });
     const mapPanel = h('section', { class: 'panel miner-map-panel pocol-map-panel', 'aria-labelledby': 'pocol-map-title' },
-      h('div', { class: 'panel-heading' }, h('div', {}, h('h2', { id: 'pocol-map-title' }, icon('globe', 18), this.t('mapTitle')), h('p', { text: this.t('mapSub', d.height) })), layerSwitch),
+      h('div', { class: 'panel-heading' }, h('div', {}, h('h2', { id: 'pocol-map-title' }, icon('globe', 18), this.t('mapTitle')), h('p', { text: this.t('mapSub', d.height, this.t('period', d.epochSeconds)) })), layerSwitch),
       err ? this.staleLine(err) : null,
-      M.located === 0 ? h('div', { class: 'map-alert pocol-info', role: 'note' }, icon('info', 15), h('span', { text: this.t('noReporter') })) : null,
+      M.located === 0 ? h('div', { class: 'map-alert pocol-info', role: 'note' }, icon('info', 15), h('span', { text: this.t('noReporter', this.t('period', d.epochSeconds)) })) : null,
       h('div', { class: 'map-with-sidebar' }, h('div', { class: 'map-layout' }, map.el), this.panelBox),
       this.legend(d, false),
-      h('div', { class: 'map-note' }, icon('info', 14), h('div', {}, this.t('mapNotes').map((n) => h('p', { text: n })))));
+      h('div', { class: 'map-note' }, icon('info', 14), h('div', {}, this.t('mapNotes', this.t('period', d.epochSeconds)).map((n) => h('p', { text: n })))));
     this.body.replaceChildren(metrics, mapPanel, this.countryTable(d), this.sourcesPanel(d));
     this.renderPanel();
     map.drawMarkers();
   }
   legend(d, compact) {
     const m = this.model(d), items = [];
-    if (this.layer === 'miners') {
-      items.push(h('span', {}, h('i', { class: 'pocol-key is-active', 'aria-hidden': 'true' }), this.t('legEligible')));
-      const notActive = d.countries.some((c) => c.miners.located > c.miners.active);
-      if (!compact || notActive) items.push(h('span', {}, h('i', { class: 'pocol-key is-other', 'aria-hidden': 'true' }), this.t('legOther')));
-    } else items.push(h('span', {}, h('i', { class: 'pocol-key is-active', 'aria-hidden': 'true' }), this.t('legNodes')));
+    items.push(h('span', {}, h('i', { class: 'pocol-key is-active', 'aria-hidden': 'true' }), this.t(this.layer === 'miners' ? 'legMiners' : 'legNodes')));
     if (!compact) items.push(h('span', {}, h('b', { 'aria-hidden': 'true', text: '2' }), this.t('legCluster')));
     if (m.levels.length && !compact) items.push(h('span', { class: 'pocol-scale' }, h('span', { text: this.t(this.layer === 'miners' ? 'legScaleMiners' : 'legScaleNodes') }),
       m.levels.map((l) => h('span', { class: 'pocol-scale-step' }, h('i', { class: 'pocol-lv' + l.level, 'aria-hidden': 'true' }), bdi(l.lo === l.hi ? fmtInt(l.lo) : `${fmtInt(l.lo)}–${fmtInt(l.hi)}`)))));
@@ -1558,14 +1519,10 @@ class MapView extends View {
     const name = countryName(this.lang, code, this.shared), c = d.countries.find((x) => x.code === code);
     const rows = [];
     if (c) {
-      rows.push([this.t('pLocated'), bdi(fmtInt(c.miners.located))], [this.t('pShare'), percent(shareE10(c.miners.located, d.miners.registered))],
-        [this.t('pEligible'), bdi(fmtInt(c.miners.active))],
-        [this.t('pConnected'), bdi(fmtInt(c.miners.connected))], [this.t('pNodes'), bdi(fmtInt(c.nodes))],
-        [this.t('pBlocks', d.window.blocks), bdi(fmtInt(c.blocks))], [this.t('pBlocksShare'), percent(c.blocksShare)],
-        [this.t('pRewards'), c.rewardsWei === null ? h('span', { class: 'muted', title: this.t('rewardsNull'), text: '—' }) : amount(c.rewardsWei, 4)]);
+      rows.push([this.t('pLocated'), bdi(fmtInt(c.miners))], [this.t('pShare'), percent(shareE10(c.miners, d.miners.registered))], [this.t('pNodes'), bdi(fmtInt(c.nodes))]);
     }
     box.replaceChildren(h('div', { class: 'map-detail-heading' }, h('span', { text: this.t('kicker') }), h('h3', { text: name }),
-      !c || c.miners.located === 0 ? h('p', { text: this.t('pNone', name) }) : null, this.shared.shapes.has(code) ? null : h('p', { text: this.t('pNoShape') })),
+      !c || c.miners === 0 ? h('p', { text: this.t('pNone', name) }) : null, this.shared.shapes.has(code) ? null : h('p', { text: this.t('pNoShape') })),
     rows.length ? h('dl', { class: 'pocol-country-stats' }, rows.map(([k, v]) => h('div', {}, h('dt', { text: k }), h('dd', {}, v)))) : null,
     h('div', { class: 'pocol-panel-actions' }, this.shared.shapes.has(code) ? h('button', { type: 'button', class: 'text-button', 'data-focus': 'panel:zoom', onclick: () => this.map?.fitCountry(code) }, icon('locate', 13), this.t('zoomTo')) : null,
       h('button', { type: 'button', class: 'text-button', 'data-focus': 'panel:clear', onclick: () => this.clearSelection(code) }, this.t('clear'))));
@@ -1586,38 +1543,32 @@ class MapView extends View {
     const rows = d.countries.map((c) => h('tr', { class: this.selectedCode === c.code ? 'is-selected' : null, 'data-country': c.code },
       h('td', {}, h('button', { type: 'button', class: 'hash-link pocol-country-link', 'data-focus': 'country:' + c.code, 'aria-label': this.t('tSelect', countryName(this.lang, c.code, this.shared)), onclick: sel(c.code) },
         h('span', { class: 'pocol-code', text: c.code }), countryName(this.lang, c.code, this.shared))),
-      h('td', { class: 'right' }, bdi(fmtInt(c.miners.located))), h('td', { class: 'right' }, percent(shareE10(c.miners.located, reg))),
-      h('td', { class: 'right' }, bdi(fmtInt(c.miners.active))),
-      h('td', { class: 'right' }, bdi(fmtInt(c.miners.connected))), h('td', { class: 'right' }, bdi(fmtInt(c.nodes))),
-      h('td', { class: 'right' }, bdi(fmtInt(c.blocks))), h('td', { class: 'right' }, percent(c.blocksShare)),
-      h('td', { class: 'right' }, c.rewardsWei === null ? h('span', { class: 'muted', title: this.t('rewardsNull'), text: '—' }) : amount(c.rewardsWei, 2))));
+      h('td', { class: 'right' }, bdi(fmtInt(c.miners))), h('td', { class: 'right' }, percent(shareE10(c.miners, reg))),
+      h('td', { class: 'right' }, bdi(fmtInt(c.nodes)))));
     rows.push(h('tr', { class: 'pocol-unknown-row' }, h('td', { text: this.t('tUnknown') }),
-      h('td', { class: 'right' }, bdi(fmtInt(d.unknown.miners))), h('td', { class: 'right' }, percent(shareE10(d.unknown.miners, reg))),
-      h('td', { class: 'right' }, bdi(fmtInt(d.unknownActive))),
-      h('td', { class: 'right' }, bdi(fmtInt(d.unknownConnected))), h('td', { class: 'right' }, bdi(fmtInt(d.nodes.unlocated))),
-      h('td', { class: 'right' }, bdi(fmtInt(d.unknown.blocks))), h('td', { class: 'right' }, percent(shareE10(d.unknown.blocks, d.window.blocks))),
-      h('td', { class: 'right muted', text: '—' })));
-    const cols = [['tCountry'], ['tLocated', 1], ['tPct', 1], ['tEligible', 1], ['tConnected', 1], ['tNodes', 1], ['tBlocks', 1], ['tBlocksPct', 1], ['tRewards', 1]];
+      h('td', { class: 'right' }, bdi(fmtInt(d.miners.unknown))), h('td', { class: 'right' }, percent(shareE10(d.miners.unknown, reg))),
+      h('td', { class: 'right' }, bdi(fmtInt(d.nodes.unlocated)))));
+    const cols = [['tCountry'], ['tLocated', 1], ['tPct', 1], ['tNodes', 1]];
     return h('section', { class: 'panel pocol-country-table', 'aria-labelledby': 'pocol-country-title' },
       h('div', { class: 'panel-heading' }, h('div', {}, h('h2', { id: 'pocol-country-title' }, icon('pin', 18), this.t('tTitle')), h('p', { text: this.t('tSub') }))),
       h('div', { class: 'table-wrap' }, h('table', {}, h('caption', { class: 'sr-only', text: this.t('tTitle') }),
-        h('thead', {}, h('tr', {}, cols.map(([k, r]) => h('th', { scope: 'col', class: r ? 'right' : null, text: k === 'tBlocks' ? this.t(k, d.window.blocks) : this.t(k) })))),
+        h('thead', {}, h('tr', {}, cols.map(([k, r]) => h('th', { scope: 'col', class: r ? 'right' : null, text: this.t(k) })))),
         h('tbody', {}, rows))),
       d.countries.length ? null : h('p', { class: 'table-foot', text: this.t('tEmpty') }));
   }
   sourcesPanel(d) {
     const rows = d.sources.map((x) => h('tr', {}, h('td', {}, bdi(x.name)), h('td', { text: this.t(x.kind === 'observer' ? 'sObserver' : 'sOperator') }),
-      h('td', {}, h('span', { class: 'badge ' + (x.fresh ? 'success' : 'neutral'), text: x.reportedAt === null ? this.t('sNever') : x.fresh ? this.t('sFresh') : this.t('sStale') })),
-      h('td', { text: x.reportedAt === null ? '—' : `${timeText(this.lang, x.reportedAt)} · ${this.t('sAge', Math.max(0, d.generatedAt - x.reportedAt))}` })));
+      h('td', {}, h('span', { class: 'badge ' + (x.fresh ? 'success' : 'neutral'), text: x.fresh ? this.t('sFresh') : this.t('sStale') }))));
+    // The answer's block and its epoch's start; the map is computed once per epoch, the next one at its end.
     const facts = [[this.t('sAnswer'), this.t('sAnswerValue', d.height, timeText(this.lang, d.generatedAt, true))],
+      [this.t('sUpdated'), this.t('sUpdatedValue', this.t('period', d.epochSeconds), timeText(this.lang, d.generatedAt + d.epochSeconds, true))],
       [this.t('sDbLabel'), d.database ? [h('a', { href: DBIP_URL, target: '_blank', rel: 'noreferrer', dir: 'ltr', text: this.t('sDb', d.database.provider, d.database.release) }),
-        ' · ', h('a', { href: LICENSE_URL, target: '_blank', rel: 'noreferrer', dir: 'ltr', text: d.database.license }), ' · ', this.t('sDbConverted')] : this.t('sNoDb')],
-      [this.t('sWindow'), this.t('sWindowValue', d.window.from, d.window.to, d.window.blocks)]];
+        ' · ', h('a', { href: LICENSE_URL, target: '_blank', rel: 'noreferrer', dir: 'ltr', text: d.database.license }), ' · ', this.t('sDbConverted')] : this.t('sNoDb')]];
     return h('section', { class: 'panel pocol-sources', 'aria-labelledby': 'pocol-sources-title' },
       h('div', { class: 'panel-heading' }, h('div', {}, h('h2', { id: 'pocol-sources-title' }, icon('server', 18), this.t('sTitle')))),
       h('dl', { class: 'pocol-facts' }, facts.map(([k, v]) => h('div', {}, h('dt', { text: k }), typeof v === 'string' ? h('dd', { text: v }) : h('dd', {}, v)))),
       h('div', { class: 'table-wrap' }, h('table', {}, h('caption', { class: 'sr-only', text: this.t('sTitle') }),
-        h('thead', {}, h('tr', {}, [this.t('sSource'), this.t('sKind'), this.t('sStatus'), this.t('sLast')].map((c) => h('th', { scope: 'col', text: c })))),
+        h('thead', {}, h('tr', {}, [this.t('sSource'), this.t('sKind'), this.t('sStatus')].map((c) => h('th', { scope: 'col', text: c })))),
         h('tbody', {}, rows))));
   }
 }

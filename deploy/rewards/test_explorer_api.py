@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -512,6 +513,55 @@ def signed(value, reporter='founder-1', key=REPORTER_KEY, raw=None):
             ('X-PoCol-Signature', signature)], body
 
 
+DELETE = object()
+
+
+def changed(value, *edits):
+    """A deep copy of `value` with each (key, ..., new value) edit applied; DELETE removes the key. An index one past
+    the end of a list appends."""
+    value = json.loads(json.dumps(value))
+    for *path, new in edits:
+        target = value
+        for key in path[:-1]:
+            target = target[key]
+        if new is DELETE:
+            del target[path[-1]]
+        elif isinstance(target, list) and path[-1] == len(target):
+            target.append(new)
+        else:
+            target[path[-1]] = new
+    return value
+
+
+def v3_answer(network):
+    """A valid pocol-miners-geography-v3 answer (Stage 4 Revision 5 §5.2): a lone located miner in FR."""
+    return {'schema': 'pocol-miners-geography-v3', 'chainId': network.chain_id, 'genesisHash': network.genesis,
+            'generatedAt': 1_795_298_400, 'epochSeconds': 1800, 'height': 16, 'blockHash': F.HASH,
+            'database': {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'},
+            'miners': {'registered': 3, 'eligible': 2, 'sharedRecently': 1, 'exited': 1, 'punished': 0, 'located': 1,
+                       'unknown': 2, 'thetaInact': 360},
+            'nodes': {'observed': 4, 'located': 3, 'unlocated': 1},
+            'sources': [{'kind': 'observer', 'name': 'explorer', 'fresh': True},
+                        {'kind': 'operator', 'name': 'founder-1', 'fresh': False}],
+            'countries': [{'code': 'FR', 'miners': 1, 'nodes': 2}, {'code': 'DE', 'miners': 0, 'nodes': 1}]}
+
+
+def v2_answer(network):
+    """The same map as a pocol-miners-geography-v2 answer (before D1): per-country blocks, rewards, activity and
+    "connected", the blocks window, the top-level unknown and the sources' reportedAt."""
+    return {'schema': 'pocol-miners-geography-v2', 'chainId': network.chain_id, 'genesisHash': network.genesis,
+            'generatedAt': 1_795_298_437, 'height': 16, 'blockHash': F.HASH,
+            'database': {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'},
+            'miners': {'registered': 3, 'active': 2, 'inactive': 0, 'eligible': 2, 'sharedRecently': 1, 'exited': 1,
+                       'punished': 0, 'located': 1, 'unknown': 2, 'connected': 1, 'thetaInact': 360},
+            'nodes': {'observed': 4, 'located': 3, 'unlocated': 1},
+            'sources': [{'kind': 'observer', 'name': 'explorer', 'fresh': True, 'reportedAt': 1_795_298_437}],
+            'blocksWindow': {'from': 1, 'to': 16, 'blocks': 16},
+            'countries': [{'code': 'FR', 'miners': {'located': 1, 'active': 1, 'inactive': 0, 'connected': 1}, 'nodes': 2,
+                           'blocks': 10, 'blocksSharePercentE10': '625000000000', 'rewardsWei': '5000000000000000007'}],
+            'unknown': {'miners': 2, 'blocks': 6}}
+
+
 class HolderRulesTests(unittest.TestCase):
     """The new routes' query rules, answer checks and reachability, without a server."""
 
@@ -594,38 +644,99 @@ class HolderRulesTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertIsNone(api.holders_stats(F.holders_stats(**change), network))
 
-    def test_the_map_answer_check_keeps_addresses_and_ids_out(self):
+    def test_the_v3_map_answer_check(self):
+        """explorer_api.miner_geography, the live-map contract (Stage 4 Revision 5 §5.2, PR D1): exactly the v3 keys,
+        counts that add up, the time at its epoch's start; no v2 key, address or id gets through."""
         network = gateway.Gateway(1, network=F.NET).network
-        geography = G.Geography(None, None, F.NET, gateway.HolderMapInputs(F.FakeHolders()), None)
-        good = geography.answer()
-        self.assertIsNotNone(api.miner_geography(good, network))
-        def changed(**kw):
-            value = json.loads(json.dumps(good)); value.update(kw); return value
-        country = {'code': 'FR', 'miners': {'located': 1, 'active': 1, 'inactive': 0, 'connected': 0}, 'nodes': 1, 'blocks': 1,
-                   'blocksSharePercentE10': '1', 'rewardsWei': None}
-        self.assertIsNotNone(api.miner_geography(changed(countries=[country]), network))
-        # Stage 4 PR A2: the activity categories are accepted with or without (a gateway not yet updated), and only
-        # when consistent: eligible is active, sharedRecently at most active − inactive, both or neither.
-        self.assertEqual((good['miners']['eligible'], good['miners']['sharedRecently']), (good['miners']['active'], 1))
-        older = {k: v for k, v in good['miners'].items() if k not in ('eligible', 'sharedRecently')}
-        self.assertIsNotNone(api.miner_geography(changed(miners=older), network), 'an answer without them')
-        m = good['miners']
-        for miners in ({**older, 'eligible': m['active']}, {**older, 'sharedRecently': 0},
-                       {**m, 'eligible': m['active'] + 1}, {**m, 'sharedRecently': m['active'] - m['inactive'] + 1},
-                       {**m, 'sharedRecently': -1}, {**m, 'sharedRecently': True}, {**m, 'sharedRecently': '1'},
-                       {**m, 'sharedRecently': 1, 'online': 1}):
-            with self.subTest(miners=miners):
-                self.assertIsNone(api.miner_geography(changed(miners=miners), network))
-        for value in (changed(observerAddress='203.0.113.9'), changed(nodes={**good['nodes'], 'ids': ['a' * 24]}),
-                      changed(sources=[{'kind': 'observer', 'name': '203.0.113.9', 'fresh': True, 'reportedAt': 1}]),
-                      changed(sources=[{'kind': 'peer', 'name': 'x', 'fresh': True, 'reportedAt': 1}]),
-                      changed(sources=[{'kind': 'operator', 'name': 'founder-1', 'fresh': True, 'reportedAt': 1, 'ip': '5.0.0.1'}]),
-                      changed(countries=[dict(country, miner=F.MINER)]), changed(countries=[dict(country, code='fr')]),
-                      changed(countries=[dict(country, miners={**country['miners'], 'ids': [F.MINER]})]),
-                      changed(database={'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0', 'path': '/x'}),
-                      changed(blockHash='0x' + 'AB' * 32), changed(schema='pocol-network-geography-v1'), changed(chainId=True)):
-            with self.subTest(value=json.dumps(value)[:100]):
+        real = G.Geography(None, None, F.NET, gateway.HolderMapInputs(F.FakeHolders()), None).answer()
+        self.assertIs(api.miner_geography(real, network), real, "the gateway's own answer")
+        self.assertEqual((real['schema'], real['epochSeconds'], real['generatedAt'] % 1800), ('pocol-miners-geography-v3', 1800, 0))
+        good = v3_answer(network)
+        self.assertIs(api.miner_geography(good, network), good)
+        for name, value in (('no database, no country, no source', changed(good, ('database', None), ('countries', []),
+                                                                           ('miners', 'located', 0), ('miners', 'unknown', 3),
+                                                                           ('nodes', 'located', 0), ('nodes', 'unlocated', 4),
+                                                                           ('sources', []))),
+                            ('a one-second epoch', changed(good, ('epochSeconds', 1), ('generatedAt', 1_795_298_401))),
+                            ('a one-day epoch', changed(good, ('epochSeconds', 86400), ('generatedAt', 1_795_219_200))),
+                            ('a lone miner in a country', changed(good, ('countries', [{'code': 'FR', 'miners': 1, 'nodes': 3}])))):
+            with self.subTest(accepted=name):
+                self.assertIsNotNone(api.miner_geography(value, network))
+        refused = {
+            'a v2 answer': v2_answer(network),
+            'the v2 schema name': changed(good, ('schema', 'pocol-miners-geography-v2')),
+            'the v1 network geography': changed(good, ('schema', 'pocol-network-geography-v1')),
+            # Each removed key back at its v2 place.
+            'blocksWindow': changed(good, ('blocksWindow', {'from': 1, 'to': 16, 'blocks': 16})),
+            'the top-level unknown': changed(good, ('unknown', {'miners': 2, 'blocks': 6})),
+            'miners.active': changed(good, ('miners', 'active', 2)),
+            'miners.inactive': changed(good, ('miners', 'inactive', 0)),
+            'miners.connected': changed(good, ('miners', 'connected', 0)),
+            'country blocks': changed(good, ('countries', 0, 'blocks', 1)),
+            'country blocksSharePercentE10': changed(good, ('countries', 0, 'blocksSharePercentE10', '1')),
+            'country rewardsWei': changed(good, ('countries', 0, 'rewardsWei', '5')),
+            'country rewardsWei null': changed(good, ('countries', 0, 'rewardsWei', None)),
+            'country connected': changed(good, ('countries', 0, 'connected', 0)),
+            'country activity split': changed(good, ('countries', 0, 'miners', {'located': 1, 'active': 1, 'inactive': 0, 'connected': 0})),
+            'source reportedAt': changed(good, ('sources', 1, 'reportedAt', None)),
+            'source reportedAt time': changed(good, ('sources', 0, 'reportedAt', 1_795_298_400)),
+            # Unknown keys and anything that could carry an address or id.
+            'an extra top-level key': changed(good, ('observerAddress', '203.0.113.9')),
+            'an extra miners key': changed(good, ('miners', 'online', 1)),
+            'node ids': changed(good, ('nodes', 'ids', ['a' * 24])),
+            'a country miner address': changed(good, ('countries', 0, 'miner', F.MINER)),
+            'a source ip': changed(good, ('sources', 1, 'ip', '5.0.0.1')),
+            'a database path': changed(good, ('database', 'path', '/x')),
+            'no epochSeconds': changed(good, ('epochSeconds', DELETE)),
+            # The epoch.
+            'generatedAt not at the epoch start': changed(good, ('generatedAt', 1_795_298_401)),
+            'generatedAt at a half epoch': changed(good, ('generatedAt', 1_795_298_400 + 900)),
+            'epochSeconds 0': changed(good, ('epochSeconds', 0)),
+            'epochSeconds above a day': changed(good, ('epochSeconds', 86401), ('generatedAt', 86401 * 20_000)),
+            'epochSeconds a bool': changed(good, ('epochSeconds', True)),
+            'epochSeconds a float': changed(good, ('epochSeconds', 1800.0)),
+            # Sums.
+            'countries miners above located': changed(good, ('countries', 0, 'miners', 2)),
+            'countries nodes above nodes.located': changed(good, ('countries', 1, 'nodes', 2)),
+            'located + unknown above registered': changed(good, ('miners', 'unknown', 3)),
+            'located without a country': changed(good, ('miners', 'located', 2), ('miners', 'unknown', 1)),
+            'nodes located + unlocated not observed': changed(good, ('nodes', 'unlocated', 2)),
+            'nodes observed above the parts': changed(good, ('nodes', 'observed', 5)),
+            'sharedRecently above eligible': changed(good, ('miners', 'sharedRecently', 3)),
+            'eligible above registered': changed(good, ('miners', 'eligible', 4)),
+            'exited above registered': changed(good, ('miners', 'exited', 4)),
+            'punished above registered': changed(good, ('miners', 'punished', 4)),
+            # Rows.
+            'a duplicate country code': changed(good, ('countries', 1, 'code', 'FR')),
+            'a country with no miner and no node': changed(good, ('countries', 2, {'code': 'IT', 'miners': 0, 'nodes': 0})),
+            'a lower-case code': changed(good, ('countries', 0, 'code', 'fr')),
+            'a three-letter code': changed(good, ('countries', 0, 'code', 'FRA')),
+            'countries not a list': changed(good, ('countries', {'FR': 1})),
+            # Types: a bool or a string where an int is expected (the sums still hold: True == 1).
+            'country miners a bool': changed(good, ('countries', 0, 'miners', True)),
+            'country nodes a bool': changed(good, ('countries', 1, 'nodes', True)),
+            'miners.located a bool': changed(good, ('miners', 'located', True)),
+            'miners.exited a bool': changed(good, ('miners', 'exited', True)),
+            'nodes.unlocated a bool': changed(good, ('nodes', 'unlocated', True)),
+            'height a bool': changed(good, ('height', True)),
+            'nodes.observed a string': changed(good, ('nodes', 'observed', '4')),
+            'a negative count': changed(good, ('miners', 'punished', -1)),
+            'thetaInact 0': changed(good, ('miners', 'thetaInact', 0)),
+            'fresh an int': changed(good, ('sources', 0, 'fresh', 1)),
+            # Sources, identity, hashes.
+            'a source kind peer': changed(good, ('sources', 0, 'kind', 'peer')),
+            'a source named by an IP': changed(good, ('sources', 0, 'name', '203.0.113.9')),
+            'an upper-case block hash': changed(good, ('blockHash', '0x' + 'AB' * 32)),
+            'chainId a bool': changed(good, ('chainId', True)),
+            'another genesis': changed(good, ('genesisHash', '0x' + '00' * 32)),
+            'a database release too long': changed(good, ('database', 'release', 'x' * 65)),
+        }
+        for name, value in refused.items():
+            with self.subTest(refused=name):
+                self.assertNotEqual(json.dumps(value), json.dumps(good), 'the case changes the answer (True == 1 in Python)')
                 self.assertIsNone(api.miner_geography(value, network))
+        for value in (None, [], 'x', {}):
+            self.assertIsNone(api.miner_geography(value, network))
 
     def test_holder_map_inputs_adapt_the_index_and_cache_per_snapshot(self):
         holders = F.FakeHolders()
@@ -661,7 +772,10 @@ class HolderRouteTests(GatewayServerCase):
         super().setUp()
         self.holders = F.FakeHolders()
         self.gateway.holders = self.holders
-        self.gateway.miner_map = G.Geography(None, None, F.NET, gateway.HolderMapInputs(self.holders), self.gateway.observer_status)
+        # The miner map's clock is frozen, so no epoch boundary falls inside a test (one answer per 30-minute epoch).
+        self.map_now = float(int(time.time()))
+        self.gateway.miner_map = G.Geography(None, None, F.NET, gateway.HolderMapInputs(self.holders), self.gateway.observer_status,
+                                             clock=lambda: self.map_now)
         self.holder_valid = patch.object(gateway, 'valid_holder_options', H.valid_options)
         self.holder_valid.start()
         self.addCleanup(self.holder_valid.stop)
@@ -767,24 +881,41 @@ class HolderRouteTests(GatewayServerCase):
         status, headers, answer = holder_get(self, '/api/miner-geography.php')
         self.assertEqual(status, 200)
         data = answer['data']
+        self.assertEqual(list(data), ['schema', 'chainId', 'genesisHash', 'generatedAt', 'epochSeconds', 'height', 'blockHash',
+                                      'database', 'miners', 'nodes', 'sources', 'countries'])
         self.assertEqual((data['schema'], data['height'], data['blockHash'], data['database']),
-                         ('pocol-miners-geography-v2', 16, F.HASH, None))
-        self.assertEqual(data['miners'], {'registered': 2, 'active': 1, 'inactive': 0, 'eligible': 1, 'sharedRecently': 1,
-                                          'exited': 1, 'punished': 0, 'located': 0, 'unknown': 2, 'connected': 0,
-                                          'thetaInact': 360})
+                         ('pocol-miners-geography-v3', 16, F.HASH, None))
+        self.assertEqual((data['generatedAt'], data['epochSeconds']), (int(self.map_now) // 1800 * 1800, 1800))
+        self.assertEqual(data['miners'], {'registered': 2, 'eligible': 1, 'sharedRecently': 1, 'exited': 1, 'punished': 0,
+                                          'located': 0, 'unknown': 2, 'thetaInact': 360})
         self.assertEqual(data['nodes'], {'observed': 3, 'located': 0, 'unlocated': 3})
-        self.assertEqual(data['sources'][0]['kind'], 'observer')
-        self.assertEqual((data['countries'], data['unknown']), ([], {'miners': 2, 'blocks': 16}))
+        self.assertEqual(data['sources'], [{'kind': 'observer', 'name': 'explorer', 'fresh': True}])
+        self.assertEqual(data['countries'], [])
         text = json.dumps(answer)
         for secret in (F.MINER, F.ADDRESS, '9.9.9.9', '2a00:1450', G.keyed_id(self.gateway.miner_map.salt, '9.9.9.9')):
             self.assertNotIn(secret, text)
         self.assertEqual(self.send('HEAD', '/api/miner-geography.php')[0], 200)
-        # The observer's node is read at most once per OBSERVE_SECONDS whatever the request rate (cache cleared).
+        # One answer per epoch: the observer's node is read once whatever the request rate (cache cleared).
         reads = sum(1 for m, _ in self.node.calls if m == 'pocol_status')
         for _ in range(3):
             self.gateway.cache.clear(); self.assertEqual(holder_get(self, '/api/miner-geography.php')[0], 200)
         self.assertEqual(sum(1 for m, _ in self.node.calls if m == 'pocol_status'), reads)
         self.assertEqual(self.holders.reads.count('registry'), 1, 'the registry is read once per snapshot')
+        self.assertEqual(holder_get(self, '/api/miner-geography.php')[2], answer, 'the same answer within the epoch')
+
+    def test_the_route_relays_a_v3_answer_only(self):
+        """/api/miner-geography.php relays what the gateway's miner map answers when it is the v3 contract, and answers
+        503 for anything else: a v2 answer (a gateway not updated with the explorer page) is never shown."""
+        network = self.gateway.network
+        for name, value, expected in (('v3', v3_answer(network), 200), ('v2', v2_answer(network), 503),
+                                      ('v3 with blocks', changed(v3_answer(network), ('countries', 0, 'blocks', 1)), 503),
+                                      ('v3 with the top-level unknown', changed(v3_answer(network), ('unknown', {'miners': 2, 'blocks': 0})), 503),
+                                      ('v3 at a misaligned time', changed(v3_answer(network), ('generatedAt', 1_795_298_401)), 503)):
+            with self.subTest(name):
+                self.gateway.miner_map = types.SimpleNamespace(answer=lambda value=value: value, reports_enabled=False)
+                self.gateway.cache.clear()
+                status, _, answer = holder_get(self, '/api/miner-geography.php')
+                self.assertEqual((status, answer), (200, {'data': value}) if expected == 200 else (503, {'error': api.MAP_UNAVAILABLE}))
 
 
 class GeoReportTests(GatewayServerCase):
@@ -801,8 +932,12 @@ class GeoReportTests(GatewayServerCase):
         self.holders = F.FakeHolders()
         self.gateway.holders = self.holders
         self.credentials = G.parse_credentials(CREDENTIALS)
+        # A frozen clock moved by hand (reports carry `at` = int(time.time()), within the ±120 s it allows), so the
+        # two-epoch confirmation can be seen without waiting 30 minutes.
+        self.now = float(int(time.time()))
         self.gateway.miner_map = G.Geography(self.database, None, F.NET, gateway.HolderMapInputs(self.holders),
-                                             self.gateway.observer_status, credentials=self.credentials)
+                                             self.gateway.observer_status, credentials=self.credentials,
+                                             clock=lambda: self.now)
 
     def post_report(self, value=None, headers=None, body=None, source='5.0.2.7', extra=()):
         if headers is None:
@@ -817,14 +952,26 @@ class GeoReportTests(GatewayServerCase):
         self.assertNotIn('Content-Length', headers)
         self.assertNotIn('Content-Type', headers)
         self.assertEqual(headers['Cache-Control'], 'no-store')
+        status, _, first = holder_get(self, '/api/miner-geography.php')
+        self.assertEqual(status, 200)
+        data = first['data']
+        self.assertEqual(data['database'], {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'})
+        # Its first epoch: the node counts at once, the miner only once a second epoch agrees.
+        self.assertEqual(data['countries'], [{'code': 'FR', 'miners': 0, 'nodes': 1}])
+        self.assertEqual((data['miners']['located'], data['miners']['unknown']), (0, 2))
+        # The next epoch, the reporter still reporting: the lone miner is shown in FR, with no blocks, rewards,
+        # activity or "connected" figure next to it.
+        self.now += 1800
+        self.assertEqual(self.post_report(report(at=int(self.now)), source='5.0.2.7')[0], 204)
+        self.gateway.cache.clear()
         status, _, answer = holder_get(self, '/api/miner-geography.php')
         data = answer['data']
-        self.assertEqual(status, 200)
-        self.assertEqual(data['database'], {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'})
-        self.assertEqual(data['countries'], [{'code': 'FR', 'miners': {'located': 1, 'active': 1, 'inactive': 0, 'connected': 1},
-                                              'nodes': 1, 'blocks': 10, 'blocksSharePercentE10': str(10 * 10 ** 12 // 16),
-                                              'rewardsWei': str(5 * 10 ** 18 + 7)}])
-        self.assertEqual((data['miners']['located'], data['miners']['unknown'], data['unknown']), (1, 1, {'miners': 1, 'blocks': 6}))
+        self.assertEqual((status, data['generatedAt'] - first['data']['generatedAt']), (200, 1800))
+        self.assertEqual(data['countries'], [{'code': 'FR', 'miners': 1, 'nodes': 1}])
+        self.assertEqual((data['miners']['located'], data['miners']['unknown']), (1, 1))
+        self.assertNotIn('unknown', data)
+        for figure in ('blocks', 'rewardsWei', 'connected', 'active', 'inactive', 'blocksWindow', 'reportedAt'):
+            self.assertNotIn(f'"{figure}"', json.dumps(answer))
         operator = [s for s in data['sources'] if s['kind'] == 'operator']
         self.assertEqual([(s['name'], s['fresh']) for s in operator], [('founder-1', True), ('founder-2', False)])
         # Neither the source address nor its keyed id is in the answer or kept by the gateway.
@@ -836,7 +983,8 @@ class GeoReportTests(GatewayServerCase):
     def test_an_ipv6_source_is_looked_up_by_its_full_address(self):
         self.assertEqual(self.post_report(source='2a00:1450::5')[0], 204)
         self.gateway.cache.clear()
-        self.assertEqual([c['code'] for c in holder_get(self, '/api/miner-geography.php')[2]['data']['countries']], ['IE'])
+        self.assertEqual(holder_get(self, '/api/miner-geography.php')[2]['data']['countries'],
+                         [{'code': 'IE', 'miners': 0, 'nodes': 1}], 'its node at once, its miner after a second epoch')
 
     def test_refusals(self):
         headers, body = signed(report())
@@ -948,8 +1096,9 @@ class HolderIndexServerTests(unittest.TestCase):
         self.assertEqual(stats['data']['supply']['currentSupplyWei'], page['supply']['currentSupplyWei'])
         status, geography = self.get('/api/miner-geography.php')
         self.assertEqual(status, 200, geography)
-        self.assertEqual((geography['data']['miners']['registered'], geography['data']['miners']['active']), (4, 4))
-        self.assertEqual(geography['data']['blocksWindow']['to'], page['snapshot']['height'])
+        self.assertEqual((geography['data']['schema'], geography['data']['miners']['registered'],
+                          geography['data']['miners']['eligible']), ('pocol-miners-geography-v3', 4, 4))
+        self.assertEqual(geography['data']['height'], page['snapshot']['height'])
         # A page pinned to a snapshot that a reorganization removed is the 409 reset; the kept snapshot still answers.
         snap = page['snapshot']
         pinned = f"/api/holders.php?size=25&height={snap['height']}&hash={snap['hash']}"

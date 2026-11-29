@@ -199,21 +199,33 @@ class RunTests(Files):
             credentials = geo.parse_credentials(json.dumps({'salt': SALT_HEX, 'reporters': {'founder-1': KEY_HEX}}).encode())
             holders = SimpleNamespace(
                 registry=lambda: {'height': 1000, 'blockHash': HEAD['hash'], 'thetaInact': 360, 'records': [
-                    {'id': MINER, 'status': 1, 'tomb': 0, 'bondState': 1, 'lastShare': 999, 'graceStart': 0}]},
-                winners=lambda window: {'from': 1, 'to': 1000, 'blocks': 1000, 'miners': {MINER.lower(): 1000}})
+                    {'id': MINER, 'status': 1, 'tomb': 0, 'bondState': 1, 'lastShare': 999, 'graceStart': 0}]})
+            # The live map (pocol-miners-geography-v3, Stage 4 Revision 5 §5.2) publishes a miner once two consecutive
+            # epochs agree. A 60 s epoch keeps both samples within the report's freshness (FRESH_SECONDS, 180 s), as a
+            # reporter sending every few minutes does over 30-minute epochs.
+            clock = [NOW + 3]
             geography = geo.Geography(db, None, {'chainId': CHAIN, 'genesisHash': GENESIS}, holders, lambda: None,
-                                      lambda: NOW + 3, credentials=credentials)
+                                      lambda: clock[0], credentials=credentials, epoch_seconds=60)
             headers = [('Content-Type', 'application/json'), ('Content-Length', str(len(body))),
                        ('X-PoCol-Reporter', 'founder-1'), ('X-PoCol-Signature', signature)]
             self.assertEqual(signature, hmac.new(bytes.fromhex(KEY_HEX), body, hashlib.sha256).hexdigest())
             self.assertEqual(geography.report(headers, body, '5.0.1.20'), 204)
             self.assertEqual(geography.report(headers, body, '5.0.1.20'), 409, 'a replayed report')
+            first = geography.answer()
+            clock[0] += 60
             answer = geography.answer()
-        self.assertEqual(answer['miners']['located'], 1)
-        self.assertEqual(answer['countries'][0]['code'], 'DE')
-        self.assertEqual(answer['countries'][0]['miners'], {'located': 1, 'active': 1, 'inactive': 0, 'connected': 1})
-        # 5.0.0.10, 2a00:1450::1, 45.0.1.1, 9.9.9.9 and the reporter's own 5.0.1.20; two peers not locatable.
-        self.assertEqual(answer['nodes'], {'observed': 7, 'located': 4, 'unlocated': 3})
+        # 5.0.0.10, 2a00:1450::1, 45.0.1.1, 9.9.9.9 and the reporter's own 5.0.1.20; two peers not locatable. The nodes
+        # are counted at once; the miner only from the second epoch.
+        nodes = {'observed': 7, 'located': 4, 'unlocated': 3}
+        self.assertEqual((first['miners']['located'], first['miners']['unknown'], first['nodes']), (0, 1, nodes))
+        self.assertEqual(sorted((c['code'], c['miners'], c['nodes']) for c in first['countries']),
+                         [('DE', 0, 2), ('IE', 0, 1), ('US', 0, 1)])
+        self.assertEqual((answer['miners']['located'], answer['miners']['unknown'], answer['nodes']), (1, 0, nodes))
+        self.assertEqual(answer['countries'][0], {'code': 'DE', 'miners': 1, 'nodes': 2})
+        self.assertEqual(answer['sources'], [{'kind': 'observer', 'name': 'explorer', 'fresh': False},
+                                             {'kind': 'operator', 'name': 'founder-1', 'fresh': True}])
+        for removed in ('blocks', 'rewardsWei', 'connected', 'blocksWindow', 'reportedAt', 'active', 'inactive'):
+            self.assertNotIn(f'"{removed}"', json.dumps(answer))
         self.assertNotIn(MINER.lower(), json.dumps(answer))
 
     def test_a_node_of_another_network_or_unreadable_fails_with_code_2(self):
