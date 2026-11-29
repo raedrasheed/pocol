@@ -366,7 +366,6 @@ BATCH_MAX_BYTES = 65536
 CONSENT_MAX_BYTES = 4096
 HEAD_MAX_AGE = 180
 REVOKED_UNLISTED_MAX = 1024
-ANCHOR_MAX_AGE = 60
 NOTICES_PER_FETCH = 16
 ATTEST_FUTURE = 60
 
@@ -862,6 +861,8 @@ def verify_config(doc, ctx):
     if len(valid) < roots['threshold']:
         raise Refused('threshold')
     if ctx.get('channel') == 'beacon':
+        if ctx.get('adopted') is None:
+            raise Refused('beacon-new-key', 'no baseline: nothing adopted and no compiled default')
         check_non_expanding(b, ctx['adopted'], roots, ctx['roots'])
     return {'ok': True, 'sequence': b['sequence'], 'rootSetHash': hx(root_set_hash(roots)),
             'bodyHash': hx(keccak256(body)), 'eligible': eligible_ids(b, now, set(ctx.get('revoked', [])))}
@@ -885,12 +886,16 @@ def check_non_expanding(b, adopted, roots, adopted_roots):
             raise Refused('beacon-endpoint')
         if o['tier'] == 'trusted' and a['tier'] != 'trusted':
             raise Refused('beacon-tier')
+        if (o['operator'], o['label']) != (a['operator'], a['label']):
+            raise Refused('beacon-display')
     if b['policy']['federatedInDraw'] and not adopted['policy']['federatedInDraw']:
         raise Refused('beacon-federated')
     if not set(b['configUrls']) <= set(adopted['configUrls']):
         raise Refused('beacon-url')
     if not {(a['id'], a['url']) for a in b['aggregators']} <= {(a['id'], a['url']) for a in adopted['aggregators']}:
         raise Refused('beacon-aggregator')
+    if month_index(b['geoip']['minRelease']) < month_index(adopted['geoip']['minRelease']):
+        raise Refused('beacon-geoip')
 
 
 def eligible_ids(b, now, revoked):
@@ -926,7 +931,8 @@ def verify_revocation(doc, ctx):
     if len(valid) < ctx['roots']['threshold']:
         raise Refused('threshold')
     already = b['key'] in ctx.get('revoked', [])
-    if not already and b['key'] not in ctx.get('listedKeys', []) and ctx.get('revokedUnlisted', 0) >= REVOKED_UNLISTED_MAX:
+    unlisted = ctx.get('revokedUnlistedByEpoch', {}).get(str(ctx['rootEpoch']), 0)
+    if not already and b['key'] not in ctx.get('listedKeys', []) and unlisted >= REVOKED_UNLISTED_MAX:
         raise Refused('revoked-full')
     return {'ok': True, 'key': b['key'], 'alreadyRevoked': already}
 
@@ -978,7 +984,7 @@ def encode_message(m):
         items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_uint(m['status']), rlp_uint(m['retryAfter']),
                  rlp_bytes(unhx(m['ticket']))]
     elif t == MSG_GETCONFIG:
-        items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_bytes(unhx(m['fromRootSetHash']))]
+        items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_bytes(unhx(m['fromRootSetHash'])), rlp_uint(m['haveSequence'])]
     elif t == MSG_CONFIG:
         items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_uint(m['kind']), rlp_bytes(m['document'])]
     else:
@@ -994,7 +1000,7 @@ MESSAGE_SHAPES = {
                     ('sNonce', 32), ('sig', 65)],
     MSG_PRESENCE: [('record', 20), ('sig', 65)],
     MSG_RESULT: [('status', 'u64'), ('retryAfter', 'u64'), ('ticket', (0, TICKET_MAX))],
-    MSG_GETCONFIG: [('fromRootSetHash', 32)],
+    MSG_GETCONFIG: [('fromRootSetHash', 32), ('haveSequence', 'u64')],
     MSG_CONFIG: [('kind', 'u64'), ('document', (1, MAX_DOCUMENT))],
 }
 
@@ -1227,6 +1233,8 @@ def check_attestation(a, bt, entry, seen, ctx):
         raise Refused('observed-late')
     if a['observedAt'] > ctx['now'] + ATTEST_FUTURE:
         raise Refused('observed-future')
+    if a['observedAt'] < ctx['now'] - ctx['freshSec']:
+        raise Refused('observed-stale')
     if not a['anchorTime'] < a['notAfter'] <= a['anchorTime'] + CHALLENGE_LIFETIME:
         raise Refused('lifetime')
     db = month_index(a['dbRelease'])
@@ -1528,6 +1536,10 @@ def config_vectors(gen):
     mut('policy-observers-per-checkin', 'observersPerCheckin 1 or 2 (3 only through majority mode).',
         policy=policy(observersPerCheckin=3))
     mut('policy-majority-below-3', 'Majority mode needs at least 3 trusted observers.', policy=policy(majorityAt=2))
+    two_faults = observer('obs-1', ['obs-1-active'], ['observer1.example.test:7470'])
+    two_faults['extra'] = 1
+    mut('policy-before-entry-fields', 'Two faults: a policy value and an entry key set. The policy is checked first '
+        '(§8.5 step 4 order).', policy=policy(intervalSec=299, jitterSec=0, freshSec=299), observers=[two_faults])
     mut('observers-none', 'At least one observer.', observers=[])
     mut('observers-duplicate-id', 'Observer ids are unique.', observers=[
         observer('obs-1', ['obs-1-active'], ['observer1.example.test:7470']),
@@ -1692,9 +1704,14 @@ def revocation_vectors(gen):
     listed = [ADDR['obs-1-active'], ADDR['obs-1-standby']]
     rev('revoked-full', 'The revoked set already holds 1,024 keys that no configuration lists: a notice for another '
         'unlisted key is refused (the set stays bounded).', key=ADDR['attacker'],
-        c=ctx(listedKeys=listed, revokedUnlisted=REVOKED_UNLISTED_MAX))
+        c=ctx(listedKeys=listed, revokedUnlistedByEpoch={'1': REVOKED_UNLISTED_MAX}))
     rev('valid-listed-key-when-full', 'A notice for a listed key is always accepted.',
-        c=ctx(listedKeys=listed, revokedUnlisted=REVOKED_UNLISTED_MAX))
+        c=ctx(listedKeys=listed, revokedUnlistedByEpoch={'1': REVOKED_UNLISTED_MAX}))
+    e2 = roots_of('root-e2-a', 'root-e2-b', 'root-e2-c')
+    rev('valid-unlisted-after-epoch-release', 'Junk filling the bound under stolen epoch-1 roots does not block notices '
+        'after the epoch-2 release: the bound counts per root epoch.', key=ADDR['attacker'], rootEpoch=2,
+        rootSetHash=hx(root_set_hash(e2)), signers=('root-e2-a', 'root-e2-b'),
+        c=ctx(rootEpoch=2, roots=e2, listedKeys=listed, revokedUnlistedByEpoch={'1': REVOKED_UNLISTED_MAX}))
     return v
 
 
@@ -1726,6 +1743,20 @@ def beacon_vectors(gen, adopted_doc):
     cfg('valid-keep-revoked-entry', 'An entry revoked in the adopted configuration stays revoked.',
         c=ctx(channel='beacon', storedSequence=11, adopted=revoked_adopted), observers=[
             observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'], revoked=True)])
+    cfg('new-endpoint-before-new-key', 'Two faults: obs-1 adds an endpoint and a later entry adds a key. Rules 2-7 run '
+        'per entry in order, so the first entry\'s fault wins.', observers=[
+            observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer9.example.test:7470']),
+            observer('obs-9', ['beacon-new'], ['observer9.example.test:7470'])])
+    cfg('display-change', 'Changes the operator shown to users in the consent and observer lists.', observers=[
+        observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'], operator='Someone else')])
+    cfg('geoip-lowered', 'Lowers geoip.minRelease (would relax db-below-min at every aggregator).',
+        geoip={'minRelease': '2026-10'})
+    cfg('no-baseline', 'No adopted configuration and no compiled default: the beacon adopts nothing.',
+        c=ctx(channel='beacon', storedSequence=0, adopted=None))
+    cfg('valid-narrowing', 'Narrowing changes only: drops the standby key and the aggregator, raises activeFrom, '
+        'shortens the entry and downgrades it to federated.', aggregators=[], observers=[
+            observer('obs-1', ['obs-1-active'], ['observer1.example.test:7470'], tier='federated',
+                     activeFrom=T0 - 10 * DAY, notAfter=T0 + 100 * DAY)])
     cfg('activate-earlier', 'Lowers activeFrom (would admit an observer before its time).', observers=[
         observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'], activeFrom=T0 - 40 * DAY)])
     cfg('new-key', 'Adds a key absent from the adopted configuration.', observers=[
@@ -1879,7 +1910,7 @@ def frame_vectors(checkin, good_doc, notice_doc):
                     ('presence', {'type': MSG_PRESENCE, 'record': ADDR['miner-1'], 'sig': checkin['base']['presenceSig']}),
                     ('result-accepted', {'type': MSG_RESULT, 'status': 0, 'retryAfter': 0, 'ticket': hx(bytes(range(56)))}),
                     ('result-retry', {'type': MSG_RESULT, 'status': 1, 'retryAfter': 300, 'ticket': '0x'}),
-                    ('get-config', {'type': MSG_GETCONFIG, 'fromRootSetHash': hx(root_set_hash(ROOTS))}),
+                    ('get-config', {'type': MSG_GETCONFIG, 'fromRootSetHash': hx(root_set_hash(ROOTS)), 'haveSequence': 11}),
                     ('config', {'type': MSG_CONFIG, 'kind': BEACON_KIND_CONFIG, 'document': good_doc}),
                     ('config-revocation-notice', {'type': MSG_CONFIG, 'kind': BEACON_KIND_REVOCATION,
                                                   'document': notice_doc})]:
@@ -1994,6 +2025,9 @@ def attestation_vectors(gen, checkin):
     for name, a, c, why in cases:
         batch(name, [a], why, c=c, key='obs-1-standby' if name == 'attestation-key-revoked' else 'obs-1-active')
     batch('duplicate', [att, att], 'The same sNonce twice: the second copy is refused.')
+    batch('observed-stale', [att], 'An old attestation re-signed in a fresh batch: refused once older than the freshness '
+          'window, so the sNonce memory (kept until notAfter + freshSec) covers everything accepted.',
+          c=dict(actx, now=T0 + 2000), createdAt=T0 + 1990, batchSeq=8)
     batch('duplicate-across-batches', [att], 'An sNonce accepted in an earlier batch.', c=dict(actx, acceptedSNonces=[t['sNonce']]))
     raw = unhx(v[0]['batch'])
     v.append({'name': 'batch-trailing-byte', 'why': 'Canonical RLP only.', 'context': actx, 'batch': hx(raw + b'\x00')})
@@ -2312,7 +2346,8 @@ INTENT = {
                'wrong-kind': 'beacon-kind', 'kind-mismatch': 'schema', 'empty-document': 'beacon-prefix',
                'new-endpoint': 'beacon-endpoint', 'unrevoke-': 'beacon-unrevoke', 'activate-': 'beacon-activate',
                'skip-roots': 'skip:roots', 'skip-epoch': 'skip:epoch', 'skip-revoked': 'skip:revoked',
-               'document-above': 'size'},
+               'document-above': 'size', 'display-': 'beacon-display', 'geoip-': 'beacon-geoip',
+               'no-baseline': 'beacon-new-key'},
     'hellos': {'relay-kept-x': 'x-not-local'},
     'challenges': {'relay-rewrote-x': 'x-echo', 'cnonce-': 'cnonce-echo', 'standby-key-check-in': 'observer-key',
                    'unknown-key': 'observer-key', 'key-revoked': 'observer-revoked', 'other-observer-id': 'observer-id',
@@ -2338,6 +2373,7 @@ BATCH_ITEM_INTENT = {'anchor-not-canonical': ['anchor-not-canonical'], 'observed
                      'country-non-ascii': ['country-format'], 'lifetime': ['lifetime'],
                      'attestation-key-other': ['attestation-key'], 'attestation-key-revoked': ['attestation-key'],
                      'observed-future': ['observed-future'], 'duplicate': ['located', 'duplicate'],
+                     'observed-stale': ['observed-stale'],
                      'duplicate-across-batches': ['duplicate'], 'valid': ['located', 'not-locatable'],
                      'valid-heartbeat': [], 'valid-standby-key': ['located'],
                      'valid-mixed-challenge-keys': ['located', 'located']}

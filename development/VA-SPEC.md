@@ -526,7 +526,9 @@ here; §8.17 lists each such choice for review.
   only through a snapshot the consensus thread publishes on each new head or through a read-only canonical-block
   reader (B3's catch-up and reorg rewind). The only consensus-thread hook allowed is B3's: it copies the calldata of
   transactions to the beacon address with the right prefix and size, for newly canonical blocks, into a bounded
-  queue; parsing, canonical-JSON checks and signature recovery run on the beacon worker. Every presence failure (a
+  queue; parsing, canonical-JSON checks and signature recovery run on the beacon worker. The hook never blocks: when
+  the queue is full it drops that block's items and flags the worker, which re-reads from its cursor through the
+  canonical-block reader. The queue is only a fast path; the cursor is authoritative. Every presence failure (a
   refused document, an unreachable observer, a full listener, a corrupt `presence.json`, a panic caught at the thread
   boundary) changes only presence state and its status fields: block import, sync, mining, templates, shares, RPC
   outside `pocol_presence` and `pocol_presenceVerify`, and wallet operations continue unchanged.
@@ -642,20 +644,23 @@ atomically in the home; `now = max(wall clock, timestamp of the synced head)`, s
 a file. The checks run in this order; the first failure refuses the document with its code (the vectors expect these
 codes). Every check before the rotation walk is cheap, and no configuration signature is recovered before the entry
 check.
-1. `size`: 1–65,536 bytes. `envelope`: strict JSON object of the envelope shape. `envelope-canonical`: its byte form.
-   `body-canonical`: a non-ASCII character or backslash in the body, or a body that is not canonical (§8.3).
+1. `size`: 1–65,536 bytes. `envelope`: strict JSON object of the envelope shape. `body-canonical`: a non-ASCII
+   character or backslash in the body. `envelope-canonical`: the envelope's byte form. `body-canonical`: a body that
+   is not canonical (§8.3).
 2. `schema`, then `fields` (the top-level key set and types).
 3. `chain`, `genesis`, `epoch` (equal to the adopted epoch; a higher one arrives only with a release, a lower one is
    never adopted).
-4. `roots-format`; `fields` for a zero `rootEpoch` or `sequence`, the key set and types of `policy`, and the key set
-   of each entry; `policy`; `observers` (count, entry types and values, duplicates, root keys); `endpoint`; `url`;
-   `geoip`; `aggregators`; `rotation` (more than 16).
+4. `roots-format`; `fields` for a zero `rootEpoch` or `sequence`; `fields` for the key set and types of `policy`,
+   then `policy` for its values; `observers` for their count; then entry by entry, in order: `fields` (key set),
+   `observers` (types, values, duplicates, root keys), `endpoint`; then `url`, `geoip`, `aggregators`, `rotation`
+   (more than 16).
 5. `sequence-old`, `sequence-jump`, `time-order`, `issued-future` (`issuedAt` > now + 600 s), `expired`
    (`notAfter` ≤ now), `validity`.
 6. `rotation`: walk from the adopted set. If the adopted set's hash equals the `newRoots` hash of statement k (the
    last such k), start after k; else if it equals statement 1's `oldRootSetHash`, start at 1; with no statements, the
-   result is the adopted set; otherwise refuse. Each statement walked must match chain, genesis and epoch, name the
-   current set's hash, and carry both thresholds. `roots-mismatch`: `roots` must equal the resulting set R.
+   result is the adopted set; otherwise refuse. Every statement's shape and values (chain, genesis, epoch, index,
+   `newRoots`) are checked, walked or not; each statement walked must also name the current set's hash and carry
+   both thresholds. `roots-mismatch`: `roots` must equal the resulting set R.
 7. `sig-entries` (every entry's root in R, sorted, unique, ≤ |R|), `sig-invalid` (shape or recovery), `threshold`.
 8. Beacon only: the non-expansion rules of §8.7.
 
@@ -670,9 +675,11 @@ sequence (revision 4 §6.2).
 `root-set` (`rootSetHash` must equal the adopted set's hash: a client that adopted a rotation ignores a superseded
 notice, which still serves clients that have not), `sig-entries`, `sig-invalid`, `threshold`, `revoked-full`. A
 verified notice adds its key to the revoked set, even a key absent from the adopted configuration; a revoked key is
-never re-admitted. Notices only remove trust. **Bound:** keys that the adopted configuration does not list are kept up
-to 1,024; beyond that a notice for another unlisted key is refused (`revoked-full`), while a notice for a listed key
-is always accepted. The set, stored with the roots, survives a root-epoch release (revision 5 §2.4).
+never re-admitted. Notices only remove trust. **Bound:** each revoked key is stored with the root epoch under which it
+was revoked. Keys that the adopted configuration does not list when their notice arrives are kept up to 1,024 per root
+epoch; beyond that, a notice for another unlisted key under the same epoch is refused (`revoked-full`). A notice for
+a listed key is always accepted. The set, stored with the roots, survives a root-epoch release (revision 5 §2.4), and
+junk added under stolen roots of an old epoch never blocks notices under the new one.
 
 ### 8.7 The chain beacon
 - **Transaction.** An ordinary transaction to the beacon address, from any sender, with any value; its calldata is
@@ -687,22 +694,28 @@ is always accepted. The set, stored with the roots, survives a root-epoch releas
   (`skip:roots`). A document that does not parse is refused by full verification with its code. Every other
   candidate is verified; none is dropped for budget, and the cursor never passes an unverified candidate. Adoption
   is monotone, so a reorg needs no undo.
-- **Non-expansion** (revision 5 §2.2, made precise): a configuration from the beacon is adopted only if, after
-  passing §8.5, it
-  1. carries no new rotation and keeps the adopted root set (`beacon-rotation`);
-  2. lists only keys that the adopted configuration lists under the same observer id (`beacon-new-key`);
-  3. keeps revoked every entry the adopted configuration marks `revoked` (`beacon-unrevoke`);
+- **Non-expansion** (revision 5 §2.2, made precise). The baseline is the adopted configuration of the current root
+  epoch or, if there is none (a fresh install, or just after a release raised the epoch), the release's compiled
+  default, used as the baseline even when it has expired. With no baseline the beacon adopts no configuration
+  (`beacon-new-key`). A configuration from the beacon is adopted only if, after passing §8.5, it passes rule 1, then
+  rules 2–7 for each entry in order, then rules 8–10:
+  1. carries no new rotation and keeps the baseline's root set (`beacon-rotation`);
+  2. lists only keys that the baseline lists under the same observer id (`beacon-new-key`);
+  3. keeps revoked every entry the baseline marks `revoked` (`beacon-unrevoke`);
   4. lowers no entry's `activeFrom` (`beacon-activate`);
   5. adds no endpoint to an entry (`beacon-endpoint`): every consenting miner assigned to it would dial the new host
      and reveal its IP; observers move by DNS and their local S instead (revision 5 §3.2 item 7);
   6. turns no entry from federated to trusted (`beacon-tier`);
-  7. does not switch `federatedInDraw` on (`beacon-federated`);
-  8. adds no configuration URL (`beacon-url`) and no aggregator (`beacon-aggregator`), which would expose the IPs of
-     consenting devices or their attestations.
+  7. keeps each entry's `operator` and `label`, which the consent and observer lists show (`beacon-display`);
+  8. does not switch `federatedInDraw` on (`beacon-federated`);
+  9. adds no configuration URL (`beacon-url`) and no aggregator (`beacon-aggregator`), which would expose the IPs of
+     consenting devices or their attestations;
+  10. does not lower `geoip.minRelease` (`beacon-geoip`).
 
-  What remains possible is exactly revision 5 §2.2's list: revoking or removing entries, removing endpoints,
-  swapping active and standby, changing policy within the bounds, and extending `notAfter`. Anything else arrives
-  only through check-ins, HTTPS or manual import.
+  What remains possible is revision 5 §2.2's list (revoking or removing entries, swapping active and standby,
+  changing policy within the bounds, extending `notAfter`) plus changes that only narrow trust, exposure or
+  availability: removing endpoints, URLs, aggregators or a standby key, a tier downgrade, a later `activeFrom`, a
+  shorter entry, and a higher `minRelease`. Anything else arrives only through check-ins, HTTPS or manual import.
 - **Synced before check-in:** the head is less than 180 s old, the walk has reached the head, and a signed
   (non-fallback) block lies within the last N blocks (N set by the G2 measurement).
 
@@ -747,7 +760,7 @@ this step), `version`, `arity`, `field` (wrong size, value or character set; nev
 | 2 | Challenge (observer) | `chainId`, `genesisHash` 32, `observerId` 1–32, `keyAddress` 20, `configSequence`, `anchorHash` 32, `anchorTime`, `notAfter`, `cNonce` 32, `X` 18, `sNonce` 32, `sig` 65 |
 | 3 | Presence (miner) | `record` 20, `sig` 65 |
 | 4 | Result (observer, unsigned) | `status` (0 accepted, 1 retry, 2 not eligible, 3 refused, 4 wrong address, 5 unsupported version), `retryAfter` ≤ 300 s, `ticket` 0–64 |
-| 5 | GetConfig (miner) | `fromRootSetHash` 32 |
+| 5 | GetConfig (miner) | `fromRootSetHash` 32, `haveSequence` |
 | 6 | Config (observer) | `kind` (1 configuration, 2 revocation notice), `document` 1–65,536 bytes |
 
 Flow: Hello → Challenge → either Presence → Result, or GetConfig → Config…; then close. A Hello whose X is not in S
@@ -755,11 +768,15 @@ gets Result 4 with no signature (`x-not-local`), charged to the source group. Re
 verified Challenge and capped at 5 minutes.
 - **Configuration fetch** (revision 4 §6.3). A miner sends GetConfig instead of Presence when the Challenge's
   `configSequence` is above its stored sequence, at most once per (observer, advertised sequence), and not again from
-  that observer for 24 hours after a fetched document failed verification. `fromRootSetHash` is the hash of the
-  miner's adopted root set. The observer answers with one Config of kind 1 (its adopted configuration, which carries
-  the rotation chain) and then up to 16 Config frames of kind 2: the revocation notices it holds that are signed by
-  the set `fromRootSetHash` names, or by its current set (revision 5 §2.4: notices are also served through
-  check-ins); then it closes. Each document is verified as in §8.5 and §8.6 (channel check-in). A connection that
+  that observer for 24 hours after a fetched configuration failed verification. So that notices published without a
+  new configuration also reach clients (revision 5 §2.4: notices are served through check-ins), a miner may also
+  send GetConfig at an equal sequence, at most once per observer per `configFetchSec`. `fromRootSetHash` is the hash
+  of the miner's adopted root set and `haveSequence` its stored sequence. The observer answers with one Config of
+  kind 1 (its adopted configuration, which carries the rotation chain) only if that is newer than `haveSequence`,
+  then up to 16 Config frames of kind 2 (the most recently signed revocation notices it holds that are signed by the
+  set `fromRootSetHash` names or by its current set), then closes. The miner verifies the configuration (§8.5,
+  channel check-in) first, then each notice (§8.6) against the set it has adopted by then; a notice refused with
+  `root-set` or already known is ignored, and only a refused configuration starts the 24-hour rule. A connection that
   fetched sends no record.
 - **Expired file** (revision 4 §6.3). A client whose adopted file expired connects to the endpoints of that file for
   GetConfig only: it accepts the entry's active or standby key and ignores the expiry of the file and of the entry,
@@ -782,11 +799,11 @@ verified Challenge and capped at 5 minutes.
   fetch), `observer-revoked`, `observer-inactive`, `cnonce-echo`, `x-echo`, `lifetime`
   (`anchorTime < notAfter ≤ anchorTime + 240 s`), `stale` (`notAfter` more than 300 s before now, or `anchorTime`
   more than 300 s after it), `challenge-sig`.
-  On a configuration fetch the entry's window is not checked (`observer-inactive`), its revocation still is.
-- **Observer issues a Challenge** (revision 4 §7.2, §7.4): the anchor is a canonical block of its node no older than
-  60 s, and the observer moves to a new anchor at least once a minute; `notAfter` ≤ `anchorTime` + 240 s; it never
-  issues a Challenge when now + 2 s would pass `notAfter`, and answers Result 1 instead. `observedAt` is the
-  observer's clock when it verifies the Presence.
+  On the expired-file path the entry's window is not checked (`observer-inactive`), its revocation still is.
+- **Observer issues a Challenge** (revision 4 §7.2, §7.4): the anchor is the newest canonical block of its node, and
+  the observer moves to a new anchor at least once a minute; `notAfter` ≤ `anchorTime` + 240 s; it never issues a
+  Challenge when now + 2 s would pass `notAfter` (so an anchor older than about 238 s is never used), and answers
+  Result 1 instead. `observedAt` is the observer's clock when it verifies the Presence.
 - **Observer checks a Presence:** `replay` (sNonce answered before), `late` (more than 2 s after the Challenge),
   `expired` (after the Challenge's `notAfter`: the aggregator would refuse it as `observed-late`), `presence-sig`
   (shape), `record-mismatch` (the signature must recover to `record`), `not-eligible` (the snapshot). An sNonce is
@@ -820,17 +837,24 @@ verified Challenge and capped at 5 minutes.
   type: the whole batch is refused), `batch-network`, `batch-key-unknown`, `batch-key-revoked` (the node's adopted
   configuration and revoked set, beacon adoptions included), `batch-sig` (active or standby key of the entry),
   `batch-stale` (`createdAt` outside now − `freshSec` … now + 60 s), `batch-replay` (`batchSeq` not above the last
-  one this aggregator accepted for that observer and key). Batches come only from configured observers, under a
-  per-observer rate and size cap.
+  one this aggregator accepted for that observer and key; final for that batch). Batches come only from configured
+  observers, under a per-observer rate and size cap.
+- **Observer side:** `batchSeq` strictly increases per (observer, key) across restarts (persisted atomically before
+  a batch is sent, or derived from time, for example `createdAt · 2^16` plus a counter). Batches are sent in
+  `batchSeq` order with at most one unacknowledged batch outstanding; on a transport failure or any refusal the
+  observer re-signs the still-unacknowledged attestations in a new batch with a higher `batchSeq` and a new
+  `createdAt`.
 - **Each attestation** (refused alone, the rest of the batch stands): `attestation-key` (the challenge key is not a
   key of the entry, or is revoked), `duplicate` (an sNonce already accepted, in this batch or an earlier one),
   `anchor-not-canonical`, `observed-early` (before anchor time − 60 s), `observed-late` (after anchor time + 300 s or
-  after `notAfter`), `observed-future` (more than 60 s after the aggregator's now), `lifetime`, `db-format`,
+  after `notAfter`), `observed-future` (more than 60 s after the aggregator's now), `observed-stale` (more than
+  `freshSec` before the aggregator's now: old proofs cannot be re-batched), `lifetime`, `db-format`,
   `db-below-min` (below `geoip.minRelease`), `db-too-old` (more than two calendar months older than `observedAt`'s
   UTC month), `db-future` (later than the current UTC month), `country-format`, `miner-sig`; otherwise `located` or
-  `not-locatable`. Accepted sNonces are remembered for the freshness window.
-- **Retention:** batches leave within 1 minute and are deleted once acknowledged, or unsent after 30 minutes, with a
-  cap on the number held (revision 4 §8).
+  `not-locatable`. Accepted sNonces are remembered until at least their `notAfter` + `freshSec`, so everything
+  `observed-stale` admits is covered by `duplicate`.
+- **Retention:** batches leave within 1 minute and are deleted once acknowledged, or unsent after `freshSec` (30
+  minutes at the default; revision 4 §8), with a cap on the number held.
 
 ### 8.13 Consent and the check-in gate (option A)
 - **`presence.json`** in the engine home, written by `set_presence` / `pocol presence on|off` as
@@ -895,7 +919,7 @@ Revision 4 called its formats drafts. B1 fixes these details, each consistent wi
 2. The envelope's single byte form; signature entries sorted, unique, and all required to verify.
 3. Rotation statements as `{statement, signatures}` objects inside the body, signed over `cjson(statement)` under the
    configuration tag (revision 4: "the configuration domain with its own schema tag"); indices from 1; the walk's
-   starting rule.
+   starting rule; a root in both the old and the new set counts toward both thresholds.
 4. Root sets of 2–7 sorted keys and the root-set hash definition.
 5. Bounds that revision 4 left open: jitter ≤ interval/4, freshness ≥ interval, `observersPerCheckin` 1–2,
    `majorityAt` 3–64, retry cap ≥ 30 s, configuration fetch every 6 hours to 7 days, and the counts of observers,
@@ -908,12 +932,13 @@ Revision 4 called its formats drafts. B1 fixes these details, each consistent wi
    aggregator hosts.
 9. The wire framing (flat lists), type numbers, Result codes, the Config `kind` that also carries revocation notices,
    and the rule that a configuration fetch and a Presence never share a connection (a 64 KiB transfer cannot fit
-   the 2 s Presence deadline).
-10. The ±5-minute clock tolerance of the Challenge check, the 60 s anchor age, the observer's `expired` check and the
-    definition of `observedAt`.
+   the 2 s Presence deadline); GetConfig's `haveSequence`, the equal-sequence fetch for notices, at most 16 notices
+   per fetch, and the order in which a fetched configuration and notices are verified.
+10. The ±5-minute clock tolerance of the Challenge check, the newest-block anchor rule, the observer's `expired`
+    check and the definition of `observedAt`.
 11. The attestation (with its challenge key) and batch formats, their sizes, caps and nesting, `batch-stale`,
-    `batch-replay`, `duplicate`, `observed-future`, `observed-late` also after `notAfter`, and `db-too-old` in calendar
-    months.
+    `batch-replay` with the observer's sequencing rules, `duplicate`, `observed-future`, `observed-stale`,
+    `observed-late` also after `notAfter`, and `db-too-old` in calendar months.
 12. The ticket's two MACs: revision 4's single `MAC(record ‖ expiry ‖ ticketId)` cannot be checked at Hello, which
     carries no record.
 13. The assignment score, its tie-break, and the set-size rule.
@@ -922,7 +947,10 @@ Revision 4 called its formats drafts. B1 fixes these details, each consistent wi
 16. The binary encodings: X as 18 bytes (IPv4 as `::ffff:a.b.c.d`), the challenge digest over the RLP Challenge list
     with its type and version, `be64` integers and length-prefixed observer ids in preimages.
 17. The observer id grammar and the operator and label lengths; `rootEpoch` and `sequence` of at least 1.
-18. Revocation notices accepted only under the adopted root set (`root-set`), and the 1,024-key bound on unlisted
-    revoked keys (`revoked-full`).
+18. Revocation notices accepted only under the adopted root set (`root-set`), and the 1,024-key bound per root epoch
+    on unlisted revoked keys (`revoked-full`).
 19. The hostname rule that the last label starts with a letter, and no IPv6 zone id.
 20. The answer filter's "public" defined as "`net::group_of` returns a group".
+21. The beacon baseline (adopted or compiled default), the per-entry rule order, and rules 7 and 10
+    (`beacon-display`, `beacon-geoip`).
+22. The exact order of codes in §8.5 steps 1 and 4 (the reference checker's order), pinned by two-fault vectors.
