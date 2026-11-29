@@ -2489,10 +2489,14 @@ def check_source_documents():
     them, with the hashes VA-SPEC cites, and each file matches."""
     problems = []
     with open(os.path.join(DECISIONS, 'SHA256SUMS.txt'), 'rb') as f:
-        lines = f.read().decode('ascii').splitlines()
-    listed = {name: digest for digest, name in (line.split('  ', 1) for line in lines)}
-    if listed != SOURCE_DOCUMENTS:
-        problems.append('development/decisions/SHA256SUMS.txt does not list exactly the approved hashes')
+        sums = f.read()
+    if sums != ''.join('%s  %s\n' % (h, n) for n, h in SOURCE_DOCUMENTS.items()).encode('ascii'):
+        problems.append('development/decisions/SHA256SUMS.txt is not exactly the approved hash list')
+    with open(os.path.join(DECISIONS, '..', 'VA-SPEC.md'), 'rb') as f:
+        spec = f.read()
+    for name, want in SOURCE_DOCUMENTS.items():
+        if want.encode('ascii') not in spec:
+            problems.append('VA-SPEC.md no longer cites the approved SHA-256 of %s' % name)
     for name, want in SOURCE_DOCUMENTS.items():
         with open(os.path.join(DECISIONS, name), 'rb') as f:
             if hashlib.sha256(f.read()).hexdigest() != want:

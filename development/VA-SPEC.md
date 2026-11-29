@@ -843,9 +843,11 @@ verified Challenge and capped at 5 minutes.
   observers, under a per-observer rate and size cap.
 - **Observer side:** `batchSeq` strictly increases per (observer, key) across restarts: persisted atomically before a
   batch is sent, as `max(last persisted + 1, createdAt · 2^16 + counter)`, so a clock step back never reuses one. Batches are sent in
-  `batchSeq` order with at most one unacknowledged batch outstanding; on a transport failure or any refusal the
-  observer re-signs the still-unacknowledged attestations in a new batch with a higher `batchSeq` and a new
-  `createdAt`.
+  `batchSeq` order with at most one unacknowledged batch outstanding; on a transport failure, `batch-stale` or
+  `batch-replay` the observer re-signs the still-unacknowledged attestations in a new batch with a higher `batchSeq`
+  and a new `createdAt`. Any other refusal of a whole batch is an observer fault: the observer drops that batch and
+  reports it, so one malformed attestation cannot block its stream. The aggregator keeps the last accepted
+  `batchSeq` per (observer, key) across its restarts.
 - **Each attestation** (refused alone, the rest of the batch stands): `attestation-key` (the challenge key is not a
   key of the entry, or is revoked), `duplicate` (an sNonce already accepted, in this batch or an earlier one),
   `anchor-not-canonical`, `observed-early` (before anchor time − 60 s), `observed-late` (after anchor time + 300 s or
