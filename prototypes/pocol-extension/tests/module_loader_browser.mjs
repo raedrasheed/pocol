@@ -111,14 +111,29 @@ try {
   page.on('pageerror', (e) => errors.push(String(e))); const consoleLog = [];
   page.on('console', (m) => consoleLog.push(m.type() + ': ' + m.text()));
   await page.goto(origin + '/host.html');
+  const frameState = (f) => f.evaluate(() => ({ done: document.body && document.body.dataset.done === '1', text: document.documentElement.textContent, ready: document.documentElement.getAttribute('data-pocol-ready') })).catch(() => null);
+  // A site has finished when it set data-done, or when the loader replaced the whole document with its error text.
+  // sandbox.html inlines the loader, whose source contains that text, so before boot textContent (which includes
+  // script text) contains it too: only a document that starts with it is the loader's error, never one containing it.
+  const finished = (st) => !!st && (st.done || /^PoCol loader error: /.test(st.text));
+  {
+    // Regression (premature completion): the sandbox page before any pocol-init is exactly what a slow boot leaves
+    // for the first poll. It must not count as finished, and it must still hold the error text, or this check would
+    // no longer exercise the case it guards.
+    await page.evaluate(() => new Promise((resolve) => { const f = document.createElement('iframe'); f.id = 'unbooted'; f.src = '/sandbox.html'; f.onload = resolve; document.body.append(f); }));
+    const st = await frameState(page.frames().find((f) => f.url().endsWith('/sandbox.html')));
+    check('an unbooted sandbox page holds the loader error text in its own source', !!st && /PoCol loader error: /.test(st.text) && !st.text.startsWith('PoCol loader error: '), st && st.text.slice(0, 60));
+    check('an unbooted sandbox page does not count as a finished site', !finished(st));
+    await page.evaluate(() => document.getElementById('unbooted').remove());
+  }
   const open = async (name, path = '/index.html') => {
     await page.evaluate(([fs, p]) => window.openSite(fs, p), [SITES[name], path]);
     const frame = () => page.frames().find((f) => f.url().endsWith('/sandbox.html'));
     let st = null;
     for (let i = 0; i < 200; i++) {
       const f = frame();
-      st = f && await f.evaluate(() => ({ done: document.body && document.body.dataset.done === '1', text: document.documentElement.textContent, ready: document.documentElement.getAttribute('data-pocol-ready') })).catch(() => null);
-      if (st && (st.done || /PoCol loader error/.test(st.text))) return { f, st };
+      st = f && await frameState(f);
+      if (finished(st)) return { f, st };
       await new Promise((r) => setTimeout(r, 50));
     }
     throw new Error('site ' + name + ' did not finish: ' + JSON.stringify(st) + ' console: ' + consoleLog.slice(-10).join(' | '));
