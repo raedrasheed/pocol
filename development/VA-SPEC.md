@@ -502,3 +502,338 @@ identical hash/stateRoot/receiptsRoot at every height, deterministic replay.
 `prototypes/pocold/tests/discovery.rs`, `prototypes/pocold/tests/e2e_discovery.py`: learning, answers,
 self-connections, the book across restarts, outbound slots, seed release and loss, anchors across restarts,
 the feeler without eviction, stall recovery, bootstrap with the seeds down.
+
+## 8. Presence check-ins and the signed observer configuration (node-local; Stage 4 PR B1)
+Status: **specification and golden vectors only.** No code in this PR verifies, sends or serves anything, and
+merging it enables nothing. B2 (configuration and revocation library, owner tool), B3 (chain beacon reader), B5
+(observer mode) and B6 (check-in client) implement this section against
+`prototypes/pocold/tests/data/presence-vectors.json`. Sources: the approved architecture, revision 4
+(`STAGE4-GLOBAL-GEOLOCATION-ARCHITECTURE.md`, SHA-256 `eade432f…be16e`), as amended by revision 5
+(`STAGE4-REVISION5-AND-IMPLEMENTATION-PLAN.md`, SHA-256 `d36e8510…eb3`), which wins where they differ. Details that
+revision 4 left as drafts "to be fixed with test vectors" are fixed here; §8.17 lists each such choice for review.
+
+### 8.1 Scope, isolation and compatibility
+- **Node-local.** Nothing here is consensus: no change to validity, state, rewards, fork choice, mining, templates,
+  the P2P protocol (version, messages, port) or `hashes.rs`. No pinned file and no dependency change; the consensus
+  guard shows no lock change. The vectors file is outside the consensus boundary (`consensus-boundary.txt`).
+- **Failure isolation (normative for B2–B6).** Presence runs on its own threads (B5: the observer worker and a new
+  `rpc.rs` dispatch lane; B6: the check-in thread, which alone resolves names). It never runs on the consensus,
+  import, template or miner threads, never holds their locks while doing I/O, and reads chain state only through a
+  snapshot the consensus thread publishes on each new head. Every presence failure (a refused document, an
+  unreachable observer, a full listener, a corrupt `presence.json`, a panic caught at the thread boundary) changes
+  only presence state and its status fields: block import, sync, mining, templates, shares, RPC outside the two
+  presence methods, and wallet operations continue unchanged. All presence memory is bounded (§8.10, §8.12, §8.13).
+- **Backward compatibility.** Old clients keep mining and appear as *no presence*. `network.pocol.json` is untouched.
+  A node that never adopts a configuration, has no consent, or is not mining makes no presence contact (§8.13).
+- **Forward compatibility.** Every document carries a schema tag, every signature a versioned domain tag, every
+  message a wire version. Unknown keys, unknown message types and other versions are refused, never ignored: a new
+  field or message needs a new schema, tag or wire version, published alongside the old one until clients upgrade
+  (a `v2` file served next to `v1`, a `v2` message accepted by observers that still accept `v1`).
+- **Federation is already in v1** (§8.15): tiers, `federatedInDraw`, `majorityAt` and `aggregators` exist, so moving
+  from one observer to several, or adding federated observers later, needs configuration only.
+
+### 8.2 Primitives and domains
+- **Hash:** Keccak-256 (`hashes::keccak256`). **Signature:** 65 bytes `r ‖ s ‖ v`, secp256k1 over a 32-byte digest,
+  `v` ∈ {0, 1}, low-s; shape and range checks of `hashes::check_sig_shape` in its order (length, r range, s range,
+  high-s, v), recovery by `hashes::recover_address`. Signers use RFC 6979 (`txsign::Key::sign_hash`), so every
+  signature in the vectors is reproducible byte for byte. **Address:** `keccak256(pub64)[12..]`.
+- **Binary integers** in preimages: `be64` (8 bytes, big-endian). An observer id in a binary preimage is one length
+  byte followed by its ASCII bytes.
+- **Domain prefix:** `D(tag) = 0x19 ‖ ASCII(tag) ‖ 0x0a`, as the consensus tags `PoCol template` and `PoCol winner` in
+  `hashes.rs`. No tag contains `0x0a`, so prefixes are prefix-free, and every tag differs from the consensus ones
+  (checked by the vectors).
+
+| Tag | Signed by | Digest |
+|---|---|---|
+| `PoCol observer config v1` | root keys | `keccak(D ‖ body bytes)` of a configuration (§8.4); also `keccak(D ‖ cjson(statement))` of a rotation statement, told apart by its schema tag (revision 4 §6.2) |
+| `PoCol observer revocation v1` | root keys | `keccak(D ‖ body bytes)` of a revocation notice (revision 5 §2.4) |
+| `PoCol presence challenge v1` | observer key | `challengeDigest = keccak(D ‖ rlp([2, 1, chainId, genesisHash, observerId, keyAddress, configSequence, anchorHash, anchorTime, notAfter, cNonce, X, sNonce]))`: the Challenge list without its last item (revision 5 §3.2) |
+| `PoCol presence v1` | miner key | `keccak(D ‖ be64(chainId) ‖ genesisHash ‖ challengeDigest ‖ record)` (revision 5 §3.2 item 3.5) |
+| `PoCol presence attestation v1` | observer key | `keccak(D ‖ rlp(batch without its signature))` (§8.12), empty batches included |
+| `PoCol presence ticket v1` | HMAC-SHA256, observer's local secret | the ticket MACs (§8.11); never leaves the observer as a key |
+| `PoCol presence header v1` | — | revision 4's once-per-anchor header, **retired** by revision 5's per-connection challenge; never used, never reused |
+
+Non-signing derivations: the **beacon address** `keccak("PoCol observer beacon v1")[12..]`; the **assignment score**
+`keccak("PoCol presence assignment v1" ‖ 0x0a ‖ record ‖ len(id) ‖ id)` (no 0x19, not a signing domain); the
+**root-set hash** `keccak(cjson(roots))`; the **body hash** `keccak(body bytes)`.
+
+### 8.3 Canonical JSON
+Configurations, rotation statements and revocation notices are signed over canonical JSON bytes. The canonical form
+is the only accepted one: a reader parses with duplicate keys, floats, exponents, `NaN`/`Infinity` and non-ASCII
+bytes refused, serializes the result canonically, and refuses the document unless the bytes are identical.
+- objects: keys sorted by byte value, unique; no whitespace anywhere; `,` and `:` as separators;
+- strings: printable ASCII (0x20–0x7e) without `"` or `\`, so there are no escapes;
+- numbers: non-negative integers without sign, fraction, exponent or leading zero, at most 2^53 − 1 (the same value
+  on every platform, JavaScript and C# included);
+- `true` and `false`; no `null`;
+- hex values: `0x` and lowercase digits, fixed length (20-byte addresses, 32-byte hashes, 65-byte signatures).
+
+### 8.4 Documents
+**Envelope** (configurations and revocation notices), at most 65,536 bytes on every path (check-in, HTTPS, import,
+beacon):
+`{"body":"<canonical body, each quote escaped as \">","signatures":[{"root":"0x…","sig":"0x…"},…]}`, in exactly
+that byte form (no other key, no whitespace, no other escape). Entries are sorted strictly by `root`, unique, at
+least one, and no more than the keys of the set that must sign; every entry must verify (a bad entry refuses the
+document, it is not skipped).
+
+**Configuration body** (`observers.pocol.json`, schema `pocol-observers-v1`). All keys required, no others:
+
+| Key | Constraint |
+|---|---|
+| `schema` | `pocol-observers-v1` |
+| `chainId`, `genesisHash` | the node's network |
+| `rootEpoch` | ≥ 1, equal to the adopted epoch |
+| `sequence` | ≥ 1; stored < `sequence` ≤ stored + 2^32 |
+| `issuedAt`, `notAfter` | Unix seconds; `issuedAt < notAfter`, `notAfter − issuedAt` ≤ 200 days (revision 5 §2.5: 180-day validity, renewal every 90 days) |
+| `roots` | `{"keys":[2–7 addresses, sorted, unique, non-zero],"threshold":2..len}` (production: 3 keys, threshold 2) |
+| `rotation` | ≤ 16 rotation statements since the epoch's compiled root set (§8.5) |
+| `policy` | the eight keys of the bounds table below |
+| `geoip` | `{"minRelease":"YYYY-MM"}` only (revision 5 §2.6; the revision 4 SHA-256 pin is gone) |
+| `configUrls` | 1–4 unique `https://host[/path]` URLs: `host` as an endpoint hostname (§8.9), path characters `A–Z a–z 0–9 . _ ~ / -`, no `//`, port, user information, query or fragment, at most 200 characters |
+| `observers` | 1–64 entries, below |
+| `aggregators` | ≤ 8 entries `{"id","url"}`, unique ids, HTTPS URLs as above |
+
+**Observer entry** (all keys required): `id` (1–32 of `a–z 0–9 -`, not starting or ending with `-`, unique);
+`operator` and `label` (1–64 characters, display only); `tier` (`trusted` or `federated`); `keys` (`[active]` or
+`[active, standby]`, distinct); `endpoints` (1–4 unique, §8.9); `activeFrom < notAfter`; `revoked` (boolean). A key
+appears in one entry only and is never a root key.
+
+**Compiled bounds** (revision 4 §6.2, revision 5 §2.5; the configuration tunes within them, never beyond):
+
+| Policy key | Default | Bound |
+|---|---|---|
+| `intervalSec` | 600 | 300–3600 |
+| `jitterSec` | 120 | 0 – `intervalSec`/4 |
+| `freshSec` | 1800 | `intervalSec` – 3·`intervalSec` + `jitterSec` |
+| `observersPerCheckin` | 2 | 1–2 (3 only in majority mode, §8.8) |
+| `majorityAt` | 3 | 3–64 |
+| `retryCapSec` | 300 | 30–300 |
+| `configFetchSec` | 86400 | 21,600–604,800 |
+| `federatedInDraw` | false | boolean |
+
+**Rotation statement** (an element of `rotation`): `{"signatures":[entries],"statement":{"chainId","genesisHash",
+"index","newRoots","oldRootSetHash","rootEpoch","schema":"pocol-observer-rotation-v1"}}`, signed over
+`cjson(statement)` under the configuration tag, by the threshold of the old set **and** the threshold of the new set
+(a root in both counts for both; entries may name any key of either set). `index` runs 1, 2, … without gaps;
+`newRoots` follows the `roots` rules.
+
+**Revocation notice** (schema `pocol-observer-revocation-v1`, its own tag): body
+`{"chainId","genesisHash","key","rootEpoch","rootSetHash","schema"}`, all required; `rootSetHash` is the hash of the
+root set that signs it. Pre-signed at enrollment for the active and the standby key, stored in different places, and
+re-signed at every root rotation and root-epoch release (revision 5 §2.4).
+
+### 8.5 Configuration acceptance
+Context: the adopted root epoch, root set and highest sequence (0 before any adoption), the revoked set, all stored
+atomically in the home; `now = max(wall clock, timestamp of the synced head)`, so moving the clock back cannot revive
+a file. The checks run in this order; the first failure refuses the document with its code (the vectors expect these
+codes). Every check before the rotation walk is cheap, and no configuration signature is recovered before the entry
+check.
+1. `size`: 1–65,536 bytes. `envelope`: strict JSON object of the envelope shape. `envelope-canonical`: its byte form.
+   `body-canonical`: a non-ASCII character or backslash in the body, or a body that is not canonical (§8.3).
+2. `schema`, then `fields` (the top-level key set and types).
+3. `chain`, `genesis`, `epoch` (equal to the adopted epoch; a higher one arrives only with a release, a lower one is
+   never adopted).
+4. `roots-format`; `fields` for a zero `rootEpoch` or `sequence` and for the key sets and types of `policy` and of
+   each entry; `policy`, `observers`, `endpoint`, `url`, `geoip`, `aggregators`, `rotation` (more than 16).
+5. `sequence-old`, `sequence-jump`, `time-order`, `issued-future` (`issuedAt` > now + 600 s), `expired`
+   (`notAfter` ≤ now), `validity`.
+6. `rotation`: walk from the adopted set. If the adopted set's hash equals the `newRoots` hash of statement k (the
+   last such k), start after k; else if it equals statement 1's `oldRootSetHash`, start at 1; with no statements, the
+   result is the adopted set; otherwise refuse. Each statement walked must match chain, genesis and epoch, name the
+   current set's hash, and carry both thresholds. `roots-mismatch`: `roots` must equal the resulting set R.
+7. `sig-entries` (every entry's root in R, sorted, unique, ≤ |R|), `sig-invalid` (shape or recovery), `threshold`.
+8. Beacon only: the non-expansion rules of §8.7.
+
+On acceptance the node stores, atomically, R, the epoch and the sequence; the adopted configuration replaces the
+previous one. A listed key that is in the revoked set is treated as revoked (`valid-revoked-key-still-listed`). A
+release with a higher compiled root epoch replaces the stored roots and resets the stored sequence to 0, and keeps
+the revoked set.
+
+### 8.6 Revocation acceptance
+`size`, `envelope`, `envelope-canonical`, `body-canonical`, `schema`, `fields`, `chain`, `genesis`, `epoch`,
+`root-set` (`rootSetHash` must equal the adopted set's hash: a client that adopted a rotation ignores a superseded
+notice, which still serves clients that have not), `sig-entries`, `sig-invalid`, `threshold`. A verified notice adds
+its key to the revoked set, even a key absent from the adopted configuration; a revoked key is never re-admitted.
+Notices only remove trust.
+
+### 8.7 The chain beacon
+- **Transaction.** An ordinary transaction to the beacon address, from any sender, with any value; its calldata is
+  `"PoCol beacon v1" ‖ 0x0a ‖ kind ‖ document`, kind `0x01` (configuration) or `0x02` (revocation notice), document
+  ≤ 65,536 bytes. Codes: `beacon-to`, `beacon-prefix` (also for a kind byte with no document), `beacon-kind`,
+  `size`. Authority comes only from the signatures; the sender, value and receipt status grant nothing.
+- **Reader** (B3; revision 5 §2.3). Walks the canonical chain from a stored (height, hash) cursor, rewinding to the
+  fork point after a reorg; at startup from the release's compiled start height. Pre-filter before any recovery:
+  skip a configuration under another epoch or with a sequence outside (stored, stored + 2^32] (`skip:sequence`), a
+  notice for a key already revoked, and any document whose root entries are not in the current set. Every other
+  candidate is verified; none is dropped for budget, and the cursor never passes an unverified candidate. Adoption
+  is monotone, so a reorg needs no undo.
+- **Non-expansion** (revision 5 §2.2, made precise): a configuration from the beacon is adopted only if, after
+  passing §8.5, it
+  1. carries no new rotation and keeps the adopted root set (`beacon-rotation`);
+  2. lists only keys that the adopted configuration lists under the same observer id (`beacon-new-key`);
+  3. turns no entry from federated to trusted (`beacon-tier`);
+  4. does not switch `federatedInDraw` on (`beacon-federated`);
+  5. adds no configuration URL (`beacon-url`) and no aggregator (`beacon-aggregator`), which would expose the IPs of
+     consenting devices or their attestations.
+
+  Revoking or removing entries, swapping active and standby, changing endpoints (no key, so at most a denial of
+  service), changing policy within the bounds and extending `notAfter` remain possible. Anything else arrives only
+  through check-ins, HTTPS or manual import.
+- **Synced before check-in:** the head is less than 180 s old, the walk has reached the head, and a signed
+  (non-fallback) block lies within the last N blocks (N set by the G2 measurement).
+
+### 8.8 Eligibility, sticky sets and failover
+- **Eligible observers at now:** not `revoked`, active key not in the revoked set, `activeFrom ≤ now < notAfter`,
+  and trusted unless `federatedInDraw` is on.
+- **Order:** by assignment score (§8.2), as a 256-bit big-endian integer, descending; ties by id.
+- **Sticky set:** the first 3 in majority mode (at least `majorityAt` trusted eligible observers), otherwise the first
+  `observersPerCheckin`, never more than are eligible. The rest are the failover order. Evidence from a failover
+  observer never counts towards corroboration or a majority (revision 5 §3.2 item 6).
+
+### 8.9 Endpoints, DNS and the answer filter
+- **Endpoints** (revision 5 §3.2 item 1): `hostname:port`, `IPv4:port` or `[IPv6]:port`. Hostname: lowercase LDH
+  labels of 1–63 characters, not starting or ending with `-`, no `xn--` (no IDN), at least two labels, the last not
+  all digits, at most 253 characters, no trailing dot. Port 1–65535 in decimal without leading zero. IPv4 literals in
+  dotted decimal without leading zeros and accepted by the filter; IPv6 literals bracketed, in RFC 5952 form, and
+  native accepted addresses only (no NAT64 literal). The owner tool refuses IP literals without an explicit
+  acknowledgement (B2), because a signed file can be copied onto the beacon and become permanently public.
+- **Answer filter** for every resolver answer and every IP literal, built on `net::group_of`: IPv4 when it has a
+  group; `64:ff9b::/96` when the embedded IPv4 has a group; other IPv6 only inside 2000::/3, outside 2002::/16 (6to4)
+  and 2001::/32 (Teredo), and with a group. Everything else is refused (private, loopback, link-local, documentation,
+  benchmarking, multicast, mapped and SIIT forms, 200::/7, …). The vectors pin the class of 42 addresses.
+- **Resolution** (B6): the standard library resolver on the check-in thread only, under one deadline per round; the
+  accepted answers in resolver order without duplicates, at most 4, each dialled with a 5 s timeout. The address that
+  last produced a verified challenge is cached; the name is resolved again after a failure, a wrong-address result or
+  24 hours. DNS establishes no trust: only the per-connection challenge does.
+- **X**, the dialled address: the 16-byte IPv6 form (IPv4 as `::ffff:a.b.c.d`) and the port, big-endian, 18 bytes
+  (the P2P `Addr` record form). The observer keeps S, its own public IP:port values, including the `64:ff9b::/96`
+  form of its IPv4.
+
+### 8.10 Wire
+On the observer's check-in port, never the P2P port. Frames are `be32(length) ‖ RLP list`, strict canonical RLP
+(`rlp.rs`), at most 512 bytes, or 65,552 for a Config; the length alone refuses a larger frame. Every list starts with
+`type, version` (version 1). Codes: `frame`, `rlp`, `type` (not expected at this step), `version`, `arity`, `field`.
+
+| Type | Message | Fields after `type, version` |
+|---|---|---|
+| 1 | Hello (miner) | `cNonce` 32, `X` 18, `ticket` 0–64 opaque bytes |
+| 2 | Challenge (observer) | `chainId`, `genesisHash` 32, `observerId` 1–32, `keyAddress` 20, `configSequence`, `anchorHash` 32, `anchorTime`, `notAfter`, `cNonce` 32, `X` 18, `sNonce` 32, `sig` 65 |
+| 3 | Presence (miner) | `record` 20, `sig` 65 |
+| 4 | Result (observer, unsigned) | `status` (0 accepted, 1 retry, 2 not eligible, 3 refused, 4 wrong address, 5 unsupported version), `retryAfter` ≤ 300 s, `ticket` 0–64 |
+| 5 | GetConfig (miner) | `fromRootSetHash` 32 |
+| 6 | Config (observer) | `document` 1–65,536 bytes |
+
+Flow: Hello → Challenge → either Presence → Result, or GetConfig → Config; then close. A connection that fetched a
+configuration sends no record; a client with an expired file uses only GetConfig, and may accept the entry's standby
+key for it (revision 4 §6.3). A Hello whose X is not in S gets Result 4 with no signature (`x-not-local`), charged to
+the source group. Retry-after is honoured only after a verified Challenge and capped at 5 minutes.
+
+### 8.11 Challenge, presence and replay protection
+- **Miner checks a Challenge** (closing without sending anything on failure): `chain`, `genesis`, `observer-id` (the
+  entry whose name or address it dialled), `observer-key` (the active key; the standby only for a configuration
+  fetch), `observer-revoked`, `observer-inactive`, `cnonce-echo`, `x-echo`, `lifetime`
+  (`anchorTime < notAfter ≤ anchorTime + 240 s`), `stale` (`notAfter` more than 300 s before now, or `anchorTime`
+  more than 300 s after it), `challenge-sig`.
+- **Observer checks a Presence:** `replay` (sNonce answered before), `late` (more than 2 s after the Challenge),
+  `presence-sig` (shape), `record-mismatch` (the signature must recover to `record`), `not-eligible` (the snapshot).
+- **What each binding stops:** cNonce and X in the observer's signature stop header replay and relays (revision 5
+  §3.2 item 4: a relay keeping X is refused by S, a relay rewriting X breaks the echo); the challenge digest in the
+  miner's signature binds observer id, key, anchor and both nonces, so a proof made for one observer or connection is
+  useless elsewhere; sNonce is single-use and answered within 2 s; the anchor bounds the attestation's time (§8.12).
+- **Ticket** (opaque to the miner; recommended observer format, 56 bytes): `ticketId` 16 ‖ `be64(expiry)` ‖ macA 16 ‖
+  macB 16, with `base = D(ticket) ‖ be64(chainId) ‖ genesisHash ‖ len(id) ‖ id`,
+  `macA = HMAC(secret, base ‖ 0x01 ‖ ticketId ‖ be64(expiry))[..16]`, checked at Hello for admission priority, and
+  `macB = HMAC(secret, base ‖ 0x02 ‖ record ‖ ticketId ‖ be64(expiry))[..16]`, checked at Presence. A ticket id is
+  consumed at Hello and remembered until expiry. It carries no record.
+
+### 8.12 Attestations and batches
+- **Attestation:** `[record, country (two upper-case letters, or empty for not locatable), dbRelease ("YYYY-MM"),
+  observedAt, configSequence, anchorHash, anchorTime, notAfter, cNonce, X, sNonce, minerSig]`: the fields that
+  recompute the challenge digest, so the aggregator verifies the miner's signature itself. X is the observer's own
+  address, never the miner's. No IP is in any attestation, table, log or the address book.
+- **Batch:** `[1, chainId, genesisHash, observerId, keyAddress, batchSeq, createdAt, [attestations], sig]`, at most
+  200 attestations and 65,536 bytes, canonical RLP; an empty batch is a heartbeat. Batch codes: `batch-size`,
+  `batch-rlp`, `batch-shape`, `batch-network`, `batch-key-unknown`, `batch-key-revoked` (the node's adopted
+  configuration and revoked set, beacon adoptions included), `batch-sig` (active or standby key of the entry).
+- **Each attestation** (refused alone, the rest of the batch stands): `anchor-not-canonical`, `observed-early`
+  (before anchor time − 60 s), `observed-late` (after anchor time + 300 s or after `notAfter`), `lifetime`,
+  `db-format`, `db-below-min` (below `geoip.minRelease`), `db-too-old` (more than two calendar months older than
+  `observedAt`'s UTC month), `db-future` (later than the current UTC month), `country-format`, `miner-sig`; otherwise
+  `located` or `not-locatable`.
+- **Retention:** batches leave within 1 minute and are deleted once acknowledged, or unsent after 30 minutes
+  (revision 4 §8).
+
+### 8.13 Consent and the check-in gate (option A)
+- **`presence.json`** in the engine home, written by `set_presence` / `pocol presence on|off` as
+  `{"consent":"on"|"off","disclosureVersion":N}`. Fail-safe reader: consent is on only for a file of at most 4,096
+  bytes holding a JSON object with exactly these two keys, `consent` exactly `"on"` and an integer
+  `disclosureVersion` equal to the current one. A missing, empty, truncated, duplicated-key, BOM-prefixed, older,
+  newer or otherwise different file means off. Nothing is pre-selected: the apps' role switch and the Linux installer
+  require an explicit choice.
+- **The gate** (revision 5 §4.2): any presence network activity (check-ins, DNS lookups of observer names, the
+  configuration fetch over HTTPS or GetConfig, and the Linux `fetch-wanted` marker) needs all four of: the record is
+  eligible at the head, the device is in the miner role, consent is on, and the mining key is armed. A check-in also
+  needs the synced rule (§8.7) and an unexpired adopted configuration. With mining off, presence adds exactly
+  nothing.
+
+### 8.14 Privacy
+- Country-level network location only: no GPS, no location permission, no precise location; the label says
+  "network country", which a VPN, proxy or carrier changes.
+- The IP exists only in the open socket and the check-in code (about 3 s), is never written to a table, attestation,
+  log line (even with `--log`) or the address book, and never reaches the aggregator; source groups are counted under
+  an hourly-keyed hash. No per-miner location history is stored by observers or the aggregator.
+- **Owner decisions of 2026-11-29**, recorded with this PR: a single consenting miner may appear on the country map;
+  the residual risk that the published per-epoch counts, combined with public chain data, let third parties infer
+  that miner's country (and keep their own history of it) is accepted, **provided** it is disclosed explicitly and
+  the miner gives informed consent (revision 5 §5.3); network-node counts stay without two-epoch confirmation; the
+  Operator Reporters stay disabled; the D1 deployment is deferred.
+- The disclosure (revision 5 §5.3, D5) is versioned by `disclosureVersion`; changing it asks again.
+
+### 8.15 Multiple observers and federation
+One observer (model A) is a configuration with one entry; two give failover and *conflicting* detection; three or more
+trusted give majority mode; federated observers enter the draw only with `federatedInDraw` and then never place a
+miner alone (revision 4 §9.2). All of it is configuration: adding, revoking or replacing observers needs no client
+release. Aggregators are listed for observers; remote intake (D4) uses the same batch format.
+
+### 8.16 Vectors and self-checks
+`prototypes/pocold/tests/data/presence-vectors.json` (LF, ASCII, `-text` in `.gitattributes`) is generated by
+`prototypes/pocold/tests/presence_vectors.py` (standard library only), which builds each vector from a valid base and
+one named mutation, then runs it through an independent reference checker of §8.5–§8.13. The vector's name states
+its intent (`valid…` accepts; any other name maps to one expected code), and generation fails unless every checked
+outcome matches its intent. Groups: keys, domains, root sets, configurations (positive, canonical-form, field,
+bound, endpoint, time, rotation, epoch and signature cases), revocations, beacon transactions, frames, Hellos,
+Challenges, Presences, batches, the answer filter, dialling, endpoints and URLs, assignment, tickets, consent and the
+gate, and the signature records. Test keys come from public labels and must never be used elsewhere.
+- `python3 -B prototypes/pocold/tests/presence_vectors.py --check` regenerates the file in memory, compares it byte
+  for byte and re-checks every vector (CI, Linux and Windows).
+- `cargo test --release --test presence_vectors` checks the file against the node's own primitives: test keys,
+  domains, root-set hashes and the beacon address; every recorded signature (digest, `recover_address`, and the
+  RFC 6979 bytes of `txsign::Key`); every signature entry of every configuration, revocation and beacon document,
+  recomputed from its body; challenge, presence and batch digests from the frames; the answer-filter classes against
+  `net::group_of`, X, dialling, assignment scores and order, and the ticket MACs (CI, Linux and Windows).
+- B2–B6 load the same file and must reproduce every `expect`.
+
+### 8.17 Choices fixed by B1 (for review)
+Revision 4 called its formats drafts. B1 fixes these details, each consistent with revisions 4 and 5:
+1. The canonical JSON subset (§8.3): no escapes, ASCII, integers ≤ 2^53 − 1.
+2. The envelope's single byte form; signature entries sorted, unique, and all required to verify.
+3. Rotation statements as `{statement, signatures}` objects inside the body, signed over `cjson(statement)` under the
+   configuration tag (revision 4: "the configuration domain with its own schema tag"); indices from 1; the walk's
+   starting rule.
+4. Root sets of 2–7 sorted keys and the root-set hash definition.
+5. Bounds that revision 4 left open: jitter ≤ interval/4, freshness ≥ interval, `observersPerCheckin` 1–2,
+   `majorityAt` 3–64, retry cap ≥ 30 s, configuration fetch every 6 hours to 7 days, and the counts of observers,
+   keys, endpoints, URLs, aggregators and rotation statements.
+6. Observer keys unique across entries and never root keys.
+7. The endpoint and URL grammar (§8.9).
+8. The beacon's calldata prefix and kind byte; sender, value and status ignored; non-expansion rules 3–5 of §8.7,
+   which close a tier upgrade, the federated switch and new download or aggregator hosts.
+9. The wire framing, type numbers, Result codes, and the rule that a configuration fetch and a Presence never share a
+   connection (a 64 KiB transfer cannot fit the 2 s Presence deadline).
+10. The ±5-minute clock tolerance of the Challenge check.
+11. The attestation and batch formats and their caps.
+12. The ticket's two MACs: revision 4's single `MAC(record ‖ expiry ‖ ticketId)` cannot be checked at Hello, which
+    carries no record.
+13. The assignment score, its tie-break, and the set-size rule.
+14. The fail-safe `presence.json` reader.
+15. The retirement of the revision 4 header tag.
