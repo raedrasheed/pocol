@@ -507,22 +507,36 @@ the feeler without eviction, stall recovery, bootstrap with the seeds down.
 Status: **specification and golden vectors only.** No code in this PR verifies, sends or serves anything, and
 merging it enables nothing. B2 (configuration and revocation library, owner tool), B3 (chain beacon reader), B5
 (observer mode) and B6 (check-in client) implement this section against
-`prototypes/pocold/tests/data/presence-vectors.json`. Sources: the approved architecture, revision 4
-(`STAGE4-GLOBAL-GEOLOCATION-ARCHITECTURE.md`, SHA-256 `eade432f…be16e`), as amended by revision 5
-(`STAGE4-REVISION5-AND-IMPLEMENTATION-PLAN.md`, SHA-256 `d36e8510…eb3`), which wins where they differ. Details that
-revision 4 left as drafts "to be fixed with test vectors" are fixed here; §8.17 lists each such choice for review.
+`prototypes/pocold/tests/data/presence-vectors.json`. Sources: the owner-approved architecture, revision 4
+(`STAGE4-GLOBAL-GEOLOCATION-ARCHITECTURE.md`, SHA-256
+`eade432f64c17e7dddcdc14bfa0b9606175cfc63fbebad6827433e02fd2be16e`), as amended by revision 5
+(`STAGE4-REVISION5-AND-IMPLEMENTATION-PLAN.md`, SHA-256
+`d36e8510688982318479b4efba0c50eb2e9801013094d99f6eb293251c17eeb3`), which wins where they differ. Both are held by the
+owner and are not in the repository; this section restates every rule B2–B6 need, and revision 4 stays normative
+only where a rule here points to it. Details that revision 4 left as drafts "to be fixed with test vectors" are fixed
+here; §8.17 lists each such choice for review.
 
 ### 8.1 Scope, isolation and compatibility
 - **Node-local.** Nothing here is consensus: no change to validity, state, rewards, fork choice, mining, templates,
   the P2P protocol (version, messages, port) or `hashes.rs`. No pinned file and no dependency change; the consensus
   guard shows no lock change. The vectors file is outside the consensus boundary (`consensus-boundary.txt`).
-- **Failure isolation (normative for B2–B6).** Presence runs on its own threads (B5: the observer worker and a new
-  `rpc.rs` dispatch lane; B6: the check-in thread, which alone resolves names). It never runs on the consensus,
-  import, template or miner threads, never holds their locks while doing I/O, and reads chain state only through a
-  snapshot the consensus thread publishes on each new head. Every presence failure (a refused document, an
-  unreachable observer, a full listener, a corrupt `presence.json`, a panic caught at the thread boundary) changes
-  only presence state and its status fields: block import, sync, mining, templates, shares, RPC outside the two
-  presence methods, and wallet operations continue unchanged. All presence memory is bounded (§8.10, §8.12, §8.13).
+- **Failure isolation (normative for B2–B6).** Presence runs on its own threads: B3, the beacon worker; B5, the
+  observer worker and a new `rpc.rs` dispatch lane; B6, the check-in thread, which alone resolves names. It never runs
+  on the consensus, import, template or miner threads, never holds their locks while doing I/O, and reads chain state
+  only through a snapshot the consensus thread publishes on each new head or through a read-only canonical-block
+  reader (B3's catch-up and reorg rewind). The only consensus-thread hook allowed is B3's: it copies the calldata of
+  transactions to the beacon address with the right prefix and size, for newly canonical blocks, into a bounded
+  queue; parsing, canonical-JSON checks and signature recovery run on the beacon worker. Every presence failure (a
+  refused document, an unreachable observer, a full listener, a corrupt `presence.json`, a panic caught at the thread
+  boundary) changes only presence state and its status fields: block import, sync, mining, templates, shares, RPC
+  outside `pocol_presence` and `pocol_presenceVerify`, and wallet operations continue unchanged.
+- **The two presence RPC methods** (revision 4 §8): `pocol_presence` (pending batches of the local observer) and
+  `pocol_presenceVerify` (remote batches checked against this node's adopted configuration and revoked set) are
+  served only to loopback peers (as `rpc::work_peer_ok`), are never on a public RPC or gateway allowlist, and run on
+  the presence lane. Their answers hold per-miner countries before any aggregation.
+- **Bounded memory.** Frames, documents, batches, `presence.json` (§8.10, §8.12, §8.13), the revoked set (§8.6), the
+  sNonce and ticket sets (§8.11), and the observer's places and listener (§8.11, revision 4 §7.5 and §11.2) are all
+  bounded, each with an A13 term in the PR that adds it (B5, B6).
 - **Backward compatibility.** Old clients keep mining and appear as *no presence*. `network.pocol.json` is untouched.
   A node that never adopts a configuration, has no consent, or is not mining makes no presence contact (§8.13).
 - **Forward compatibility.** Every document carries a schema tag, every signature a versioned domain tag, every
@@ -595,8 +609,8 @@ document, it is not skipped).
 
 **Observer entry** (all keys required): `id` (1–32 of `a–z 0–9 -`, not starting or ending with `-`, unique);
 `operator` and `label` (1–64 characters, display only); `tier` (`trusted` or `federated`); `keys` (`[active]` or
-`[active, standby]`, distinct); `endpoints` (1–4 unique, §8.9); `activeFrom < notAfter`; `revoked` (boolean). A key
-appears in one entry only and is never a root key.
+`[active, standby]`, distinct); `endpoints` (1–4 unique strings, §8.9); `activeFrom < notAfter`; `revoked`
+(boolean). A key appears in one entry only and is never a root key.
 
 **Compiled bounds** (revision 4 §6.2, revision 5 §2.5; the configuration tunes within them, never beyond):
 
@@ -615,7 +629,7 @@ appears in one entry only and is never a root key.
 "index","newRoots","oldRootSetHash","rootEpoch","schema":"pocol-observer-rotation-v1"}}`, signed over
 `cjson(statement)` under the configuration tag, by the threshold of the old set **and** the threshold of the new set
 (a root in both counts for both; entries may name any key of either set). `index` runs 1, 2, … without gaps;
-`newRoots` follows the `roots` rules.
+`chainId`, `index` and `rootEpoch` are integers (`true` is not 1); `newRoots` follows the `roots` rules.
 
 **Revocation notice** (schema `pocol-observer-revocation-v1`, its own tag): body
 `{"chainId","genesisHash","key","rootEpoch","rootSetHash","schema"}`, all required; `rootSetHash` is the hash of the
@@ -633,8 +647,9 @@ check.
 2. `schema`, then `fields` (the top-level key set and types).
 3. `chain`, `genesis`, `epoch` (equal to the adopted epoch; a higher one arrives only with a release, a lower one is
    never adopted).
-4. `roots-format`; `fields` for a zero `rootEpoch` or `sequence` and for the key sets and types of `policy` and of
-   each entry; `policy`, `observers`, `endpoint`, `url`, `geoip`, `aggregators`, `rotation` (more than 16).
+4. `roots-format`; `fields` for a zero `rootEpoch` or `sequence`, the key set and types of `policy`, and the key set
+   of each entry; `policy`; `observers` (count, entry types and values, duplicates, root keys); `endpoint`; `url`;
+   `geoip`; `aggregators`; `rotation` (more than 16).
 5. `sequence-old`, `sequence-jump`, `time-order`, `issued-future` (`issuedAt` > now + 600 s), `expired`
    (`notAfter` ≤ now), `validity`.
 6. `rotation`: walk from the adopted set. If the adopted set's hash equals the `newRoots` hash of statement k (the
@@ -647,14 +662,17 @@ check.
 On acceptance the node stores, atomically, R, the epoch and the sequence; the adopted configuration replaces the
 previous one. A listed key that is in the revoked set is treated as revoked (`valid-revoked-key-still-listed`). A
 release with a higher compiled root epoch replaces the stored roots and resets the stored sequence to 0, and keeps
-the revoked set.
+the revoked set; a binary with a lower compiled epoch than the stored one keeps the stored roots, epoch and
+sequence (revision 4 §6.2).
 
 ### 8.6 Revocation acceptance
 `size`, `envelope`, `envelope-canonical`, `body-canonical`, `schema`, `fields`, `chain`, `genesis`, `epoch`,
 `root-set` (`rootSetHash` must equal the adopted set's hash: a client that adopted a rotation ignores a superseded
-notice, which still serves clients that have not), `sig-entries`, `sig-invalid`, `threshold`. A verified notice adds
-its key to the revoked set, even a key absent from the adopted configuration; a revoked key is never re-admitted.
-Notices only remove trust.
+notice, which still serves clients that have not), `sig-entries`, `sig-invalid`, `threshold`, `revoked-full`. A
+verified notice adds its key to the revoked set, even a key absent from the adopted configuration; a revoked key is
+never re-admitted. Notices only remove trust. **Bound:** keys that the adopted configuration does not list are kept up
+to 1,024; beyond that a notice for another unlisted key is refused (`revoked-full`), while a notice for a listed key
+is always accepted. The set, stored with the roots, survives a root-epoch release (revision 5 §2.4).
 
 ### 8.7 The chain beacon
 - **Transaction.** An ordinary transaction to the beacon address, from any sender, with any value; its calldata is
@@ -662,23 +680,29 @@ Notices only remove trust.
   ≤ 65,536 bytes. Codes: `beacon-to`, `beacon-prefix` (also for a kind byte with no document), `beacon-kind`,
   `size`. Authority comes only from the signatures; the sender, value and receipt status grant nothing.
 - **Reader** (B3; revision 5 §2.3). Walks the canonical chain from a stored (height, hash) cursor, rewinding to the
-  fork point after a reorg; at startup from the release's compiled start height. Pre-filter before any recovery:
-  skip a configuration under another epoch or with a sequence outside (stored, stored + 2^32] (`skip:sequence`), a
-  notice for a key already revoked, and any document whose root entries are not in the current set. Every other
+  fork point after a reorg; at startup from the release's compiled start height. Pre-filter, on a document whose
+  envelope and canonical body parse, before any recovery and in this order: a configuration under another root epoch
+  (`skip:epoch`) or with a sequence outside (stored, stored + 2^32] (`skip:sequence`); a notice for a key already in the
+  revoked set (`skip:revoked`); any document with a signature entry for a key outside the current root set
+  (`skip:roots`). A document that does not parse is refused by full verification with its code. Every other
   candidate is verified; none is dropped for budget, and the cursor never passes an unverified candidate. Adoption
   is monotone, so a reorg needs no undo.
 - **Non-expansion** (revision 5 §2.2, made precise): a configuration from the beacon is adopted only if, after
   passing §8.5, it
   1. carries no new rotation and keeps the adopted root set (`beacon-rotation`);
   2. lists only keys that the adopted configuration lists under the same observer id (`beacon-new-key`);
-  3. turns no entry from federated to trusted (`beacon-tier`);
-  4. does not switch `federatedInDraw` on (`beacon-federated`);
-  5. adds no configuration URL (`beacon-url`) and no aggregator (`beacon-aggregator`), which would expose the IPs of
+  3. keeps revoked every entry the adopted configuration marks `revoked` (`beacon-unrevoke`);
+  4. lowers no entry's `activeFrom` (`beacon-activate`);
+  5. adds no endpoint to an entry (`beacon-endpoint`): every consenting miner assigned to it would dial the new host
+     and reveal its IP; observers move by DNS and their local S instead (revision 5 §3.2 item 7);
+  6. turns no entry from federated to trusted (`beacon-tier`);
+  7. does not switch `federatedInDraw` on (`beacon-federated`);
+  8. adds no configuration URL (`beacon-url`) and no aggregator (`beacon-aggregator`), which would expose the IPs of
      consenting devices or their attestations.
 
-  Revoking or removing entries, swapping active and standby, changing endpoints (no key, so at most a denial of
-  service), changing policy within the bounds and extending `notAfter` remain possible. Anything else arrives only
-  through check-ins, HTTPS or manual import.
+  What remains possible is exactly revision 5 §2.2's list: revoking or removing entries, removing endpoints,
+  swapping active and standby, changing policy within the bounds, and extending `notAfter`. Anything else arrives
+  only through check-ins, HTTPS or manual import.
 - **Synced before check-in:** the head is less than 180 s old, the walk has reached the head, and a signed
   (non-fallback) block lies within the last N blocks (N set by the G2 measurement).
 
@@ -692,10 +716,12 @@ Notices only remove trust.
 
 ### 8.9 Endpoints, DNS and the answer filter
 - **Endpoints** (revision 5 §3.2 item 1): `hostname:port`, `IPv4:port` or `[IPv6]:port`. Hostname: lowercase LDH
-  labels of 1–63 characters, not starting or ending with `-`, no `xn--` (no IDN), at least two labels, the last not
-  all digits, at most 253 characters, no trailing dot. Port 1–65535 in decimal without leading zero. IPv4 literals in
-  dotted decimal without leading zeros and accepted by the filter; IPv6 literals bracketed, in RFC 5952 form, and
-  native accepted addresses only (no NAT64 literal). The owner tool refuses IP literals without an explicit
+  labels of 1–63 characters, not starting or ending with `-`, no `xn--` (no IDN), at least two labels, the last
+  starting with a letter (so no numeric form such as `8.8.8.0x8`, which `getaddrinfo` would parse as an address
+  without DNS), at most 253 characters, no trailing dot. A host whose last label starts with a digit must be an IPv4
+  literal. Port 1–65535 in decimal without leading zero. IPv4 literals in dotted decimal without leading zeros and
+  accepted by the filter; IPv6 literals bracketed, in RFC 5952 form without a zone id, and native accepted addresses
+  only (no NAT64 literal). The owner tool refuses IP literals without an explicit
   acknowledgement (B2), because a signed file can be copied onto the beacon and become permanently public.
 - **Answer filter** for every resolver answer and every IP literal, built on `net::group_of`: IPv4 when it has a
   group; `64:ff9b::/96` when the embedded IPv4 has a group; other IPv6 only inside 2000::/3, outside 2002::/16 (6to4)
@@ -711,8 +737,9 @@ Notices only remove trust.
 
 ### 8.10 Wire
 On the observer's check-in port, never the P2P port. Frames are `be32(length) ‖ RLP list`, strict canonical RLP
-(`rlp.rs`), at most 512 bytes, or 65,552 for a Config; the length alone refuses a larger frame. Every list starts with
-`type, version` (version 1). Codes: `frame`, `rlp`, `type` (not expected at this step), `version`, `arity`, `field`.
+(`rlp.rs`), at most 512 bytes, or 65,552 for a Config; the length alone refuses a larger frame. Every list is flat
+(a nested list is `rlp`) and starts with `type, version` (version 1). Codes: `frame`, `rlp`, `type` (not expected at
+this step), `version`, `arity`, `field` (wrong size, value or character set; never a decoding crash).
 
 | Type | Message | Fields after `type, version` |
 |---|---|---|
@@ -721,12 +748,33 @@ On the observer's check-in port, never the P2P port. Frames are `be32(length) �
 | 3 | Presence (miner) | `record` 20, `sig` 65 |
 | 4 | Result (observer, unsigned) | `status` (0 accepted, 1 retry, 2 not eligible, 3 refused, 4 wrong address, 5 unsupported version), `retryAfter` ≤ 300 s, `ticket` 0–64 |
 | 5 | GetConfig (miner) | `fromRootSetHash` 32 |
-| 6 | Config (observer) | `document` 1–65,536 bytes |
+| 6 | Config (observer) | `kind` (1 configuration, 2 revocation notice), `document` 1–65,536 bytes |
 
-Flow: Hello → Challenge → either Presence → Result, or GetConfig → Config; then close. A connection that fetched a
-configuration sends no record; a client with an expired file uses only GetConfig, and may accept the entry's standby
-key for it (revision 4 §6.3). A Hello whose X is not in S gets Result 4 with no signature (`x-not-local`), charged to
-the source group. Retry-after is honoured only after a verified Challenge and capped at 5 minutes.
+Flow: Hello → Challenge → either Presence → Result, or GetConfig → Config…; then close. A Hello whose X is not in S
+gets Result 4 with no signature (`x-not-local`), charged to the source group. Retry-after is honoured only after a
+verified Challenge and capped at 5 minutes.
+- **Configuration fetch** (revision 4 §6.3). A miner sends GetConfig instead of Presence when the Challenge's
+  `configSequence` is above its stored sequence, at most once per (observer, advertised sequence), and not again from
+  that observer for 24 hours after a fetched document failed verification. `fromRootSetHash` is the hash of the
+  miner's adopted root set. The observer answers with one Config of kind 1 (its adopted configuration, which carries
+  the rotation chain) and then up to 16 Config frames of kind 2: the revocation notices it holds that are signed by
+  the set `fromRootSetHash` names, or by its current set (revision 5 §2.4: notices are also served through
+  check-ins); then it closes. Each document is verified as in §8.5 and §8.6 (channel check-in). A connection that
+  fetched sends no record.
+- **Expired file** (revision 4 §6.3). A client whose adopted file expired connects to the endpoints of that file for
+  GetConfig only: it accepts the entry's active or standby key and ignores the expiry of the file and of the entry,
+  but not revocation; one failed Challenge or fetch ends this path and the client falls back to the HTTPS download.
+  It never sends a record or a signature until it holds an unexpired file.
+- **Schedule** (revision 4 §7.5, unchanged): a random phase per node; each interval drawn from `intervalSec ±
+  jitterSec`; the first check-in 0–2 minutes after start, and after a reconnect only if the last success is older
+  than one interval; failover to the next observer after 30–90 s; backoff capped at `retryCapSec`; return to the
+  sticky set once its observer answers again.
+- **HTTPS download** (revision 4 §6.3, by the platform layer, never by `pocold`): every URL in `configUrls`, in random
+  order with a short random gap, once per `configFetchSec` with jitter and when the file expired; `User-Agent: PoCol`,
+  no cookies and no identifier; at most 65,537 bytes read, a larger answer refused; each answer written atomically to
+  `<home>/incoming/observers.<n>.json`. The engine opens each without following symlinks, requires a regular file of
+  at most 65,536 bytes, verifies it as in §8.5 (channel HTTPS), adopts the valid one with the highest sequence and
+  deletes them all.
 
 ### 8.11 Challenge, presence and replay protection
 - **Miner checks a Challenge** (closing without sending anything on failure): `chain`, `genesis`, `observer-id` (the
@@ -734,8 +782,19 @@ the source group. Retry-after is honoured only after a verified Challenge and ca
   fetch), `observer-revoked`, `observer-inactive`, `cnonce-echo`, `x-echo`, `lifetime`
   (`anchorTime < notAfter ≤ anchorTime + 240 s`), `stale` (`notAfter` more than 300 s before now, or `anchorTime`
   more than 300 s after it), `challenge-sig`.
+  On a configuration fetch the entry's window is not checked (`observer-inactive`), its revocation still is.
+- **Observer issues a Challenge** (revision 4 §7.2, §7.4): the anchor is a canonical block of its node no older than
+  60 s, and the observer moves to a new anchor at least once a minute; `notAfter` ≤ `anchorTime` + 240 s; it never
+  issues a Challenge when now + 2 s would pass `notAfter`, and answers Result 1 instead. `observedAt` is the
+  observer's clock when it verifies the Presence.
 - **Observer checks a Presence:** `replay` (sNonce answered before), `late` (more than 2 s after the Challenge),
-  `presence-sig` (shape), `record-mismatch` (the signature must recover to `record`), `not-eligible` (the snapshot).
+  `expired` (after the Challenge's `notAfter`: the aggregator would refuse it as `observed-late`), `presence-sig`
+  (shape), `record-mismatch` (the signature must recover to `record`), `not-eligible` (the snapshot). An sNonce is
+  remembered until its Challenge's `notAfter`, after which `expired` refuses it anyway.
+- **Admission** (revision 4 §7.5 and §11.2, unchanged): at most 256 places held about 3 s each, an event-driven
+  listener or a small fixed pool (never one thread per connection), places and recoveries shared per source group
+  (IPv4 /16, IPv6 /32, counted under an hourly-keyed hash) under global ceilings, a 500 ms pre-ticket stage, a
+  reserved share of recoveries for ticket holders, and failures charged to the source group, never to a record.
 - **What each binding stops:** cNonce and X in the observer's signature stop header replay and relays (revision 5
   §3.2 item 4: a relay keeping X is refused by S, a relay rewriting X breaks the echo); the challenge digest in the
   miner's signature binds observer id, key, anchor and both nonces, so a proof made for one observer or connection is
@@ -744,24 +803,34 @@ the source group. Retry-after is honoured only after a verified Challenge and ca
   macB 16, with `base = D(ticket) ‖ be64(chainId) ‖ genesisHash ‖ len(id) ‖ id`,
   `macA = HMAC(secret, base ‖ 0x01 ‖ ticketId ‖ be64(expiry))[..16]`, checked at Hello for admission priority, and
   `macB = HMAC(secret, base ‖ 0x02 ‖ record ‖ ticketId ‖ be64(expiry))[..16]`, checked at Presence. A ticket id is
-  consumed at Hello and remembered until expiry. It carries no record.
+  consumed at Hello and remembered until expiry; the observer caps a ticket's lifetime and the number of remembered
+  ids with constants that B5 sets with an A13 term. It carries no record.
 
 ### 8.12 Attestations and batches
-- **Attestation:** `[record, country (two upper-case letters, or empty for not locatable), dbRelease ("YYYY-MM"),
-  observedAt, configSequence, anchorHash, anchorTime, notAfter, cNonce, X, sNonce, minerSig]`: the fields that
-  recompute the challenge digest, so the aggregator verifies the miner's signature itself. X is the observer's own
-  address, never the miner's. No IP is in any attestation, table, log or the address book.
+- **Attestation** (13 byte strings): `record` 20, `country` 0 or 2 (two upper-case ASCII letters; empty for not
+  locatable), `dbRelease` 7 (`YYYY-MM`), `observedAt`, `configSequence`, `challengeKey` 20 (the key that signed the
+  Challenge), `anchorHash` 32, `anchorTime`, `notAfter`, `cNonce` 32, `X` 18, `sNonce` 32, `minerSig` 65: the fields
+  that recompute the challenge digest, so the aggregator verifies the miner's signature itself, also for attestations
+  made before an active/standby swap. X is the observer's own address, never the miner's. No IP is in any
+  attestation, table, log or the address book.
 - **Batch:** `[1, chainId, genesisHash, observerId, keyAddress, batchSeq, createdAt, [attestations], sig]`, at most
-  200 attestations and 65,536 bytes, canonical RLP; an empty batch is a heartbeat. Batch codes: `batch-size`,
-  `batch-rlp`, `batch-shape`, `batch-network`, `batch-key-unknown`, `batch-key-revoked` (the node's adopted
-  configuration and revoked set, beacon adoptions included), `batch-sig` (active or standby key of the entry).
-- **Each attestation** (refused alone, the rest of the batch stands): `anchor-not-canonical`, `observed-early`
-  (before anchor time − 60 s), `observed-late` (after anchor time + 300 s or after `notAfter`), `lifetime`,
-  `db-format`, `db-below-min` (below `geoip.minRelease`), `db-too-old` (more than two calendar months older than
-  `observedAt`'s UTC month), `db-future` (later than the current UTC month), `country-format`, `miner-sig`; otherwise
-  `located` or `not-locatable`.
-- **Retention:** batches leave within 1 minute and are deleted once acknowledged, or unsent after 30 minutes
-  (revision 4 §8).
+  200 attestations and 65,536 bytes, canonical RLP nested three deep (a deeper list is `batch-rlp`); an empty batch
+  is a heartbeat, and each observer sends at least one per interval (revision 4 §7.5). Batch codes, in order:
+  `batch-size`, `batch-rlp`, `batch-shape` (arity, or any field of the batch or of an attestation of the wrong size or
+  type: the whole batch is refused), `batch-network`, `batch-key-unknown`, `batch-key-revoked` (the node's adopted
+  configuration and revoked set, beacon adoptions included), `batch-sig` (active or standby key of the entry),
+  `batch-stale` (`createdAt` outside now − `freshSec` … now + 60 s), `batch-replay` (`batchSeq` not above the last
+  one this aggregator accepted for that observer and key). Batches come only from configured observers, under a
+  per-observer rate and size cap.
+- **Each attestation** (refused alone, the rest of the batch stands): `attestation-key` (the challenge key is not a
+  key of the entry, or is revoked), `duplicate` (an sNonce already accepted, in this batch or an earlier one),
+  `anchor-not-canonical`, `observed-early` (before anchor time − 60 s), `observed-late` (after anchor time + 300 s or
+  after `notAfter`), `observed-future` (more than 60 s after the aggregator's now), `lifetime`, `db-format`,
+  `db-below-min` (below `geoip.minRelease`), `db-too-old` (more than two calendar months older than `observedAt`'s
+  UTC month), `db-future` (later than the current UTC month), `country-format`, `miner-sig`; otherwise `located` or
+  `not-locatable`. Accepted sNonces are remembered for the freshness window.
+- **Retention:** batches leave within 1 minute and are deleted once acknowledged, or unsent after 30 minutes, with a
+  cap on the number held (revision 4 §8).
 
 ### 8.13 Consent and the check-in gate (option A)
 - **`presence.json`** in the engine home, written by `set_presence` / `pocol presence on|off` as
@@ -769,7 +838,8 @@ the source group. Retry-after is honoured only after a verified Challenge and ca
   bytes holding a JSON object with exactly these two keys, `consent` exactly `"on"` and an integer
   `disclosureVersion` equal to the current one. A missing, empty, truncated, duplicated-key, BOM-prefixed, older,
   newer or otherwise different file means off. Nothing is pre-selected: the apps' role switch and the Linux installer
-  require an explicit choice.
+  require an explicit choice. The engine re-reads the file while running; switching to *Wallet only* or turning
+  consent off stops check-ins at once (revision 4 §12.2).
 - **The gate** (revision 5 §4.2): any presence network activity (check-ins, DNS lookups of observer names, the
   configuration fetch over HTTPS or GetConfig, and the Linux `fetch-wanted` marker) needs all four of: the record is
   eligible at the head, the device is in the miner role, consent is on, and the mining key is armed. A check-in also
@@ -787,6 +857,10 @@ the source group. Retry-after is honoured only after a verified Challenge and ca
   that miner's country (and keep their own history of it) is accepted, **provided** it is disclosed explicitly and
   the miner gives informed consent (revision 5 §5.3); network-node counts stay without two-epoch confirmation; the
   Operator Reporters stay disabled; the D1 deployment is deferred.
+- **Live-map contract** (revision 5 §5.2, implemented by D1): the singleton acceptance holds only with located-miner
+  counts in fixed 30-minute epochs, two-epoch confirmation for appearances and rises, and no per-country blocks,
+  rewards, activity or "connected" on the live map. Because the D1 deployment is deferred, no observer may be enabled
+  and no miner located (gate G5) before D1 is deployed (revision 5 §5.2 item 6).
 - The disclosure (revision 5 §5.3, D5) is versioned by `disclosureVersion`; changing it asks again.
 
 ### 8.15 Multiple observers and federation
@@ -798,9 +872,10 @@ release. Aggregators are listed for observers; remote intake (D4) uses the same 
 ### 8.16 Vectors and self-checks
 `prototypes/pocold/tests/data/presence-vectors.json` (LF, ASCII, `-text` in `.gitattributes`) is generated by
 `prototypes/pocold/tests/presence_vectors.py` (standard library only), which builds each vector from a valid base and
-one named mutation, then runs it through an independent reference checker of §8.5–§8.13. The vector's name states
-its intent (`valid…` accepts; any other name maps to one expected code), and generation fails unless every checked
-outcome matches its intent. Groups: keys, domains, root sets, configurations (positive, canonical-form, field,
+one named mutation, then runs it through an independent reference checker of §8.5–§8.13. Every vector states its
+intent: by its name (`valid…` accepts; any other name maps to one expected code or skip), by the verdict list of each
+batch, or by an explicit `intent` field (answer filter, endpoints, URLs, consent, gate) or intended sticky-set size
+(assignment). Generation fails unless every checked outcome matches its intent. Groups: keys, domains, root sets, configurations (positive, canonical-form, field,
 bound, endpoint, time, rotation, epoch and signature cases), revocations, beacon transactions, frames, Hellos,
 Challenges, Presences, batches, the answer filter, dialling, endpoints and URLs, assignment, tickets, consent and the
 gate, and the signature records. Test keys come from public labels and must never be used elsewhere.
@@ -809,7 +884,8 @@ gate, and the signature records. Test keys come from public labels and must neve
 - `cargo test --release --test presence_vectors` checks the file against the node's own primitives: test keys,
   domains, root-set hashes and the beacon address; every recorded signature (digest, `recover_address`, and the
   RFC 6979 bytes of `txsign::Key`); every signature entry of every configuration, revocation and beacon document,
-  recomputed from its body; challenge, presence and batch digests from the frames; the answer-filter classes against
+  recomputed from its body; challenge, presence and batch digests from the frames, and the miner signature of every
+  accepted attestation from its own fields; the answer-filter classes against
   `net::group_of`, X, dialling, assignment scores and order, and the ticket MACs (CI, Linux and Windows).
 - B2–B6 load the same file and must reproduce every `expect`.
 
@@ -826,14 +902,27 @@ Revision 4 called its formats drafts. B1 fixes these details, each consistent wi
    keys, endpoints, URLs, aggregators and rotation statements.
 6. Observer keys unique across entries and never root keys.
 7. The endpoint and URL grammar (§8.9).
-8. The beacon's calldata prefix and kind byte; sender, value and status ignored; non-expansion rules 3–5 of §8.7,
-   which close a tier upgrade, the federated switch and new download or aggregator hosts.
-9. The wire framing, type numbers, Result codes, and the rule that a configuration fetch and a Presence never share a
-   connection (a 64 KiB transfer cannot fit the 2 s Presence deadline).
-10. The ±5-minute clock tolerance of the Challenge check.
-11. The attestation and batch formats and their caps.
+8. The beacon's calldata prefix and kind byte; sender, value and status ignored; the pre-filter's skip codes; the
+   non-expansion rules of §8.7 made precise: rule 2 requires the same observer id, and rules 3–8 close un-revoking an
+   entry, an earlier `activeFrom`, an added endpoint, a tier upgrade, the federated switch and new download or
+   aggregator hosts.
+9. The wire framing (flat lists), type numbers, Result codes, the Config `kind` that also carries revocation notices,
+   and the rule that a configuration fetch and a Presence never share a connection (a 64 KiB transfer cannot fit
+   the 2 s Presence deadline).
+10. The ±5-minute clock tolerance of the Challenge check, the 60 s anchor age, the observer's `expired` check and the
+    definition of `observedAt`.
+11. The attestation (with its challenge key) and batch formats, their sizes, caps and nesting, `batch-stale`,
+    `batch-replay`, `duplicate`, `observed-future`, `observed-late` also after `notAfter`, and `db-too-old` in calendar
+    months.
 12. The ticket's two MACs: revision 4's single `MAC(record ‖ expiry ‖ ticketId)` cannot be checked at Hello, which
     carries no record.
 13. The assignment score, its tie-break, and the set-size rule.
 14. The fail-safe `presence.json` reader.
 15. The retirement of the revision 4 header tag.
+16. The binary encodings: X as 18 bytes (IPv4 as `::ffff:a.b.c.d`), the challenge digest over the RLP Challenge list
+    with its type and version, `be64` integers and length-prefixed observer ids in preimages.
+17. The observer id grammar and the operator and label lengths; `rootEpoch` and `sequence` of at least 1.
+18. Revocation notices accepted only under the adopted root set (`root-set`), and the 1,024-key bound on unlisted
+    revoked keys (`revoked-full`).
+19. The hostname rule that the last label starts with a letter, and no IPv6 zone id.
+20. The answer filter's "public" defined as "`net::group_of` returns a group".

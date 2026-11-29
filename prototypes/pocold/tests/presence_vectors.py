@@ -365,6 +365,10 @@ BATCH_MAX_ITEMS = 200
 BATCH_MAX_BYTES = 65536
 CONSENT_MAX_BYTES = 4096
 HEAD_MAX_AGE = 180
+REVOKED_UNLISTED_MAX = 1024
+ANCHOR_MAX_AGE = 60
+NOTICES_PER_FETCH = 16
+ATTEST_FUTURE = 60
 
 
 def domain(tag):
@@ -569,8 +573,9 @@ def _label_ok(lab):
 
 def hostname_ok(h):
     labels = h.split('.')
+    # The last label starts with a letter, so no numeric form (8.8.8.0x8, 0x7f.1) parses as an address (inet_aton).
     return (len(h) <= 253 and len(labels) >= 2 and all(_label_ok(lab) for lab in labels)
-            and not labels[-1].isdigit())
+            and labels[-1][0] in 'abcdefghijklmnopqrstuvwxyz')
 
 
 def _port(p):
@@ -588,6 +593,8 @@ def parse_endpoint(e):
         if close < 0 or e[close + 1:close + 2] != ':':
             raise Refused('endpoint', 'brackets')
         text, port = e[1:close], _port(e[close + 2:])
+        if '%' in text:
+            raise Refused('endpoint', 'zone id')
         try:
             ip = ipaddress.IPv6Address(text)
         except ValueError:
@@ -600,7 +607,7 @@ def parse_endpoint(e):
         raise Refused('endpoint', 'no port')
     port = _port(p)
     last = host.split('.')[-1]
-    if last.isdigit() and last.isascii():
+    if last[:1] in set('0123456789'):
         try:
             ip = ipaddress.IPv4Address(host)
         except ValueError:
@@ -679,7 +686,7 @@ def root_set_hash(r):
 
 
 def month_index(text):
-    if not isinstance(text, str) or len(text) != 7 or text[4] != '-' or not (text[:4] + text[5:]).isdigit():
+    if not isinstance(text, str) or len(text) != 7 or text[4] != '-' or not set(text[:4] + text[5:]) <= set('0123456789'):
         return None
     y, m = int(text[:4]), int(text[5:])
     if not 2020 <= y <= 2099 or not 1 <= m <= 12:
@@ -715,7 +722,8 @@ def check_observers(obs, root_keys):
         if not (id_ok(o['id']) and text_ok(o['operator']) and text_ok(o['label']) and o['tier'] in ('trusted', 'federated')
                 and isinstance(o['keys'], list) and 1 <= len(o['keys']) <= 2 and all(_addr(k) for k in o['keys'])
                 and len(set(o['keys'])) == len(o['keys']) and isinstance(o['endpoints'], list)
-                and 1 <= len(o['endpoints']) <= 4 and len(set(o['endpoints'])) == len(o['endpoints'])
+                and 1 <= len(o['endpoints']) <= 4 and all(isinstance(e, str) for e in o['endpoints'])
+                and len(set(o['endpoints'])) == len(o['endpoints'])
                 and _int(o['activeFrom']) and _int(o['notAfter']) and o['activeFrom'] < o['notAfter']
                 and isinstance(o['revoked'], bool)):
             raise Refused('observers', 'entry')
@@ -747,7 +755,7 @@ def check_config_structure(b):
     check_policy(b['policy'])
     check_observers(b['observers'], set(b['roots']['keys']))
     urls = b['configUrls']
-    if not 1 <= len(urls) <= 4 or len(set(urls)) != len(urls) or not all(url_ok(u) for u in urls):
+    if not 1 <= len(urls) <= 4 or not all(url_ok(u) for u in urls) or len(set(urls)) != len(urls):
         raise Refused('url')
     g = b['geoip']
     if set(g) != {'minRelease'} or month_index(g['minRelease']) is None:
@@ -783,7 +791,8 @@ def walk_rotation(stmts, adopted, ctx):
         s = st['statement']
         if not isinstance(s, dict) or s.get('schema') != SCHEMA_ROTATION or set(s) != ROTATION_KEYS:
             raise Refused('rotation', 'statement fields')
-        if s['index'] != k or s['chainId'] != ctx['chainId'] or s['genesisHash'] != ctx['genesisHash'] \
+        if not (_int(s['index']) and _int(s['chainId']) and _int(s['rootEpoch'])) \
+                or s['index'] != k or s['chainId'] != ctx['chainId'] or s['genesisHash'] != ctx['genesisHash'] \
                 or s['rootEpoch'] != ctx['rootEpoch'] or not _is_hex(s['oldRootSetHash'], 32) or not roots_ok(s['newRoots']):
             raise Refused('rotation', 'statement values')
         hashes.append(hx(root_set_hash(s['newRoots'])))
@@ -863,11 +872,18 @@ def check_non_expanding(b, adopted, roots, adopted_roots):
     if roots != adopted_roots or b['rotation'] != adopted['rotation']:
         raise Refused('beacon-rotation')
     had = {(o['id'], k) for o in adopted['observers'] for k in o['keys']}
-    tiers = {o['id']: o['tier'] for o in adopted['observers']}
+    old = {o['id']: o for o in adopted['observers']}
     for o in b['observers']:
         if any((o['id'], k) not in had for k in o['keys']):
             raise Refused('beacon-new-key')
-        if o['tier'] == 'trusted' and tiers.get(o['id']) != 'trusted':
+        a = old[o['id']]
+        if a['revoked'] and not o['revoked']:
+            raise Refused('beacon-unrevoke')
+        if o['activeFrom'] < a['activeFrom']:
+            raise Refused('beacon-activate')
+        if not set(o['endpoints']) <= set(a['endpoints']):
+            raise Refused('beacon-endpoint')
+        if o['tier'] == 'trusted' and a['tier'] != 'trusted':
             raise Refused('beacon-tier')
     if b['policy']['federatedInDraw'] and not adopted['policy']['federatedInDraw']:
         raise Refused('beacon-federated')
@@ -909,7 +925,10 @@ def verify_revocation(doc, ctx):
     valid = count_valid(keccak256(domain(TAG_REVOCATION) + body), sigs)
     if len(valid) < ctx['roots']['threshold']:
         raise Refused('threshold')
-    return {'ok': True, 'key': b['key'], 'alreadyRevoked': b['key'] in ctx.get('revoked', [])}
+    already = b['key'] in ctx.get('revoked', [])
+    if not already and b['key'] not in ctx.get('listedKeys', []) and ctx.get('revokedUnlisted', 0) >= REVOKED_UNLISTED_MAX:
+        raise Refused('revoked-full')
+    return {'ok': True, 'key': b['key'], 'alreadyRevoked': already}
 
 
 def decode_beacon(to, calldata):
@@ -961,7 +980,7 @@ def encode_message(m):
     elif t == MSG_GETCONFIG:
         items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_bytes(unhx(m['fromRootSetHash']))]
     elif t == MSG_CONFIG:
-        items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_bytes(m['document'])]
+        items = [rlp_uint(t), rlp_uint(WIRE_VERSION), rlp_uint(m['kind']), rlp_bytes(m['document'])]
     else:
         raise ValueError(t)
     payload = rlp_list(items)
@@ -976,7 +995,7 @@ MESSAGE_SHAPES = {
     MSG_PRESENCE: [('record', 20), ('sig', 65)],
     MSG_RESULT: [('status', 'u64'), ('retryAfter', 'u64'), ('ticket', (0, TICKET_MAX))],
     MSG_GETCONFIG: [('fromRootSetHash', 32)],
-    MSG_CONFIG: [('document', (1, MAX_DOCUMENT))],
+    MSG_CONFIG: [('kind', 'u64'), ('document', (1, MAX_DOCUMENT))],
 }
 
 
@@ -1024,11 +1043,13 @@ def decode_frame(frame, expect):
         else:
             if not kind[0] <= len(it) <= kind[1]:
                 raise Refused('field', name)
-            out[name] = it.decode('ascii') if name == 'observerId' else hx(it)
+            out[name] = it.decode('latin-1') if name == 'observerId' else hx(it)
     if t == MSG_CHALLENGE and not id_ok(out['observerId']):
         raise Refused('field', 'observerId')
     if t == MSG_RESULT and (out['status'] > 5 or out['retryAfter'] > RETRY_CAP):
         raise Refused('field', 'status or retryAfter')
+    if t == MSG_CONFIG and out['kind'] not in (BEACON_KIND_CONFIG, BEACON_KIND_REVOCATION):
+        raise Refused('field', 'kind')
     return out
 
 
@@ -1076,6 +1097,8 @@ def observer_check_presence(p, ctx):
         raise Refused('replay')
     if ctx['receivedAt'] - ctx['challengeSentAt'] > PRESENCE_DEADLINE:
         raise Refused('late')
+    if ctx['receivedAt'] > c['notAfter']:
+        raise Refused('expired')
     d = presence_digest(c['chainId'], c['genesisHash'], challenge_digest(c), unhx(p['record']))
     who, fault = recover(d, unhx(p['sig']))
     if fault:
@@ -1088,15 +1111,15 @@ def observer_check_presence(p, ctx):
 
 
 def attestation_items(a):
-    return [rlp_bytes(unhx(a['record'])), rlp_bytes(a['country'].encode('ascii')), rlp_bytes(a['dbRelease'].encode('ascii')),
-            rlp_uint(a['observedAt']), rlp_uint(a['configSequence']), rlp_bytes(unhx(a['anchorHash'])),
+    return [rlp_bytes(unhx(a['record'])), rlp_bytes(a['country'].encode('latin-1')), rlp_bytes(a['dbRelease'].encode('latin-1')),
+            rlp_uint(a['observedAt']), rlp_uint(a['configSequence']), rlp_bytes(unhx(a['key'])), rlp_bytes(unhx(a['anchorHash'])),
             rlp_uint(a['anchorTime']), rlp_uint(a['notAfter']), rlp_bytes(unhx(a['cNonce'])), rlp_bytes(unhx(a['x'])),
             rlp_bytes(unhx(a['sNonce'])), rlp_bytes(unhx(a['minerSig']))]
 
 
 def batch_unsigned(bt):
     return [rlp_uint(WIRE_VERSION), rlp_uint(bt['chainId']), rlp_bytes(unhx(bt['genesisHash'])),
-            rlp_bytes(bt['observerId'].encode('ascii')), rlp_bytes(unhx(bt['key'])), rlp_uint(bt['batchSeq']),
+            rlp_bytes(bt['observerId'].encode('latin-1')), rlp_bytes(unhx(bt['key'])), rlp_uint(bt['batchSeq']),
             rlp_uint(bt['createdAt']), rlp_list([rlp_list(attestation_items(a)) for a in bt['attestations']])]
 
 
@@ -1108,7 +1131,7 @@ def encode_batch(bt):
     return rlp_list(batch_unsigned(bt) + [rlp_bytes(unhx(bt['sig']))])
 
 
-ATT_SHAPE = [('record', 20), ('country', (0, 2)), ('dbRelease', 7), ('observedAt', 'u64'), ('configSequence', 'u64'),
+ATT_SHAPE = [('record', 20), ('country', (0, 2)), ('dbRelease', 7), ('observedAt', 'u64'), ('configSequence', 'u64'), ('key', 20),
              ('anchorHash', 32), ('anchorTime', 'u64'), ('notAfter', 'u64'), ('cNonce', 32), ('x', 18), ('sNonce', 32),
              ('minerSig', 65)]
 
@@ -1134,7 +1157,7 @@ def decode_batch(raw):
         bt[k] = hx(it[i])
     if not isinstance(it[3], bytes) or not id_ok(it[3].decode('latin-1')):
         raise Refused('batch-shape', 'observerId')
-    bt['observerId'] = it[3].decode('ascii')
+    bt['observerId'] = it[3].decode('latin-1')
     atts = []
     for a in it[7]:
         if not isinstance(a, list) or len(a) != len(ATT_SHAPE):
@@ -1176,16 +1199,25 @@ def aggregator_check_batch(raw, ctx):
     who, fault = recover(batch_digest(bt), unhx(bt['sig']))
     if fault or hx(who) != bt['key']:
         raise Refused('batch-sig')
-    verdicts = []
+    if not ctx['now'] - ctx['freshSec'] <= bt['createdAt'] <= ctx['now'] + ATTEST_FUTURE:
+        raise Refused('batch-stale')
+    if bt['batchSeq'] <= ctx.get('lastBatchSeq', {}).get(bt['observerId'] + '/' + bt['key'], -1):
+        raise Refused('batch-replay')
+    verdicts, seen = [], set(ctx.get('acceptedSNonces', []))
     for a in bt['attestations']:
         try:
-            verdicts.append(check_attestation(a, bt, ctx))
+            verdicts.append(check_attestation(a, bt, entry, seen, ctx))
+            seen.add(a['sNonce'])
         except Refused as e:
             verdicts.append(e.code)
     return {'ok': True, 'verdicts': verdicts}
 
 
-def check_attestation(a, bt, ctx):
+def check_attestation(a, bt, entry, seen, ctx):
+    if a['key'] not in entry['keys'] or a['key'] in ctx.get('revoked', []):
+        raise Refused('attestation-key')
+    if a['sNonce'] in seen:
+        raise Refused('duplicate')
     anchors = ctx['canonicalAnchors']
     if anchors.get(a['anchorHash']) != a['anchorTime']:
         raise Refused('anchor-not-canonical')
@@ -1193,6 +1225,8 @@ def check_attestation(a, bt, ctx):
         raise Refused('observed-early')
     if a['observedAt'] > a['anchorTime'] + ATTEST_LATE or a['observedAt'] > a['notAfter']:
         raise Refused('observed-late')
+    if a['observedAt'] > ctx['now'] + ATTEST_FUTURE:
+        raise Refused('observed-future')
     if not a['anchorTime'] < a['notAfter'] <= a['anchorTime'] + CHALLENGE_LIFETIME:
         raise Refused('lifetime')
     db = month_index(a['dbRelease'])
@@ -1207,7 +1241,7 @@ def check_attestation(a, bt, ctx):
     if a['country'] and not (len(a['country']) == 2 and a['country'].isascii() and a['country'].isupper()
                              and a['country'].isalpha()):
         raise Refused('country-format')
-    c = {'chainId': bt['chainId'], 'genesisHash': bt['genesisHash'], 'observerId': bt['observerId'], 'key': bt['key'],
+    c = {'chainId': bt['chainId'], 'genesisHash': bt['genesisHash'], 'observerId': bt['observerId'], 'key': a['key'],
          'configSequence': a['configSequence'], 'anchorHash': a['anchorHash'], 'anchorTime': a['anchorTime'],
          'notAfter': a['notAfter'], 'cNonce': a['cNonce'], 'x': a['x'], 'sNonce': a['sNonce']}
     d = presence_digest(bt['chainId'], bt['genesisHash'], challenge_digest(c), unhx(a['record']))
@@ -1520,6 +1554,14 @@ def config_vectors(gen):
                      ('endpoint-ipv6-documentation', '[2001:db8::1]:7470'), ('endpoint-nat64-literal', '[64:ff9b::cb00:720a]:7470')]:
         mut(name, 'Endpoint grammar and the answer filter (revision 5 §3.2): %s.' % ep,
             observers=[observer('obs-1', ['obs-1-active'], [ep])])
+    for name, ep in [('endpoint-hex-ipv4-form', '8.8.8.0x8:7470'), ('endpoint-hex-ipv4-short', '1.0x7f:7470'),
+                     ('endpoint-ipv6-zone', '[2a01:4f8:c17:1::10%eth0]:7470')]:
+        mut(name, 'A numeric form that getaddrinfo would parse without DNS, or a zone id: %s.' % ep,
+            observers=[observer('obs-1', ['obs-1-active'], [ep])])
+    mut('observers-endpoint-not-string', 'Endpoints are strings.', observers=[
+        observer('obs-1', ['obs-1-active'], [7470])])
+    mut('url-hex-ipv4-form', 'No numeric host forms in URLs either.', configUrls=['https://8.8.8.0x8/o.json'])
+    mut('url-not-string', 'URLs are strings.', configUrls=[1])
     mut('url-http', 'Configuration URLs are HTTPS.', configUrls=['http://explorer.example.test/observers.pocol.json'])
     mut('url-userinfo', 'No user information, port, query or fragment.',
         configUrls=['https://user@explorer.example.test/observers.pocol.json'])
@@ -1561,6 +1603,25 @@ def config_vectors(gen):
         roots=abd, rotation=[rotation_statement(
             gen, 'rotation/bad6', ROOTS, {'keys': abd['keys'], 'threshold': 1}, ['root-a', 'root-b'])]),
         ['root-a', 'root-d']), ctx(), 'A new set needs a threshold of at least 2.')
+    add('rotation-index-bool', build(gen, 'config/rot-bad9', base_body(roots=abd, rotation=[
+        rotation_statement(gen, 'rotation/bad9', ROOTS, abd, ['root-a', 'root-b'], index=True)]), ['root-a', 'root-d']),
+        ctx(), 'index true is not the integer 1.')
+    add('rotation-17-statements', build(gen, 'config/rot-bad10', base_body(roots=abd, rotation=[st1] * 17),
+                                        ['root-a', 'root-d']), ctx(), 'At most 16 statements.')
+    abx = roots_of('root-a', 'root-b', 'root-x')
+    st2 = rotation_statement(gen, 'rotation/2', abd, abx, ['root-a', 'root-b'], index=2)
+    two = base_body(roots=abx, rotation=[st1, st2])
+    add('valid-rotation-two-steps-from-start', build(gen, 'config/rot-two', two, ['root-a', 'root-x']), ctx(),
+        'A client still on {A,B,C} walks both statements.')
+    add('valid-rotation-two-steps-from-middle', build(gen, 'config/rot-two-b', two, ['root-b', 'root-x']),
+        ctx(roots=abd), 'A client on {A,B,D} starts at statement 2.')
+    back = rotation_statement(gen, 'rotation/back', abd, ROOTS, ['root-a', 'root-b'], index=2)
+    again = rotation_statement(gen, 'rotation/again', ROOTS, abd, ['root-a', 'root-b'], index=3)
+    cyc = base_body(roots=abd, rotation=[st1, back, again])
+    add('valid-rotation-cycle-from-start', build(gen, 'config/rot-cyc', cyc, ['root-a', 'root-d']), ctx(),
+        'A to B to A to B: a client on {A,B,C} starts after its last occurrence (statement 2).')
+    add('valid-rotation-cycle-from-middle', build(gen, 'config/rot-cyc-b', cyc, ['root-b', 'root-d']), ctx(roots=abd),
+        'A client on {A,B,D} starts after statement 3, its last occurrence, and walks nothing.')
     add('roots-mismatch-without-rotation', build(gen, 'config/rot-bad7', base_body(roots=abd), ['root-a', 'root-d']),
         ctx(), 'roots changes without a rotation statement.')
     add('sig-rotated-out-root', build(gen, 'config/rot-bad8', rot_body, ['root-a', 'root-c']), ctx(),
@@ -1627,6 +1688,13 @@ def revocation_vectors(gen):
     rev('config-domain', 'Signed under the configuration tag instead of the revocation tag.', tag=TAG_CONFIG)
     rev('schema-config', 'Another schema tag.', schema=SCHEMA_CONFIG)
     rev('fields-extra', 'Unknown keys are refused.', reason='compromise')
+    rev('sig-entries-outsider', 'An entry for a key outside the root set.', signers=('root-a', 'root-x'))
+    listed = [ADDR['obs-1-active'], ADDR['obs-1-standby']]
+    rev('revoked-full', 'The revoked set already holds 1,024 keys that no configuration lists: a notice for another '
+        'unlisted key is refused (the set stays bounded).', key=ADDR['attacker'],
+        c=ctx(listedKeys=listed, revokedUnlisted=REVOKED_UNLISTED_MAX))
+    rev('valid-listed-key-when-full', 'A notice for a listed key is always accepted.',
+        c=ctx(listedKeys=listed, revokedUnlisted=REVOKED_UNLISTED_MAX))
     return v
 
 
@@ -1647,8 +1715,19 @@ def beacon_vectors(gen, adopted_doc):
         observers=[observer('obs-1', ['obs-1-standby', 'obs-1-active'], ['observer1.example.test:7470'])])
     cfg('valid-revoke-entry', 'Marks the entry revoked.', observers=[
         observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'], revoked=True)])
-    cfg('valid-new-endpoint', 'An endpoint change needs no key; a wrong endpoint only denies service.',
+    cfg('valid-remove-endpoint', 'Removes an endpoint (the IP literal).',
+        observers=[observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'])])
+    cfg('new-endpoint', 'Adds an endpoint: every consenting miner assigned to obs-1 would dial it and reveal its IP. '
+        'Observers move by DNS and their local S instead (revision 5 §3.2 item 7).',
         observers=[observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer9.example.test:7470'])])
+    revoked_adopted = dict(adopted, observers=[dict(adopted['observers'][0], revoked=True)])
+    cfg('unrevoke-entry', 'Turns an entry the adopted configuration revoked back on.',
+        c=ctx(channel='beacon', storedSequence=11, adopted=revoked_adopted))
+    cfg('valid-keep-revoked-entry', 'An entry revoked in the adopted configuration stays revoked.',
+        c=ctx(channel='beacon', storedSequence=11, adopted=revoked_adopted), observers=[
+            observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'], revoked=True)])
+    cfg('activate-earlier', 'Lowers activeFrom (would admit an observer before its time).', observers=[
+        observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'], activeFrom=T0 - 40 * DAY)])
     cfg('new-key', 'Adds a key absent from the adopted configuration.', observers=[
         observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470']),
         observer('obs-9', ['beacon-new'], ['observer9.example.test:7470'])])
@@ -1656,7 +1735,10 @@ def beacon_vectors(gen, adopted_doc):
         observer('obs-9', ['obs-1-active'], ['observer9.example.test:7470'])])
     abd = roots_of('root-a', 'root-b', 'root-d')
     st = rotation_statement(gen, 'beacon/rotation', ROOTS, abd, ['root-a', 'root-b'])
-    cfg('rotation', 'Carries a root rotation.', signers=('root-a', 'root-d'), roots=abd, rotation=[st])
+    cfg('rotation', 'Carries a root rotation; signed by A and B, which are in both sets, so it passes the pre-filter.',
+        roots=abd, rotation=[st])
+    cfg('skip-roots', 'Pre-filter: a signature entry for a key outside the current root set.', signers=('root-a', 'root-x'))
+    cfg('skip-epoch', 'Pre-filter: another root epoch.', rootEpoch=2)
     cfg('tier-upgrade', 'Turns a federated entry trusted.', c=ctx(channel='beacon', storedSequence=11, adopted=dict(
         adopted, observers=[dict(adopted['observers'][0], tier='federated')])))
     cfg('federated-into-draw', 'Turns federatedInDraw on.', policy=policy(federatedInDraw=True))
@@ -1672,6 +1754,13 @@ def beacon_vectors(gen, adopted_doc):
     v.append({'name': 'valid-revocation', 'why': 'A pre-signed notice published by anyone.', 'kind': 'revocation',
               'context': base_ctx, 'to': hx(beacon_address()),
               'calldata': hx(BEACON_PREFIX + bytes([BEACON_KIND_REVOCATION]) + rv)})
+    v.append({'name': 'skip-revoked', 'why': 'Pre-filter: a notice for a key already in the revoked set.',
+              'kind': 'revocation', 'context': ctx(channel='beacon', storedSequence=11, adopted=adopted,
+                                                    revoked=[ADDR['obs-1-active']]),
+              'to': hx(beacon_address()), 'calldata': hx(BEACON_PREFIX + bytes([BEACON_KIND_REVOCATION]) + rv)})
+    v.append({'name': 'document-above-64-kib', 'why': 'A document of 65,537 bytes after the prefix and kind byte.',
+              'kind': 'raw', 'context': base_ctx, 'to': hx(beacon_address()),
+              'construct': {'prefixHex': hx(BEACON_PREFIX + b'\x01'), 'repeatHex': '20', 'count': 65537}})
     for name, to, data, why in [
             ('wrong-recipient', hx(b'\x11' * 20), BEACON_PREFIX + b'\x02' + rv, 'Only the beacon address.'),
             ('wrong-prefix', hx(beacon_address()), b'PoCol beacon v2\n\x02' + rv, 'The prefix is exact.'),
@@ -1727,6 +1816,13 @@ def checkin_vectors(gen):
     ch('other-genesis', challenge(genesisHash=OTHER_GENESIS), 'Bound to the genesis hash.')
     ch('lifetime-above-4-min', challenge(notAfter=anchor_time + 241), 'notAfter at most anchor time + 4 min.')
     ch('stale', base, 'notAfter more than 5 min in the past.', now=anchor_time + 240 + 301)
+    ch('stale-anchor-in-future', challenge(anchorTime=T0 + 301, notAfter=T0 + 301 + 240),
+       'anchorTime more than 5 min after now.')
+    ch('inactive-entry', base, 'The entry\'s window has ended.', entry=dict(obs, notAfter=T0 - 1))
+    ch('valid-config-fetch-expired-entry', challenge(key='obs-1-standby'), 'A configuration fetch ignores the entry\'s '
+       'window (revision 4 §6.3), but not revocation.', entry=dict(obs, notAfter=T0 - 1), configFetchOnly=True)
+    ch('entry-revoked-flag', base, 'The entry is marked revoked in the adopted configuration.',
+       entry=dict(obs, revoked=True))
     forged = dict(base, sig=hx(gen.sign('challenge/forged', 'attacker', TAG_CHALLENGE, rlp_list(challenge_fields(base)))))
     ch('forged-signature', forged, 'Signed by another key than the one it names.')
     replayed = dict(base, sNonce=hx(keccak256(b'other sNonce')))
@@ -1743,6 +1839,9 @@ def checkin_vectors(gen):
 
     pr('valid', {'record': rec1, 'sig': hx(psig)}, 'Signed over chainId, genesisHash, challengeDigest and record.')
     pr('late', {'record': rec1, 'sig': hx(psig)}, 'More than 2 s after the challenge.', receivedAt=T0 + 3)
+    pr('expired', {'record': rec1, 'sig': hx(psig)}, 'Within 2 s of the challenge but after its notAfter: the '
+       'observer refuses it, as every aggregator would (observed-late).', challengeSentAt=base['notAfter'] - 1,
+       receivedAt=base['notAfter'] + 1)
     pr('replay', {'record': rec1, 'sig': hx(psig)}, 'The sNonce was already answered.', usedSNonces=[sn])
     other = challenge(observerId='obs-2', key='obs-2-active')
     pr('other-observer', {'record': rec1, 'sig': hx(psig)}, 'A proof made for obs-1 presented to obs-2.',
@@ -1767,11 +1866,12 @@ def checkin_vectors(gen):
     out['hellos'].append({'name': 'relay-kept-x', 'why': 'A relay forwarding X unchanged: X (the relay\'s own address) '
                           'is not in S, so the observer refuses without signing.', 'message': rh,
                           'context': {'localS': local_s}, 'frame': hx(encode_message(rh))})
-    out['base'] = {'challenge': base, 'presenceSig': hx(psig), 'localS': local_s, 'x': x}
+    out['base'] = {'challenge': base, 'presenceSig': hx(psig), 'localS': local_s, 'x': x,
+                   'standbyChallenge': challenge(key='obs-1-standby', sNonce=hx(keccak256(b'test sNonce 2')))}
     return out
 
 
-def frame_vectors(checkin, good_doc):
+def frame_vectors(checkin, good_doc, notice_doc):
     base = checkin['base']['challenge']
     valid = []
     for name, m in [('hello', {'type': MSG_HELLO, 'cNonce': base['cNonce'], 'x': base['x'], 'ticket': '0x'}),
@@ -1780,7 +1880,9 @@ def frame_vectors(checkin, good_doc):
                     ('result-accepted', {'type': MSG_RESULT, 'status': 0, 'retryAfter': 0, 'ticket': hx(bytes(range(56)))}),
                     ('result-retry', {'type': MSG_RESULT, 'status': 1, 'retryAfter': 300, 'ticket': '0x'}),
                     ('get-config', {'type': MSG_GETCONFIG, 'fromRootSetHash': hx(root_set_hash(ROOTS))}),
-                    ('config', {'type': MSG_CONFIG, 'document': good_doc})]:
+                    ('config', {'type': MSG_CONFIG, 'kind': BEACON_KIND_CONFIG, 'document': good_doc}),
+                    ('config-revocation-notice', {'type': MSG_CONFIG, 'kind': BEACON_KIND_REVOCATION,
+                                                  'document': notice_doc})]:
         f = encode_message(m)
         mm = dict(m)
         if 'document' in mm:
@@ -1817,6 +1919,12 @@ def frame_vectors(checkin, good_doc):
         [MSG_RESULT], 'retry-after at most 300 s.')
     bad('config-above-cap', (MAX_FRAME_CONFIG + 1).to_bytes(4, 'big'), [MSG_CONFIG],
         'A Config frame at most 65,552 bytes; refused from the length alone.')
+    bad('config-kind-3', encode_message({'type': MSG_CONFIG, 'kind': 3, 'document': good_doc}), [MSG_CONFIG],
+        'Config carries a configuration (1) or a revocation notice (2).')
+    ch_items = rlp_decode(bytes.fromhex(valid[1]['frame'][2:])[4:], depth=1)
+    ch_items[4] = b'obs-\xff'
+    bad('challenge-id-non-ascii', fr(rlp_list([rlp_bytes(x) for x in ch_items])), [MSG_CHALLENGE],
+        'Observer ids are a-z, 0-9 and -: a non-ASCII byte is a field error, never a decoding crash.')
     return valid, neg
 
 
@@ -1824,25 +1932,38 @@ def attestation_vectors(gen, checkin):
     base = checkin['base']['challenge']
     rec1 = ADDR['miner-1']
     att = {'record': rec1, 'country': 'DE', 'dbRelease': '2026-12', 'observedAt': T0 + 1,
-           'configSequence': base['configSequence'], 'anchorHash': base['anchorHash'], 'anchorTime': base['anchorTime'],
+           'configSequence': base['configSequence'], 'key': base['key'], 'anchorHash': base['anchorHash'],
+           'anchorTime': base['anchorTime'],
            'notAfter': base['notAfter'], 'cNonce': base['cNonce'], 'x': base['x'], 'sNonce': base['sNonce'],
            'minerSig': checkin['base']['presenceSig']}
     obs = [observer('obs-1', ['obs-1-active', 'obs-1-standby'], ['observer1.example.test:7470'])]
     actx = {'chainId': CHAIN_ID, 'genesisHash': GENESIS, 'observers': obs, 'revoked': [], 'minRelease': '2026-11',
-            'now': T0 + 30, 'canonicalAnchors': {base['anchorHash']: base['anchorTime']}}
+            'now': T0 + 30, 'freshSec': 1800, 'canonicalAnchors': {base['anchorHash']: base['anchorTime']},
+            'lastBatchSeq': {'obs-1/' + ADDR['obs-1-active']: 6}, 'acceptedSNonces': []}
     v = []
 
-    def batch(name, atts, why, key='obs-1-active', c=None, **over):
+    def batch(name, atts, why, key='obs-1-active', c=None, signer=None, **over):
         bt = {'chainId': CHAIN_ID, 'genesisHash': GENESIS, 'observerId': 'obs-1', 'key': ADDR[key], 'batchSeq': 7,
               'createdAt': T0 + 20, 'attestations': atts}
         bt.update(over)
-        bt['sig'] = hx(gen.sign('batch/' + name, key, TAG_ATTESTATION, rlp_list(batch_unsigned(bt))))
+        bt['sig'] = hx(gen.sign('batch/' + name, signer or key, TAG_ATTESTATION, rlp_list(batch_unsigned(bt))))
         v.append({'name': name, 'why': why, 'context': c or actx, 'batch': hx(encode_batch(bt))})
         return bt
 
-    batch('valid', [att, dict(att, country='')], 'One located and one not-locatable attestation (rule 2).')
+    sb = checkin['base']['standbyChallenge']
+    att_sb = dict(att, key=sb['key'], sNonce=sb['sNonce'], minerSig=hx(gen.sign(
+        'presence/standby', 'miner-1', TAG_PRESENCE, u64be(CHAIN_ID) + unhx(GENESIS) + challenge_digest(sb) + unhx(rec1))))
+    batch('valid', [att, dict(att_sb, country='')], 'One located and one not-locatable attestation (rule 2).')
     batch('valid-heartbeat', [], 'An empty batch is a heartbeat (rule 0).')
-    batch('valid-standby-key', [att], 'Signed by the entry\'s standby key.', key='obs-1-standby')
+    batch('valid-standby-key', [att], 'A batch signed by the standby key carrying an attestation whose challenge the '
+          'active key signed (the attestation names its challenge key).', key='obs-1-standby')
+    batch('valid-mixed-challenge-keys', [att, att_sb],
+          'Attestations across an active/standby swap: each recomputes its digest with its own challenge key.')
+    batch('batch-sig-forged', [att], 'Names the listed active key, signed by another key.', signer='attacker')
+    batch('batch-stale', [], 'createdAt older than the freshness window.', createdAt=T0 + 30 - 1801)
+    batch('batch-replay', [], 'batchSeq not above the last one accepted for this observer and key.', batchSeq=6)
+    batch('attestation-country-three-letters', [att, dict(att, country='DEU')],
+          'An attestation field of the wrong size is a malformed batch: the whole batch is refused.')
     batch('key-revoked', [att], 'The batch key is in the node\'s revoked set (beacon-fed, revision 5 §2.3).',
           c=dict(actx, revoked=[ADDR['obs-1-active']]))
     batch('key-unknown', [att], 'A key outside the adopted configuration.', key='attacker')
@@ -1861,12 +1982,43 @@ def attestation_vectors(gen, checkin):
         ('country-lowercase', dict(t, country='de'), None, 'Countries are two upper-case letters.'),
         ('miner-sig-other-record', dict(t, record=ADDR['miner-2']), None, 'The miner signature recovers to another record.'),
         ('sNonce-changed', dict(t, sNonce=hx(keccak256(b'x'))), None, 'challengeDigest is recomputed from the fields.'),
+        ('db-format', dict(t, dbRelease='2026/12'), None, 'dbRelease is YYYY-MM.'),
+        ('db-non-ascii', dict(t, dbRelease='2026-1\xb2'), None, 'A non-ASCII digit is a format error, never a crash.'),
+        ('country-non-ascii', dict(t, country='\xc4E'), None, 'A non-ASCII country is a format error.'),
+        ('lifetime', dict(t, notAfter=t['anchorTime'] + 241), None, 'The recomputed challenge lived above 4 minutes.'),
+        ('attestation-key-other', dict(t, key=ADDR['attacker']), None, 'The challenge key is not a key of the entry.'),
+        ('attestation-key-revoked', dict(t), dict(actx, revoked=[ADDR['obs-1-active']]),
+         'The challenge key is revoked; the batch itself is signed by the standby key.'),
+        ('observed-future', dict(t, observedAt=T0 + 30 + 61), None, 'observedAt more than 1 min after the aggregator\'s now.'),
     ]
     for name, a, c, why in cases:
-        batch(name, [a], why, c=c)
+        batch(name, [a], why, c=c, key='obs-1-standby' if name == 'attestation-key-revoked' else 'obs-1-active')
+    batch('duplicate', [att, att], 'The same sNonce twice: the second copy is refused.')
+    batch('duplicate-across-batches', [att], 'An sNonce accepted in an earlier batch.', c=dict(actx, acceptedSNonces=[t['sNonce']]))
     raw = unhx(v[0]['batch'])
     v.append({'name': 'batch-trailing-byte', 'why': 'Canonical RLP only.', 'context': actx, 'batch': hx(raw + b'\x00')})
+    v.append({'name': 'batch-wrong-arity', 'why': 'A batch is a list of 9 items.', 'context': actx,
+              'batch': hx(rlp_list([x for x in _raw_items(raw)][:8]))})
+    v.append({'name': 'batch-size', 'why': 'At most 65,536 bytes, refused before decoding.', 'context': actx,
+              'construct': {'repeatHex': 'c0', 'count': BATCH_MAX_BYTES + 1}})
     return v
+
+
+def _raw_items(raw):
+    """The exact encodings of a top-level RLP list's items."""
+    n, s = (raw[0] - 0xc0, 1) if raw[0] < 0xf8 else _long_len(raw, 0, raw[0] - 0xf7)
+    out, j = [], s
+    while j < s + n:
+        _, k = _rlp_item(raw, j, 4)
+        out.append(raw[j:k])
+        j = k
+    return out
+
+
+ACCEPTED_ANSWERS = {'203.0.114.10', '8.8.8.8', '1.1.1.1', '192.0.0.9', '2a01:4f8:c17:1::10', '2001:4860:4860::8888',
+                    '2400:cb00::1', '2001:20::1', '2001:3::1', '64:ff9b::cb00:720a'}
+GOOD_ENDPOINTS = 7
+GOOD_URLS = 3
 
 
 def address_vectors():
@@ -1880,7 +2032,8 @@ def address_vectors():
               '200::1', '100::1', '4000::1', '2001:3::1']:
         ip = ipaddress.ip_address(a)
         c = answer_class(ip)
-        rows.append({'ip': a, 'class': c, 'accept': c in ('v4', 'nat64', 'v6'), 'x': hx(x_bytes(ip, 7470))})
+        rows.append({'ip': a, 'class': c, 'accept': c in ('v4', 'nat64', 'v6'), 'intent': a in ACCEPTED_ANSWERS,
+                     'x': hx(x_bytes(ip, 7470))})
     dial = [{'answers': ['10.0.0.5', '203.0.114.10', '203.0.114.10', '2001:db8::5', '2a01:4f8:c17:1::10', '64:ff9b::a00:1',
                          '64:ff9b::cb00:720a', '198.51.101.7', '203.0.114.11'],
              'dial': None}]
@@ -1892,24 +2045,26 @@ def address_vectors():
 def endpoint_vectors():
     rows = []
     for e in ['observer1.pocol.net:7470', 'observer1.example.test:1', 'a-b.c-d.example:65535', '203.0.114.10:7470',
-              '[2a01:4f8:c17:1::10]:7470', 'x' * 63 + '.example:7470', '.'.join(['a' * 61] * 4) + ':7470',
+              '[2a01:4f8:c17:1::10]:7470', 'x' * 63 + '.example:7470', '.'.join(['a' * 61] * 4) + ':7470', '8.8.8.8:53',
               'observer1.example.test:65536', 'observer1.example.test:+7470', 'observer1.example.test:7470 ',
               '-observer.example.test:7470', 'observer-.example.test:7470', 'obs_1.example.test:7470',
               'x' * 64 + '.example:7470', '.'.join(['a' * 63] * 4) + ':7470', '1.2.3:7470', '0x7f.0.0.1:7470',
               '[2a01:4f8:c17:1::10]7470', '[::ffff:203.0.114.10]:7470', '[2002:cb00:720a::1]:7470',
-              '[fe80::1]:7470', '8.8.8.8:53', '100.64.0.1:7470', 'observer1.example.test:7470:1']:
+              '[fe80::1]:7470', '100.64.0.1:7470', 'observer1.example.test:7470:1', '8.8.8.0x8:7470',
+              '1.0x7f:7470', '0x7f.0x0.0x0.0x1:7470', 'observer.example.1x:7470', '[2a01:4f8:c17:1::10%eth0]:7470']:
+        intent = len(rows) <= GOOD_ENDPOINTS
         try:
             kind, host, port = parse_endpoint(e)
-            rows.append({'endpoint': e, 'ok': True, 'kind': kind, 'host': str(host), 'port': port})
+            rows.append({'endpoint': e, 'ok': True, 'intent': intent, 'kind': kind, 'host': str(host), 'port': port})
         except Refused:
-            rows.append({'endpoint': e, 'ok': False})
+            rows.append({'endpoint': e, 'ok': False, 'intent': intent})
     urls = []
     for u in ['https://explorer.pocol.net/observers.pocol.json', 'https://pocol.net/downloads/observers.pocol.json',
               'https://explorer.pocol.net', 'http://explorer.pocol.net/observers.pocol.json',
               'https://explorer.pocol.net:443/observers.pocol.json', 'https://explorer.pocol.net/o.json?x=1',
               'https://explorer.pocol.net/o.json#f', 'https://u@explorer.pocol.net/o.json', 'https://203.0.114.10/o.json',
-              'https://explorer.pocol.net//o.json', 'HTTPS://explorer.pocol.net/o.json']:
-        urls.append({'url': u, 'ok': url_ok(u)})
+              'https://explorer.pocol.net//o.json', 'HTTPS://explorer.pocol.net/o.json', 'https://8.8.8.0x8/o.json']:
+        urls.append({'url': u, 'ok': url_ok(u), 'intent': len(urls) < GOOD_URLS})
     return rows, urls
 
 
@@ -1922,19 +2077,19 @@ def assignment_vectors():
         observer('fed-1', ['fed-1-active'], ['fed1.partner.example:7470'], tier='federated'),
         observer('fed-2', ['fed-2-active'], ['fed2.partner.example:7470'], tier='federated')])))
     rows = []
-    cases = [('four-trusted-majority', multi, []),
-             ('one-revoked-key-three-left', multi, [ADDR['obs-4-active']]),
-             ('two-trusted', dict(multi, observers=multi['observers'][:2] + multi['observers'][4:]), []),
-             ('one-trusted', dict(multi, observers=multi['observers'][:1]), []),
+    cases = [('four-trusted-majority', multi, [], 3),
+             ('one-revoked-key-three-left', multi, [ADDR['obs-4-active']], 3),
+             ('two-trusted', dict(multi, observers=multi['observers'][:2] + multi['observers'][4:]), [], 2),
+             ('one-trusted', dict(multi, observers=multi['observers'][:1]), [], 1),
              ('federated-in-draw', dict(multi, observers=multi['observers'][:2] + multi['observers'][4:],
-                                        policy=dict(multi['policy'], federatedInDraw=True)), [])]
-    for name, body, revoked in cases:
+                                        policy=dict(multi['policy'], federatedInDraw=True)), [], 2)]
+    for name, body, revoked, size in cases:
         for rec in ('miner-1', 'miner-2'):
             a = assignment(unhx(ADDR[rec]), body, T0, set(revoked))
             rows.append({'name': name + '/' + rec, 'record': ADDR[rec], 'observers': body['observers'],
                          'policy': body['policy'], 'revoked': revoked, 'now': T0,
                          'scores': {i: hx(assignment_score(unhx(ADDR[rec]), i)) for i in eligible_ids(body, T0, set(revoked))},
-                         'expect': a})
+                         'intendedStickySize': size, 'expect': a})
     return rows
 
 
@@ -1965,19 +2120,22 @@ def consent_vectors():
                       ('truncated', b'{"consent":"on","disclosureVer'),
                       ('oversize', b'{"consent":"on","disclosureVersion":1}' + b' ' * 4096)]:
         current = 2 if name == 'previous-disclosure' else 1
-        rows.append({'name': name, 'currentDisclosureVersion': current,
-                     'fileHex': None if raw is None else hx(raw), 'expect': consent_state(raw, current)})
+        rows.append({'name': name, 'currentDisclosureVersion': current, 'fileHex': None if raw is None else hx(raw),
+                     'intent': 'on' if name in ('on', 'on-whitespace') else 'off', 'expect': consent_state(raw, current)})
     return rows
 
 
 def gate_vectors():
     base = {'eligible': True, 'minerRole': True, 'consent': 'on', 'miningKeyArmed': True, 'headAgeSec': 20,
             'beaconAtHead': True, 'signedBlockInWindow': True, 'configUnexpired': True}
-    rows = [{'name': 'all-hold', 'input': base, 'expect': gate(base)}]
+    on = {'anyNetworkActivity': True, 'checkIn': True, 'configFetch': True}
+    rows = [{'name': 'all-hold', 'input': base, 'intent': on, 'expect': gate(base)}]
     for k, val in [('eligible', False), ('minerRole', False), ('consent', 'off'), ('miningKeyArmed', False),
                    ('headAgeSec', 180), ('beaconAtHead', False), ('signedBlockInWindow', False), ('configUnexpired', False)]:
         i = dict(base, **{k: val})
-        rows.append({'name': k + '-' + str(val).lower(), 'input': i, 'expect': gate(i)})
+        activity = k in ('headAgeSec', 'beaconAtHead', 'signedBlockInWindow', 'configUnexpired')
+        intent = {'anyNetworkActivity': activity, 'checkIn': False, 'configFetch': activity}
+        rows.append({'name': k + '-' + str(val).lower(), 'input': i, 'intent': intent, 'expect': gate(i)})
     return rows
 
 
@@ -1987,7 +2145,7 @@ def generate():
     revocations = revocation_vectors(gen)
     beacon = beacon_vectors(gen, good)
     checkin = checkin_vectors(gen)
-    frames, bad_frames = frame_vectors(checkin, good)
+    frames, bad_frames = frame_vectors(checkin, good, revocations[0]['document'].encode('ascii'))
     batches = attestation_vectors(gen, checkin)
     addresses, dial = address_vectors()
     endpoints, urls = endpoint_vectors()
@@ -2065,23 +2223,46 @@ def run(fn, *args):
 
 
 def beacon_verdict(entry):
+    if 'construct' in entry:
+        c = entry['construct']
+        data = unhx(c['prefixHex']) + bytes.fromhex(c['repeatHex']) * c['count']
+    else:
+        data = unhx(entry['calldata'])
     try:
-        kind, d = decode_beacon(unhx(entry['to']), unhx(entry['calldata']))
+        kind, d = decode_beacon(unhx(entry['to']), data)
     except Refused as e:
         return {'error': e.code}
     c = entry['context']
+    skip = beacon_prefilter(kind, d, c)
+    if skip:
+        return {'skip': skip}
     if kind == BEACON_KIND_REVOCATION:
         r = run(verify_revocation, d, c)
         return dict(r, kind='revocation') if 'error' not in r else r
-    try:
-        body = parse_canonical(parse_envelope(d)[0], 'body-canonical')
-        if isinstance(body, dict) and _int(body.get('sequence')) and body.get('rootEpoch') == c['rootEpoch'] \
-                and not c['storedSequence'] < body['sequence'] <= c['storedSequence'] + MAX_SEQUENCE_JUMP:
-            return {'skip': 'sequence'}
-    except Refused:
-        pass
     r = run(verify_config, d, c)
     return dict(r, kind='config') if 'error' not in r else r
+
+
+def beacon_prefilter(kind, d, c):
+    """Revision 5 §2.3: what the reader skips before recovering any signature (VA-SPEC §8.7). A document that
+    does not parse is not skipped: full verification refuses it with its code."""
+    try:
+        raw, sigs = parse_envelope(d)
+        body = parse_canonical(raw, 'body-canonical')
+    except Refused:
+        return None
+    if not isinstance(body, dict):
+        return None
+    if kind == BEACON_KIND_CONFIG and body.get('schema') == SCHEMA_CONFIG:
+        if _int(body.get('rootEpoch')) and body['rootEpoch'] != c['rootEpoch']:
+            return 'epoch'
+        if _int(body.get('sequence')) and not c['storedSequence'] < body['sequence'] <= c['storedSequence'] + MAX_SEQUENCE_JUMP:
+            return 'sequence'
+    if kind == BEACON_KIND_REVOCATION and body.get('schema') == SCHEMA_REVOCATION and body.get('key') in c.get('revoked', []):
+        return 'revoked'
+    if any(hx(r) not in c['roots']['keys'] for r, _ in sigs):
+        return 'roots'
+    return None
 
 
 def attach_expectations(doc):
@@ -2100,7 +2281,8 @@ def attach_expectations(doc):
     for e in doc['presences']:
         e['expect'] = run(lambda f, c: observer_check_presence(decode_frame(f, [MSG_PRESENCE]), c), unhx(e['frame']), e['context'])
     for e in doc['batches']:
-        e['expect'] = run(aggregator_check_batch, unhx(e['batch']), e['context'])
+        raw = bytes.fromhex(e['construct']['repeatHex']) * e['construct']['count'] if 'construct' in e else unhx(e['batch'])
+        e['expect'] = run(aggregator_check_batch, raw, e['context'])
 
 
 # Each vector's intended outcome, by name prefix: 'valid' accepts, anything else must refuse with this code.
@@ -2113,7 +2295,7 @@ INTENT = {
                 'roots-threshold-one': 'roots-format', 'roots-unsorted': 'roots-format', 'policy-': 'policy',
                 'observers-none': 'observers', 'observers-duplicate-id': 'observers', 'observers-shared-key': 'observers',
                 'observers-root-key': 'observers', 'observers-tier': 'observers', 'observers-window': 'observers',
-                'observers-five-endpoints': 'observers', 'endpoint-': 'endpoint', 'url-': 'url', 'geoip-': 'geoip',
+                'observers-five-endpoints': 'observers', 'observers-endpoint-not-string': 'observers', 'endpoint-': 'endpoint', 'url-': 'url', 'geoip-': 'geoip',
                 'aggregators-': 'aggregators', 'sequence-equal': 'sequence-old', 'sequence-above': 'sequence-jump',
                 'time-issued-equals': 'time-order', 'time-issued-future': 'issued-future', 'time-expired': 'expired',
                 'time-clock': 'expired', 'time-validity': 'validity', 'rotation-': 'rotation',
@@ -2122,28 +2304,43 @@ INTENT = {
                 'sig-unsorted': 'sig-entries', 'sig-high-s': 'sig-invalid', 'sig-bad-v': 'sig-invalid',
                 'sig-swapped': 'sig-invalid', 'sig-other-body': 'sig-invalid', 'sig-revocation-domain': 'sig-invalid'},
     'revocations': {'chain-': 'chain', 'genesis-': 'genesis', 'epoch-': 'epoch', 'root-set-': 'root-set',
-                    'threshold': 'threshold', 'config-domain': 'sig-invalid', 'schema-': 'schema', 'fields-': 'fields'},
+                    'threshold': 'threshold', 'config-domain': 'sig-invalid', 'schema-': 'schema', 'fields-': 'fields',
+                    'sig-entries-': 'sig-entries', 'revoked-full': 'revoked-full'},
     'beacon': {'new-key': 'beacon-new-key', 'rotation': 'beacon-rotation', 'tier-': 'beacon-tier',
                'federated-': 'beacon-federated', 'new-config-url': 'beacon-url', 'new-aggregator': 'beacon-aggregator',
                'skip-sequence': 'skip:sequence', 'wrong-recipient': 'beacon-to', 'wrong-prefix': 'beacon-prefix',
-               'wrong-kind': 'beacon-kind', 'kind-mismatch': 'schema', 'empty-document': 'beacon-prefix'},
+               'wrong-kind': 'beacon-kind', 'kind-mismatch': 'schema', 'empty-document': 'beacon-prefix',
+               'new-endpoint': 'beacon-endpoint', 'unrevoke-': 'beacon-unrevoke', 'activate-': 'beacon-activate',
+               'skip-roots': 'skip:roots', 'skip-epoch': 'skip:epoch', 'skip-revoked': 'skip:revoked',
+               'document-above': 'size'},
     'hellos': {'relay-kept-x': 'x-not-local'},
     'challenges': {'relay-rewrote-x': 'x-echo', 'cnonce-': 'cnonce-echo', 'standby-key-check-in': 'observer-key',
                    'unknown-key': 'observer-key', 'key-revoked': 'observer-revoked', 'other-observer-id': 'observer-id',
                    'other-chain': 'chain', 'other-genesis': 'genesis', 'lifetime-': 'lifetime', 'stale': 'stale',
-                   'forged-': 'challenge-sig', 'signature-of-other': 'challenge-sig'},
+                   'forged-': 'challenge-sig', 'signature-of-other': 'challenge-sig', 'inactive-': 'observer-inactive',
+                   'entry-revoked-': 'observer-revoked'},
     'presences': {'late': 'late', 'replay': 'replay', 'other-observer': 'record-mismatch',
                   'claims-other-record': 'record-mismatch', 'not-eligible': 'not-eligible', 'high-s': 'presence-sig',
-                  'wrong-domain': 'record-mismatch'},
+                  'wrong-domain': 'record-mismatch', 'expired': 'expired'},
     'batches': {'key-revoked': 'batch-key-revoked', 'key-unknown': 'batch-key-unknown', 'other-genesis': 'batch-network',
-                'batch-trailing': 'batch-rlp'},
+                'batch-trailing': 'batch-rlp', 'batch-sig-': 'batch-sig', 'batch-stale': 'batch-stale',
+                'batch-replay': 'batch-replay', 'batch-wrong-arity': 'batch-shape', 'batch-size': 'batch-size',
+                'attestation-country-three': 'batch-shape'},
     'frames': {'length-': 'frame', 'rlp-': 'rlp', 'type-': 'type', 'version-': 'version', 'arity-': 'arity',
-               'cnonce-': 'field', 'ticket-': 'field', 'result-retry-above': 'field', 'config-above': 'frame'},
+               'cnonce-': 'field', 'ticket-': 'field', 'result-retry-above': 'field', 'config-above': 'frame',
+               'config-kind-': 'field', 'challenge-id-': 'field'},
 }
-BATCH_ITEM_INTENT = {'anchor-not-canonical': 'anchor-not-canonical', 'observed-early': 'observed-early',
-                     'observed-after-challenge': 'observed-late', 'db-below-min': 'db-below-min', 'db-too-old': 'db-too-old',
-                     'db-two-months': 'located', 'db-future': 'db-future', 'country-lowercase': 'country-format',
-                     'miner-sig-other-record': 'miner-sig', 'sNonce-changed': 'miner-sig'}
+BATCH_ITEM_INTENT = {'anchor-not-canonical': ['anchor-not-canonical'], 'observed-early': ['observed-early'],
+                     'observed-after-challenge': ['observed-late'], 'db-below-min': ['db-below-min'],
+                     'db-too-old': ['db-too-old'], 'db-two-months': ['located'], 'db-future': ['db-future'],
+                     'country-lowercase': ['country-format'], 'miner-sig-other-record': ['miner-sig'],
+                     'sNonce-changed': ['miner-sig'], 'db-format': ['db-format'], 'db-non-ascii': ['db-format'],
+                     'country-non-ascii': ['country-format'], 'lifetime': ['lifetime'],
+                     'attestation-key-other': ['attestation-key'], 'attestation-key-revoked': ['attestation-key'],
+                     'observed-future': ['observed-future'], 'duplicate': ['located', 'duplicate'],
+                     'duplicate-across-batches': ['duplicate'], 'valid': ['located', 'not-locatable'],
+                     'valid-heartbeat': [], 'valid-standby-key': ['located'],
+                     'valid-mixed-challenge-keys': ['located', 'located']}
 
 
 def intended(group, name):
@@ -2185,10 +2382,21 @@ def self_check(doc):
     for e in doc['batches']:
         got = outcome(e['expect'])
         if e['name'] in BATCH_ITEM_INTENT:
-            if got != 'ok' or e['expect']['verdicts'] != [BATCH_ITEM_INTENT[e['name']]]:
+            if got != 'ok' or e['expect']['verdicts'] != BATCH_ITEM_INTENT[e['name']]:
                 problems.append('batches/%s: %s' % (e['name'], e['expect']))
+        elif e['name'].startswith('valid'):
+            problems.append('batches/%s: every valid batch states its verdicts' % e['name'])
         else:
             want('batches', e, got)
+    for group, key in (('endpoints', 'ok'), ('urls', 'ok'), ('consent', 'expect'), ('gate', 'expect'),
+                       ('addresses', 'accept')):
+        for r in doc[group]:
+            if r[key] != r['intent']:
+                problems.append('%s/%s: intended %s, checked %s' % (group, r.get('name') or r.get('endpoint') or
+                                                                   r.get('url') or r.get('ip'), r['intent'], r[key]))
+    for r in doc['assignment']:
+        if len(r['expect']['sticky']) != r['intendedStickySize']:
+            problems.append('assignment/%s: sticky set size' % r['name'])
     for s in doc['signatures']:
         who, fault = recover(unhx(s['digest']), unhx(s['sig']))
         if fault or hx(who) != s['signer'] or hx(keccak256(domain(s['tag']) + unhx(s['payload']))) != s['digest']:

@@ -172,7 +172,7 @@ fn frames_challenge_presence_and_batch_digests() {
         assert_eq!(hex(&digest), s(&v["expect"], "presenceDigest"));
         assert_eq!(hashes::recover_address(&digest, &rlp_bytes_of(&items[3])).unwrap().to_vec(), record);
     }
-    let mut batches = 0;
+    let (mut batches, mut attestations) = (0, 0);
     for v in doc["batches"].as_array().unwrap().iter().filter(|v| v["expect"]["ok"] == true) {
         let raw = unhex(s(v, "batch"));
         let item = rlp::decode(&raw).expect("strict RLP");
@@ -181,8 +181,24 @@ fn frames_challenge_presence_and_batch_digests() {
         let digest = hashes::keccak256(&[domain("PoCol presence attestation v1"), list_of(&items[..8])].concat());
         assert_eq!(hashes::recover_address(&digest, &rlp_bytes_of(&items[8])).unwrap().to_vec(), rlp_bytes_of(&items[4]), "{}", s(v, "name"));
         batches += 1;
+        // Each accepted attestation: the challenge digest from the batch's network and id and the attestation's own
+        // fields (its challenge key included), then the miner's presence signature over it.
+        let atts = item.list().unwrap()[7].list().unwrap();
+        for (a, verdict) in atts.iter().zip(v["expect"]["verdicts"].as_array().unwrap()) {
+            if !["located", "not-locatable"].contains(&verdict.as_str().unwrap()) { continue }
+            let f: Vec<Vec<u8>> = a.list().unwrap().iter().map(|i| i.raw.to_vec()).collect();
+            assert_eq!(f.len(), 13);
+            let ch = [vec![0x02], vec![0x01], items[1].clone(), items[2].clone(), items[3].clone(), f[5].clone(), f[4].clone(),
+                f[6].clone(), f[7].clone(), f[8].clone(), f[9].clone(), f[10].clone(), f[11].clone()];
+            let cdigest = hashes::keccak256(&[domain("PoCol presence challenge v1"), list_of(&ch)].concat());
+            let record = rlp_bytes_of(&f[0]);
+            let pre = [domain("PoCol presence v1"), chain.to_be_bytes().to_vec(), genesis.clone(), cdigest.to_vec(), record.clone()].concat();
+            assert_eq!(hashes::recover_address(&hashes::keccak256(&pre), &rlp_bytes_of(&f[12])).unwrap().to_vec(), record, "{}", s(v, "name"));
+            attestations += 1;
+        }
     }
     assert!(batches >= 5);
+    assert!(attestations >= 6, "verified attestations: {attestations}");
 }
 
 fn answer_class(ip: IpAddr) -> &'static str {
