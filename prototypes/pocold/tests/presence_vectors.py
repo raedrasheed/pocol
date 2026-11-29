@@ -1499,6 +1499,10 @@ def config_vectors(gen):
             ('body-null', good_body.replace(b'"revoked":false', b'"revoked":null', 1), 'No null.'),
             ('body-non-ascii', good_body.replace(b'PoCol test', b'PoCol t\xc3\xa9st', 1), 'ASCII only.')]:
         add(name, envelope_like(raw, gen, name, ab), ctx(), why)
+    two = envelope_like(good_body.replace(b'"PoCol test"', b'"PoCol t\\u0065st"', 1), gen, 'two-step1', ab)
+    add('envelope-whitespace-and-body-escape', two.replace(b'","signatures":', b'", "signatures":', 1), ctx(),
+        'Two faults: envelope whitespace and an escape in the body. The body\'s characters are checked first '
+        '(§8.5 step 1 order).')
 
     # Negative: schema, fields, network binding.
     def mut(name, why, c=None, signers=ab, **over):
@@ -1538,6 +1542,11 @@ def config_vectors(gen):
     mut('policy-majority-below-3', 'Majority mode needs at least 3 trusted observers.', policy=policy(majorityAt=2))
     two_faults = observer('obs-1', ['obs-1-active'], ['observer1.example.test:7470'])
     two_faults['extra'] = 1
+    extra = observer('obs-2', ['obs-2-active'], ['observer2.example.test:7470'])
+    extra['extra'] = 1
+    mut('endpoint-before-next-entry-fields', 'Two faults: a private endpoint in entry 0 and an extra key in entry 1. '
+        'Entries are checked one at a time (§8.5 step 4 order).', observers=[
+            observer('obs-1', ['obs-1-active'], ['10.0.0.5:7470']), extra])
     mut('policy-before-entry-fields', 'Two faults: a policy value and an entry key set. The policy is checked first '
         '(§8.5 step 4 order).', policy=policy(intervalSec=299, jitterSec=0, freshSec=299), observers=[two_faults])
     mut('observers-none', 'At least one observer.', observers=[])
@@ -2323,7 +2332,7 @@ def attach_expectations(doc):
 INTENT = {
     'configs': {'size-': 'size', 'envelope-not-object': 'envelope', 'envelope-extra-key': 'envelope',
                 'envelope-uppercase-hex': 'envelope', 'envelope-duplicate-key': 'envelope',
-                'envelope-whitespace': 'envelope-canonical', 'envelope-key-order': 'envelope-canonical',
+                'envelope-whitespace': 'envelope-canonical', 'envelope-whitespace-and-body': 'body-canonical', 'envelope-key-order': 'envelope-canonical',
                 'size-64-kib-not-canonical': 'envelope-canonical', 'size-empty': 'size', 'body-': 'body-canonical',
                 'schema-': 'schema', 'fields-': 'fields', 'chain-': 'chain', 'genesis-': 'genesis', 'epoch-': 'epoch',
                 'roots-threshold-one': 'roots-format', 'roots-unsorted': 'roots-format', 'policy-': 'policy',

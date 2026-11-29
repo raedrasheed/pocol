@@ -658,9 +658,9 @@ check.
    (`notAfter` ≤ now), `validity`.
 6. `rotation`: walk from the adopted set. If the adopted set's hash equals the `newRoots` hash of statement k (the
    last such k), start after k; else if it equals statement 1's `oldRootSetHash`, start at 1; with no statements, the
-   result is the adopted set; otherwise refuse. Every statement's shape and values (chain, genesis, epoch, index,
+   result is the adopted set; otherwise refuse. Every statement's fields and values (chain, genesis, epoch, index,
    `newRoots`) are checked, walked or not; each statement walked must also name the current set's hash and carry
-   both thresholds. `roots-mismatch`: `roots` must equal the resulting set R.
+   valid signature entries for both thresholds. `roots-mismatch`: `roots` must equal the resulting set R.
 7. `sig-entries` (every entry's root in R, sorted, unique, ≤ |R|), `sig-invalid` (shape or recovery), `threshold`.
 8. Beacon only: the non-expansion rules of §8.7.
 
@@ -713,8 +713,8 @@ junk added under stolen roots of an old epoch never blocks notices under the new
   10. does not lower `geoip.minRelease` (`beacon-geoip`).
 
   What remains possible is revision 5 §2.2's list (revoking or removing entries, swapping active and standby,
-  changing policy within the bounds, extending `notAfter`) plus changes that only narrow trust, exposure or
-  availability: removing endpoints, URLs, aggregators or a standby key, a tier downgrade, a later `activeFrom`, a
+  changing policy within the bounds, extending the file's or an entry's `notAfter`) plus changes that only narrow
+  trust, exposure or availability: removing endpoints, URLs, aggregators or a standby key, a tier downgrade, a later `activeFrom`, a
   shorter entry, and a higher `minRelease`. Anything else arrives only through check-ins, HTTPS or manual import.
 - **Synced before check-in:** the head is less than 180 s old, the walk has reached the head, and a signed
   (non-fallback) block lies within the last N blocks (N set by the G2 measurement).
@@ -773,7 +773,7 @@ verified Challenge and capped at 5 minutes.
   send GetConfig at an equal sequence, at most once per observer per `configFetchSec`. `fromRootSetHash` is the hash
   of the miner's adopted root set and `haveSequence` its stored sequence. The observer answers with one Config of
   kind 1 (its adopted configuration, which carries the rotation chain) only if that is newer than `haveSequence`,
-  then up to 16 Config frames of kind 2 (the most recently signed revocation notices it holds that are signed by the
+  then up to 16 Config frames of kind 2 (the most recently published or received revocation notices it holds that are signed by the
   set `fromRootSetHash` names or by its current set), then closes. The miner verifies the configuration (§8.5,
   channel check-in) first, then each notice (§8.6) against the set it has adopted by then; a notice refused with
   `root-set` or already known is ignored, and only a refused configuration starts the 24-hour rule. A connection that
@@ -839,8 +839,8 @@ verified Challenge and capped at 5 minutes.
   `batch-stale` (`createdAt` outside now − `freshSec` … now + 60 s), `batch-replay` (`batchSeq` not above the last
   one this aggregator accepted for that observer and key; final for that batch). Batches come only from configured
   observers, under a per-observer rate and size cap.
-- **Observer side:** `batchSeq` strictly increases per (observer, key) across restarts (persisted atomically before
-  a batch is sent, or derived from time, for example `createdAt · 2^16` plus a counter). Batches are sent in
+- **Observer side:** `batchSeq` strictly increases per (observer, key) across restarts: persisted atomically before a
+  batch is sent, as `max(last persisted + 1, createdAt · 2^16 + counter)`, so a clock step back never reuses one. Batches are sent in
   `batchSeq` order with at most one unacknowledged batch outstanding; on a transport failure or any refusal the
   observer re-signs the still-unacknowledged attestations in a new batch with a higher `batchSeq` and a new
   `createdAt`.
@@ -851,8 +851,9 @@ verified Challenge and capped at 5 minutes.
   `freshSec` before the aggregator's now: old proofs cannot be re-batched), `lifetime`, `db-format`,
   `db-below-min` (below `geoip.minRelease`), `db-too-old` (more than two calendar months older than `observedAt`'s
   UTC month), `db-future` (later than the current UTC month), `country-format`, `miner-sig`; otherwise `located` or
-  `not-locatable`. Accepted sNonces are remembered until at least their `notAfter` + `freshSec`, so everything
-  `observed-stale` admits is covered by `duplicate`.
+  `not-locatable`. Accepted sNonces are remembered until at least their `notAfter` + 11,700 s (the compiled maximum
+  `freshSec`, 3 · 3600 + 900), so everything `observed-stale` admits under any configuration is covered by
+  `duplicate`.
 - **Retention:** batches leave within 1 minute and are deleted once acknowledged, or unsent after `freshSec` (30
   minutes at the default; revision 4 §8), with a cap on the number held.
 
@@ -953,4 +954,7 @@ Revision 4 called its formats drafts. B1 fixes these details, each consistent wi
 20. The answer filter's "public" defined as "`net::group_of` returns a group".
 21. The beacon baseline (adopted or compiled default), the per-entry rule order, and rules 7 and 10
     (`beacon-display`, `beacon-geoip`).
-22. The exact order of codes in §8.5 steps 1 and 4 (the reference checker's order), pinned by two-fault vectors.
+22. The exact order of codes in §8.5 steps 1 and 4 and in §8.7 (the reference checker's order), pinned by the
+    two-fault vectors `envelope-whitespace-and-body-escape`, `policy-before-entry-fields`,
+    `endpoint-before-next-entry-fields` and `new-endpoint-before-new-key`.
+23. The sNonce memory of `notAfter` + the compiled maximum `freshSec`.
