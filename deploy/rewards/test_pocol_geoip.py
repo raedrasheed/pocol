@@ -488,9 +488,11 @@ class GeographyTests(DatabaseCase):
         self.assertEqual((answer['chainId'], answer['genesisHash'], answer['generatedAt'], answer['height'], answer['blockHash']),
                          (NET['chainId'], NET['genesisHash'], NOW, 1000, HEAD_HASH))
         self.assertEqual(answer['database'], {'provider': 'DB-IP Lite', 'release': '2026-11', 'license': 'CC BY 4.0'})
-        # A, B, C active (E is punished, D exited); C's last share is 900 blocks old: inactive.
-        self.assertEqual(answer['miners'], {'registered': 5, 'active': 3, 'inactive': 1, 'exited': 1, 'punished': 1,
-                                            'located': 2, 'unknown': 3, 'connected': 1, 'thetaInact': 360})
+        # A, B, C active (E is punished, D exited); C's last share is 900 blocks old: inactive. A and B shared within
+        # the last 360 blocks: eligible 3, actively mining (on-chain) 2 (Stage 4 PR A2).
+        self.assertEqual(answer['miners'], {'registered': 5, 'active': 3, 'inactive': 1, 'eligible': 3, 'sharedRecently': 2,
+                                            'exited': 1, 'punished': 1, 'located': 2, 'unknown': 3, 'connected': 1,
+                                            'thetaInact': 360})
         # Nodes by keyed id: 5.0.0.10 (founder-1's own node, an observer peer and founder-2's peer), 23.0.0.5 (two
         # ports, one node), 2a00:1450::1, 9.9.9.9 (founder-2's node and founder-1's peer), 45.0.0.1 (two servers'
         # peer); not locatable: the observer's 10.0.0.1 and zoned link-local, and founder-1's one.
@@ -531,7 +533,27 @@ class GeographyTests(DatabaseCase):
         self.assertEqual(countries['US'], {'located': 1, 'active': 1, 'inactive': 1, 'connected': 1})
         self.assertEqual(countries['FR'], {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1})
         self.assertEqual((answer['miners']['active'], answer['miners']['inactive'], answer['miners']['exited']), (3, 1, 1))
+        # Actively mining (on-chain) counts only C: A's grace window is no share (it is neither inactive nor mining),
+        # and B's share at 641 is exactly Theta_inact blocks old at the next height.
+        self.assertEqual((answer['miners']['eligible'], answer['miners']['sharedRecently']), (3, 1))
         self.assertInvariants(answer)
+
+    def test_actively_mining_is_on_chain_evidence_only(self):
+        # Stage 4 PR A2: sharedRecently is the registry's lastShare alone. A connected, reported miner without a recent
+        # share is not mining; a miner no server reports, with a recent share, is. Blocks won count for nothing.
+        holders = FakeHolders(records=[record(MINER_A, last_share=100), record(MINER_B, last_share=999),
+                                       record(MINER_C, last_share=0, grace_start=999)])
+        holders.window = {'from': 901, 'to': 1000, 'blocks': 100, 'miners': {MINER_A: 100}}
+        reported = self.make(holders=holders, peers=[])
+        self.assertEqual(self.send(reported, 'founder-1', '5.0.0.10', miner=MINER_A, height=1000), 204)
+        self.assertEqual(self.send(reported, 'founder-2', '9.9.9.9', miner=MINER_C, height=1000), 204)
+        miners = reported.answer()['miners']
+        self.assertEqual((miners['connected'], miners['eligible'], miners['sharedRecently']), (2, 3, 1))
+        silent = self.make(holders=holders, peers=[], credentials=False).answer()['miners']
+        self.assertEqual((silent['connected'], silent['located'], silent['sharedRecently']), (0, 0, 1),
+                         'no report, no connection: the same on-chain count')
+        # Never more than the eligible records the registry's removal rule keeps active.
+        self.assertLessEqual(miners['sharedRecently'], miners['active'] - miners['inactive'])
 
     def test_records_that_are_not_active_are_never_inactive_however_old_their_last_share(self):
         # Height 1000, theta 360: every record's last share is 1000 blocks old. Only A is active (so inactive); D has
@@ -546,6 +568,7 @@ class GeographyTests(DatabaseCase):
         self.assertEqual(self.send(geography, 'founder-3', '5.0.2.10', miner=miner_f), 204)
         answer = geography.answer()
         self.assertEqual((answer['miners']['active'], answer['miners']['inactive']), (1, 1))
+        self.assertEqual((answer['miners']['eligible'], answer['miners']['sharedRecently']), (1, 0))
         countries = {c['code']: c['miners'] for c in answer['countries']}
         self.assertEqual(countries, {'DE': {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1},
                                      'US': {'located': 1, 'active': 0, 'inactive': 0, 'connected': 1},
@@ -600,6 +623,8 @@ class GeographyTests(DatabaseCase):
             self.assertLessEqual(country['miners']['active'], country['miners']['located'])
             total = answer['blocksWindow']['blocks']
             self.assertEqual(country['blocksSharePercentE10'], str(country['blocks'] * 10 ** 12 // total if total else 0))
+        self.assertEqual(miners['eligible'], miners['active'])
+        self.assertLessEqual(miners['sharedRecently'], miners['active'] - miners['inactive'])
         self.assertNoLeak(answer)
 
     def assertNoLeak(self, answer):
@@ -781,26 +806,29 @@ class ActiveRuleCrossCheckTests(unittest.TestCase):
         import pocol_holders as H
         import holders_fakes as HF
         # theta 5; the registry snapshot is at height 8, so h + 1 = 9 >= max(lastShare, graceStart) + 5 is the test.
-        cases = {   # record changes, (active, inactive)
-            'last share exactly at the boundary': ({'lastShare': 4}, (True, True)),
-            'last share one block short': ({'lastShare': 5}, (True, False)),
-            'recent last share': ({'lastShare': 8}, (True, False)),
-            'grace start exactly at the boundary': ({'lastShare': 0, 'graceStart': 4}, (True, True)),
-            'grace start one block short': ({'lastShare': 0, 'graceStart': 5}, (True, False)),
-            'accruing bond, old last share': ({'bondState': 4, 'lastShare': 0}, (True, True)),
-            'bond state 2, old last share': ({'bondState': 2, 'lastShare': 0}, (False, False)),
-            'bond state 3, old last share': ({'bondState': 3, 'lastShare': 0}, (False, False)),
-            'exited, old last share': ({'status': 2, 'lastShare': 0}, (False, False)),
-            'status 0, old last share': ({'status': 0, 'lastShare': 0}, (False, False)),
-            'punished (tomb), old last share': ({'tomb': True, 'lastShare': 0}, (False, False)),
-            'punished and exited, old last share': ({'tomb': True, 'status': 2, 'lastShare': 0}, (False, False)),
+        # Stage 4 PR A2's third column: actively mining (on-chain), h + 1 = 9 < lastShare + 5 with lastShare > 0, for an
+        # active record only (graceStart never counts).
+        cases = {   # record changes, (active, inactive), shared recently
+            'last share exactly at the boundary': ({'lastShare': 4}, (True, True), False),
+            'last share one block short': ({'lastShare': 5}, (True, False), True),
+            'recent last share': ({'lastShare': 8}, (True, False), True),
+            'grace start exactly at the boundary': ({'lastShare': 0, 'graceStart': 4}, (True, True), False),
+            'grace start one block short': ({'lastShare': 0, 'graceStart': 5}, (True, False), False),
+            'accruing bond, old last share': ({'bondState': 4, 'lastShare': 0}, (True, True), False),
+            'accruing bond, recent last share': ({'bondState': 4, 'lastShare': 7}, (True, False), True),
+            'bond state 2, old last share': ({'bondState': 2, 'lastShare': 0}, (False, False), False),
+            'bond state 3, recent last share': ({'bondState': 3, 'lastShare': 8}, (False, False), False),
+            'exited, recent last share': ({'status': 2, 'lastShare': 8}, (False, False), False),
+            'status 0, old last share': ({'status': 0, 'lastShare': 0}, (False, False), False),
+            'punished (tomb), recent last share': ({'tomb': True, 'lastShare': 8}, (False, False), False),
+            'punished and exited, old last share': ({'tomb': True, 'status': 2, 'lastShare': 0}, (False, False), False),
         }
         members = [('0x' + f'{i + 1:040x}', '0x' + f'{i + 0x100:040x}') for i in range(len(cases) + 1)]
         ids = dict(zip(cases, (m for m, _ in members[1:])))   # members[0] stays a live miner that mines every block
         chain = HF.FakeHolderChain(members=members, cp={25: 5})
 
         def setup(state, n):
-            for name, (changes, _) in cases.items():
+            for name, (changes, _, _) in cases.items():
                 state.records[ids[name]].update(changes)
         chain.mine_many(6)
         chain.mine(mutate=setup)
@@ -826,13 +854,14 @@ class ActiveRuleCrossCheckTests(unittest.TestCase):
 
             def winners(self, window):
                 return {'from': 1, 'to': registry['height'], 'blocks': 0, 'miners': {}}
-        for name, (_, expected) in cases.items():
+        for name, (_, expected, shared) in cases.items():
             with self.subTest(name):
                 r = next(r for r in registry['records'] if r['id'] == ids[name])
                 miners = geo.Geography(None, None, NET, One(r), None, Clock()).answer()['miners']
                 self.assertEqual(flags[ids[name]], expected, 'the holders index flags')
                 self.assertEqual((bool(miners['active']), bool(miners['inactive'])), expected, 'the miner map')
                 self.assertEqual((miners['active'], miners['inactive']), tuple(map(int, flags[ids[name]])))
+                self.assertEqual((miners['eligible'], bool(miners['sharedRecently'])), (miners['active'], shared), 'actively mining')
 
 
 if __name__ == '__main__':

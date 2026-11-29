@@ -604,6 +604,18 @@ class HolderRulesTests(unittest.TestCase):
         country = {'code': 'FR', 'miners': {'located': 1, 'active': 1, 'inactive': 0, 'connected': 0}, 'nodes': 1, 'blocks': 1,
                    'blocksSharePercentE10': '1', 'rewardsWei': None}
         self.assertIsNotNone(api.miner_geography(changed(countries=[country]), network))
+        # Stage 4 PR A2: the activity categories are accepted with or without (a gateway not yet updated), and only
+        # when consistent: eligible is active, sharedRecently at most active − inactive, both or neither.
+        self.assertEqual((good['miners']['eligible'], good['miners']['sharedRecently']), (good['miners']['active'], 1))
+        older = {k: v for k, v in good['miners'].items() if k not in ('eligible', 'sharedRecently')}
+        self.assertIsNotNone(api.miner_geography(changed(miners=older), network), 'an answer without them')
+        m = good['miners']
+        for miners in ({**older, 'eligible': m['active']}, {**older, 'sharedRecently': 0},
+                       {**m, 'eligible': m['active'] + 1}, {**m, 'sharedRecently': m['active'] - m['inactive'] + 1},
+                       {**m, 'sharedRecently': -1}, {**m, 'sharedRecently': True}, {**m, 'sharedRecently': '1'},
+                       {**m, 'sharedRecently': 1, 'online': 1}):
+            with self.subTest(miners=miners):
+                self.assertIsNone(api.miner_geography(changed(miners=miners), network))
         for value in (changed(observerAddress='203.0.113.9'), changed(nodes={**good['nodes'], 'ids': ['a' * 24]}),
                       changed(sources=[{'kind': 'observer', 'name': '203.0.113.9', 'fresh': True, 'reportedAt': 1}]),
                       changed(sources=[{'kind': 'peer', 'name': 'x', 'fresh': True, 'reportedAt': 1}]),
@@ -757,8 +769,9 @@ class HolderRouteTests(GatewayServerCase):
         data = answer['data']
         self.assertEqual((data['schema'], data['height'], data['blockHash'], data['database']),
                          ('pocol-miners-geography-v2', 16, F.HASH, None))
-        self.assertEqual(data['miners'], {'registered': 2, 'active': 1, 'inactive': 0, 'exited': 1, 'punished': 0,
-                                          'located': 0, 'unknown': 2, 'connected': 0, 'thetaInact': 360})
+        self.assertEqual(data['miners'], {'registered': 2, 'active': 1, 'inactive': 0, 'eligible': 1, 'sharedRecently': 1,
+                                          'exited': 1, 'punished': 0, 'located': 0, 'unknown': 2, 'connected': 0,
+                                          'thetaInact': 360})
         self.assertEqual(data['nodes'], {'observed': 3, 'located': 0, 'unlocated': 3})
         self.assertEqual(data['sources'][0]['kind'], 'observer')
         self.assertEqual((data['countries'], data['unknown']), ([], {'miners': 2, 'blocks': 16}))

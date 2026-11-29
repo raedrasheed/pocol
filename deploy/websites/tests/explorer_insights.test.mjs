@@ -227,7 +227,11 @@ function geoFixture() {
 
 test('the geography answer is validated: counts add up, shares are exact, nothing finer than a country', () => {
   const ok = M.validateGeography(geoFixture(), SHARED);
-  assert.equal(ok.countries[0].blocksShare, 750000000000n); assert.equal(ok.unknownActive, 1); assert.equal(ok.unknownInactive, 0);
+  assert.equal(ok.countries[0].blocksShare, 750000000000n); assert.equal(ok.unknownActive, 1);
+  // Stage 4 PR A2: a gateway without the activity categories leaves them null (the page then shows no activity figure).
+  assert.equal(ok.miners.eligible, null); assert.equal(ok.miners.sharedRecently, null);
+  const activity = geoFixture(); Object.assign(activity.miners, { eligible: 4, sharedRecently: 3 });
+  assert.deepEqual([M.validateGeography(activity, SHARED).miners.eligible, M.validateGeography(activity, SHARED).miners.sharedRecently], [4, 3]);
   const noDb = geoFixture(); noDb.database = null; assert.equal(M.validateGeography(noDb, SHARED).database, null);
   const broken = {
     'located + unknown': (d) => { d.miners.unknown = 2; }, 'inactive ≤ active': (d) => { d.miners.inactive = 5; }, 'nodes': (d) => { d.nodes.unlocated = 1; },
@@ -238,6 +242,10 @@ test('the geography answer is validated: counts add up, shares are exact, nothin
     'blocks without a located miner': (d) => { d.countries.push({ code: 'DE', miners: { located: 0, active: 0, inactive: 0, connected: 0 }, nodes: 0, blocks: 1, blocksSharePercentE10: '1157407407', rewardsWei: '0' }); d.unknown.blocks -= 1; },
     'rewards known for some only': (d) => { d.nodes = { observed: 6, located: 6, unlocated: 0 }; d.countries.push({ code: 'DE', miners: { located: 0, active: 0, inactive: 0, connected: 0 }, nodes: 1, blocks: 0, blocksSharePercentE10: '0', rewardsWei: null }); },
     'chain': (d) => { d.genesisHash = h64('d'); },
+    'eligible without sharedRecently': (d) => { d.miners.eligible = 4; }, 'sharedRecently without eligible': (d) => { d.miners.sharedRecently = 0; },
+    'eligible is not active': (d) => { Object.assign(d.miners, { eligible: 3, sharedRecently: 0 }); },
+    'sharedRecently above active − inactive': (d) => { Object.assign(d.miners, { eligible: 4, sharedRecently: 4 }); },
+    'sharedRecently not a count': (d) => { Object.assign(d.miners, { eligible: 4, sharedRecently: -1 }); },
   };
   for (const [what, change] of Object.entries(broken)) { const d = geoFixture(); change(d); assert.throws(() => M.validateGeography(d, SHARED), M.Invalid, what); }
   assert.throws(() => M.readShared(undefined), M.Invalid, 'without the bundle\'s identity nothing is checked');
@@ -256,15 +264,14 @@ test('the map: projection, zoom bounds, clustering at the current zoom, ring seg
   const world = M.cluster(pts, 1000 / 1100), zoomed = M.cluster(pts, 250 / 1100);
   assert.deepEqual(world.map((c) => c.members.map((m) => m.key)), [['US'], ['DE', 'FR']], 'close countries share a marker at the world view');
   assert.equal(zoomed.length, 3, 'and separate once zoomed in');
-  assert.deepEqual(M.ringSegments(3, 3, 1).map((s) => [s.kind, +s.from.toFixed(3), +s.length.toFixed(3)]), [['active', 0, 0.667], ['inactive', 0.667, 0.333]]);
-  assert.deepEqual(M.ringSegments(4, 2, 0).map((s) => s.kind), ['active', 'other']);
-  assert.deepEqual(M.ringSegments(0, 0, 0), []);
-  // The marker core follows the legend: blue only while a located miner is active and sharing (F2).
+  // Stage 4 PR A2: a country shows eligible and other located miners, never a mining activity (network-wide only).
+  assert.deepEqual(M.ringSegments(4, 3).map((s) => [s.kind, +s.from.toFixed(3), +s.length.toFixed(3)]), [['active', 0, 0.75], ['other', 0.75, 0.25]]);
+  assert.deepEqual(M.ringSegments(3, 3).map((s) => s.kind), ['active']);
+  assert.deepEqual(M.ringSegments(0, 0), []);
+  // The marker core follows the legend: blue while a located miner is eligible (F2).
   assert.equal(M.markerCore(null), '', 'the nodes layer is blue');
-  assert.equal(M.markerCore({ located: 3, active: 3, inactive: 1 }), '');
-  assert.equal(M.markerCore({ located: 2, active: 2, inactive: 2 }), 'is-inactive', 'every active one inactive: grey');
-  assert.equal(M.markerCore({ located: 1, active: 0, inactive: 0 }), 'is-other', 'located, none active: not the active blue');
-  assert.equal(M.markerCore({ located: 3, active: 1, inactive: 1 }), 'is-inactive');
+  assert.equal(M.markerCore({ located: 3, active: 1 }), '');
+  assert.equal(M.markerCore({ located: 1, active: 0 }), 'is-other', 'located, none eligible: not the eligible blue');
   assert.match(CSS, /\.pocol-marker-core\.is-other \{ fill: #fff; stroke: #c9d6e0; \}/);
   // Each doc comment sits directly above the function it describes.
   assert.match(SOURCE, /\/\*\* Ring segments [^/]*\*\/\nexport function ringSegments\(/, 'the ring segments comment is above ringSegments');
@@ -284,7 +291,11 @@ test('the language: stored choice first, else the browser\'s; every text in both
   const arabic = JSON.stringify(Object.values(M.TEXTS.ar).map((v) => (typeof v === 'function' ? v(1, 2, 3, 4) : v)));
   assert.doesNotMatch(arabic, /[٠-٩]/, 'Western digits only');
   // The stated limits (§7) are in both languages.
-  assert.equal(M.TEXTS.en.mapNotes.length, 4); assert.equal(M.TEXTS.en.notes.length, 5);
+  assert.equal(M.TEXTS.en.mapNotes.length, 5); assert.equal(M.TEXTS.en.notes.length, 5);
+  // Stage 4 PR A2: the activity labels name what they count; no "Active, sharing" figure remains.
+  for (const lang of ['en', 'ar']) assert.doesNotMatch(JSON.stringify(Object.values(M.TEXTS[lang]).map((v) => (typeof v === 'function' ? v(1, 2, 3) : v))), /Active, sharing|نشط ويشارك/, lang);
+  assert.equal(M.TEXTS.en.mMining, 'Actively mining (on-chain)'); assert.equal(M.TEXTS.ar.mMining, 'يعدّنون فعليًا (على السلسلة)');
+  assert.equal(M.TEXTS.en.mEligible, 'Eligible miners'); assert.equal(M.TEXTS.ar.mEligible, 'المعدّنون المؤهلون');
   // DB-IP's own link-back wording (verbatim in both languages), the CC BY 4.0 licence and the conversion notice (§3(a)).
   assert.equal(M.TEXTS.en.attribution.join(''), 'Map: Natural Earth · IP Geolocation by DB-IP, licensed under CC BY 4.0 and converted to PoCol’s internal format');
   assert.equal(M.TEXTS.ar.attribution.join(''), 'الخريطة: Natural Earth · IP Geolocation by DB-IP، مرخّصة بموجب CC BY 4.0 ومحوّلة إلى صيغة PoCol الداخلية');

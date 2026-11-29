@@ -116,6 +116,10 @@ GEOGRAPHY_V2_KEYS = frozenset({'schema', 'chainId', 'genesisHash', 'generatedAt'
                                'miners', 'nodes', 'sources', 'blocksWindow', 'countries', 'unknown'})
 MAP_MINER_KEYS = frozenset({'registered', 'active', 'inactive', 'exited', 'punished', 'located', 'unknown', 'connected',
                             'thetaInact'})
+# Stage 4 PR A2: the network-wide activity categories a gateway adds (eligible = active; sharedRecently = eligible with a
+# share credited within Theta_inact blocks). Accepted with or without them, so the explorer and the gateway can be
+# updated in either order.
+MAP_ACTIVITY_KEYS = frozenset({'eligible', 'sharedRecently'})
 COUNTRY_KEYS = frozenset({'code', 'miners', 'nodes', 'blocks', 'blocksSharePercentE10', 'rewardsWei'})
 
 
@@ -501,7 +505,11 @@ def miner_geography(value, network):
     if database is not None and (not _keys(database, ('provider', 'release', 'license'))
                                  or not all(isinstance(database[k], str) and len(database[k]) <= 64 for k in database)):
         return None
-    if not _keys(value['miners'], MAP_MINER_KEYS) or not all(_n(x) for x in value['miners'].values()):
+    miners = value['miners']
+    if not (_keys(miners, MAP_MINER_KEYS) or _keys(miners, MAP_MINER_KEYS | MAP_ACTIVITY_KEYS)) or not all(_n(x) for x in miners.values()):
+        return None
+    if 'eligible' in miners and (miners['eligible'] != miners['active'] or miners['inactive'] > miners['active']
+                                 or miners['sharedRecently'] > miners['active'] - miners['inactive']):
         return None
     if not _keys(value['nodes'], ('observed', 'located', 'unlocated')) or not all(_n(x) for x in value['nodes'].values()):
         return None
