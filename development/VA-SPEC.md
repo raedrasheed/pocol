@@ -971,12 +971,23 @@ functions port the reference checker check by check and reproduce every `expect`
 beacon, endpoint, URL and answer-filter vectors (`tests/presence_config.rs`). The owner tool `pocol-observer-config`
 and `pocol-sign --tip` are described in `development/public-network/KEYS.md`. Nothing calls the library from the node
 yet. These choices go beyond the text above:
-1. **Parser bound.** The strict parser refuses nesting deeper than 1,000 levels.
+1. **Parser bound.** The strict parser refuses nesting deeper than 1,000 levels. This bound is the library's own rule.
    - Most of a valid body nests at most 6 levels, but the signatures of a rotation statement that the walk does not
      reach have no shape rule (§8.5 step 6), so any bound can be observed.
-   - The reference checker (Python's `json`) itself fails with a recursion error just below 1,000 levels. With this
-     bound the library refuses only documents the reference cannot decide either, and agrees with it on every other
-     input.
+   - The reference checker has no explicit bound. Python's recursion limit stops it at a depth that depends on the
+     interpreter, measured as follows:
+
+     | Python | Body | Envelope |
+     |---|---|---|
+     | 3.11 | about 330 levels | about 990 levels |
+     | 3.12 and later | about 500 levels | no limit below 10,000 levels |
+
+   - Where the reference decides a document, the library gives the same code. Bodies nested between the reference's
+     limit and 1,000 levels are decided by the library alone. An envelope nested deeper than 1,000 levels is refused
+     with `envelope` by both.
+   - For review: the bound could be made normative in §8.3 and in the reference checker, with a vector. That would
+     change B1's merged files, so B2 leaves it to the owner.
+   - 1,000 levels need about 0.4 MB of stack in a release build and about 1.5 MB in a debug build.
    - Values the canonical form cannot hold are refused while parsing, with the code the reference checker gives them
      later: `null`, signs, fractions, exponents and integers above 2^53 − 1.
 2. **The state file** is `observers-state.json` in the engine home. It is canonical JSON with schema
@@ -986,28 +997,50 @@ yet. These choices go beyond the text above:
    - the revoked keys, each with its epoch and whether it was listed when revoked.
 
    How it is written:
-   - It is replaced atomically (temporary file, fsync, rename, then a best-effort directory fsync) before a change
-     takes effect. A write that fails before the rename leaves the file and the state in memory unchanged.
+   - It is replaced atomically (temporary file, fsync, rename, then a best-effort directory fsync on Unix) before a
+     change takes effect. A write that fails leaves the file and the state in memory unchanged.
+   - Durability is not guaranteed across a power loss on Windows, or where the directory fsync fails. There, a power
+     loss right after the rename can bring back the previous file: a lower sequence, or a revocation lost until its
+     notice arrives again.
+   - One process owns the file. Two states opened on one home overwrite each other's changes.
    - A fresh state, and a root epoch raised by a release, are written when the state is loaded. Going back to an older
-     binary therefore never brings back an older epoch's roots or adopted file.
+     binary therefore never brings back an older epoch's roots or adopted file. If that write fails, loading fails
+     with `store`.
+   - The compiled anchors must be values the file can hold: chain id and root epoch at most 2^53 − 1, a root epoch of
+     at least 1, and a valid root set. Anything else is refused with `compiled` before anything is written.
 
    What the reader refuses with `state`, leaving the file untouched and never resetting it:
    - a file over 16 MiB, not canonical, inconsistent or for another network;
    - a file whose adopted document no longer verifies under the stored root set.
-3. **A per-epoch bound** on the revoked keys: 4,096 per root epoch, listed and unlisted, in addition to §8.6's 1,024
-   unlisted ones. Only stolen roots can reach it, by adopting configurations that list fresh keys and revoking them.
+
+   Removing a refused file is not a repair. The fresh state that follows has forgotten every revocation, so every
+   sealed notice must then be imported again (`KEYS.md`).
+3. **A per-epoch bound** on the revoked keys: 4,096 per root epoch, listed and unlisted together. The unlisted ones
+   also stay within §8.6's 1,024. Only stolen roots can reach the bound, by adopting configurations that list fresh
+   keys and revoking them.
    - **Room is reserved** for every key the baseline lists:
-     - a configuration is adopted only if all its unrevoked keys still fit (`revoked-store-full`);
+     - a configuration is adopted only if all its unrevoked keys still fit (`revoked-store-full`); a configuration
+       whose keys are all revoked already needs no room;
      - an unlisted notice is accepted only if it leaves that room (`revoked-full`).
-     So a listed key always stays revocable, through every channel.
-   - **A release with a higher root epoch starts with an empty allowance.** Junk under a compromised epoch never
-     blocks the next epoch's configurations or notices.
-   - **The file as a whole** stays under 16 MiB, about 40 epochs filled to their bound. The writer refuses
-     (`revoked-store-full`) rather than write a file the reader would refuse, and the reader allows 128 keys beyond an
-     epoch's bound: the keys of a compiled default that a same-epoch release changed while nothing was adopted.
+     So a listed key stays revocable, through every channel, except in the two cases below.
+   - **A release with a higher root epoch starts with an empty allowance.** Junk under a compromised epoch does not
+     block the next epoch's configurations or notices, except at the file bound below.
+   - **Exception 1, the whole file.** The file stays under 16 MiB. That is about 40 separately compromised root
+     epochs, each filled to its bound, and each needing its own release. Past it the writer refuses every change that
+     grows the file with `revoked-store-full`, a listed revocation included, rather than write a file the reader would
+     refuse. Nothing is weakened silently. A remedy needs an owner decision and is not part of B2.
+   - **Exception 2, compiled defaults.** A compiled default is not adopted, so no room is reserved for it. While
+     nothing is adopted in an epoch, each same-epoch release that changes the default can bring up to 128 new listed
+     keys. A listed notice is accepted up to 128 keys beyond the epoch's bound, and the reader allows the same. Only
+     some 24 such releases in one epoch, without any adoption, could exhaust that slack.
    - No limit drops a revoked key or lets a configuration re-admit one.
 4. **"Listed" before any adoption** means the keys of the compiled default configuration of the current epoch, which
    is also the beacon's baseline. A compiled default must verify under the compiled roots, and its rotation, if any,
    must not lead away from them.
+   - A release of the same epoch after a rotation compiles the new roots and a default carrying the rotation. When
+     nothing is adopted, loading the state walks that rotation from the stored set (signatures checked, forward
+     only), stores the compiled set and writes it.
+   - The default serves as the baseline only while the stored set equals the compiled one. An adopted configuration
+     carries its own rotation, so the stored set is then left to it.
 5. **Beacon calldata gas** is 21,000 + 16 per non-zero byte + 4 per zero byte (Cancun), the exact gas of a call to
    the code-less beacon address.

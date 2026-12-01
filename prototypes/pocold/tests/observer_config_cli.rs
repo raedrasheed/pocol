@@ -4,7 +4,7 @@
 //! raw digests, existing outputs, wrong passphrases, foreign signers) and that no miner package ships it.
 use pocold::keyfile::backup;
 use pocold::node::presence::config;
-use pocold::node::presence::json::{self, cjson, hex};
+use pocold::node::presence::json::{self, cjson, hex, Json};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -381,6 +381,16 @@ fn pocol_sign_tip_and_data_file() {
     for (k, v) in [("--nonce", "three"), ("--nonce", "0x"), ("--gas", "46,552"), ("--count", "-1")] {
         refused(&run(sign, &[no_gas, &[k, v]].concat(), ""), &format!("{k}: a decimal or 0x-hexadecimal integer"));
     }
+    // A sign after 0x, and a valueless option (an unset shell variable) are refused, never read as a default.
+    refused(&run(sign, &[no_gas, &["--nonce", "0x+5"]].concat(), ""), "--nonce: a decimal or 0x-hexadecimal integer");
+    for k in ["--nonce", "--gas", "--count", "--tip"] {
+        refused(&run(sign, &[no_gas, &[k]].concat(), ""), &format!("{k} needs a value"));
+        refused(&run(sign, &[no_gas, &[k, "--max-fee", "1"]].concat(), ""), &format!("{k} needs a value"));
+    }
+    // A nonce range that would wrap past 2^64 - 1 is refused; the last valid nonce (2^64 - 2) is signed.
+    refused(&run(sign, &[no_gas, &["--nonce", "0xffffffffffffffff", "--count", "2"]].concat(), ""), "the last nonce would pass");
+    refused(&run(sign, &[no_gas, &["--nonce", "0xfffffffffffffffe", "--count", "2"]].concat(), ""), "the last nonce would pass");
+    assert_eq!(ok(&run(sign, &[no_gas, &["--nonce", "0xfffffffffffffffe"]].concat(), "")).lines().count(), 1);
     refused(&run(sign, &[&base[..], &["--max-fee", "500000000"]].concat(), ""), "the default tip of 1 gwei is above --max-fee");
 }
 
@@ -486,6 +496,59 @@ fn verify_follows_the_vectors_for_notices_and_beacon_configurations() {
     assert!(checked.0 >= 10 && checked.1 >= 15, "{checked:?}");
 }
 
+/// `body` with field `k` set to `v`, canonical.
+fn with_field(body: &[u8], k: &str, v: Json) -> Vec<u8> {
+    let Json::Obj(mut m) = json::parse(body).unwrap() else { panic!("object") };
+    m.insert(k.into(), v);
+    cjson(&Json::Obj(m)).unwrap()
+}
+
+fn key_named(doc: &Value, name: &str) -> (String, [u8; 32]) {
+    let k = doc["keys"].as_array().unwrap().iter().find(|k| s(k, "name") == name).unwrap();
+    (s(k, "address").to_string(), json::unhex_exact(s(k, "secret")).unwrap())
+}
+
+#[test]
+fn verify_checks_the_beacon_baseline_it_is_given() {
+    let doc = vectors();
+    let d = Dir::new("verify-baseline");
+    // The baseline carries a rotation (root-c out, root-d in) and is verified under the rotated set.
+    let e = named(&doc, "configs", "valid-rotation-walked");
+    let ctx = &e["context"];
+    let (body, _) = json::parse_envelope(s(e, "document").as_bytes()).unwrap();
+    let base = d.write("walked.baseline", s(e, "document").as_bytes());
+    let (a, b, dd) = (key_named(&doc, "root-a"), key_named(&doc, "root-b"), key_named(&doc, "root-d"));
+    let next = d.write("next.doc", &signed(&with_field(&body, "sequence", Json::Int(12)), config::TAG_CONFIG, &[a.1, b.1]));
+    let args = |doc_path: &str, baseline: &str, sequence: Option<&str>| {
+        let mut v: Vec<String> = ["verify", "--doc", doc_path, "--beacon-baseline", baseline, "--threshold", "2", "--now"].iter().map(|x| x.to_string()).collect();
+        v.push(ctx["wallClock"].to_string());
+        v.extend(["--chain-id".into(), ctx["chainId"].to_string(), "--genesis-hash".into(), s(ctx, "genesisHash").into(), "--root-epoch".into(), ctx["rootEpoch"].to_string()]);
+        for r in [&a.0, &b.0, &dd.0] {
+            v.extend(["--root".to_string(), r.clone()]);
+        }
+        if let Some(q) = sequence {
+            v.extend(["--sequence".to_string(), q.to_string()]);
+        }
+        v
+    };
+    let run = |v: Vec<String>| tool(&v.iter().map(String::as_str).collect::<Vec<_>>(), "");
+    assert!(ok(&run(args(&next, &base, Some("11")))).contains("passes the beacon's non-expansion rules"));
+    // The node skips a document at or below its stored sequence, so the tool needs that sequence.
+    refused(&run(args(&next, &base, None)), "--beacon-baseline needs --sequence");
+    refused(&run(args(&next, &base, Some("12"))), "refused: sequence-old");
+    // Baselines of another network or epoch, or signed by keys outside the set, are refused, not trusted.
+    let foreign = [
+        ("chain", with_field(&body, "chainId", Json::Int(ctx["chainId"].as_u64().unwrap() + 1)), vec![a.1, b.1]),
+        ("epoch", with_field(&body, "rootEpoch", Json::Int(ctx["rootEpoch"].as_u64().unwrap() + 1)), vec![a.1, b.1]),
+        ("outsiders", body.clone(), vec![key_named(&doc, "attacker").1, key_named(&doc, "root-x").1]),
+        ("one-root", body.clone(), vec![a.1]),
+    ];
+    for (name, fb, secrets) in foreign {
+        let fp = d.write(&format!("{name}.baseline"), &signed(&fb, config::TAG_CONFIG, &secrets));
+        refused(&run(args(&next, &fp, Some("11"))), "--beacon-baseline is not a configuration of this network and epoch");
+    }
+}
+
 #[test]
 fn combine_refuses_short_or_foreign_signature_sets() {
     let doc = vectors();
@@ -519,6 +582,14 @@ fn combine_refuses_short_or_foreign_signature_sets() {
     };
     refused(&combine(&["rot.1.sig"], "rot.short"), "of the old set's threshold 2 signed");
     refused(&combine(&["rot.1.sig", "rot.x.sig"], "rot.outsider"), "neither the old nor the new root set");
+    // One key that leaves (root-c) and one that joins (root-d): the new set's threshold, not the old one's.
+    let new_keys: Vec<&str> = stmt.get("statement").unwrap().get("newRoots").unwrap().get("keys").unwrap().arr().unwrap().iter().map(|k| k.str().unwrap()).collect();
+    let leaving = old.iter().find(|k| !new_keys.contains(&k.as_str())).unwrap();
+    let joining = *new_keys.iter().find(|k| !old.contains(&k.to_string())).unwrap();
+    sign(&st_body, &signer(leaving), &d.p("rot.c.sig"));
+    sign(&st_body, &signer(joining), &d.p("rot.d.sig"));
+    refused(&combine(&["rot.c.sig", "rot.d.sig"], "rot.cd"), "1 of the old set's threshold 2 signed");
+    assert!(!Path::new(&d.p("rot.cd")).exists());
     // A notice combined with a root set that is not the one it names.
     let n = named(&doc, "revocations", "valid");
     let (nbody, nsigs) = json::parse_envelope(s(n, "document").as_bytes()).unwrap();

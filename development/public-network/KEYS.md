@@ -278,6 +278,23 @@ Its safety rules:
   `notAfter` 180 days later, signed the same way. Raise `geoip.minRelease` at each renewal: revision 5 §2.6 makes it
   replace the old monthly DB-IP pin.
 
+### The release's compiled default (revision 4 §6.3)
+
+Every client release compiles three anchors: the root epoch, the root set, and a signed default configuration. Before
+a node adopts anything, the default is its list of observer keys and the beacon's baseline. Without one, the beacon
+adopts no configuration on a fresh install.
+
+- **Re-sign the default just before each release**, in the same way as above. Its `rotation` lists every statement
+  since the epoch's first compiled set, and its `roots` is the set the release compiles. The node refuses to start
+  the presence store (`roots-mismatch`) with a default whose rotation leads away from the compiled roots.
+- **Verify it** against the anchors the release compiles: `verify` with `--root-epoch`, `--root` and `--threshold`
+  of the release, and `--sequence 0`.
+- **After a rotation,** the release compiles the new set and a default carrying the rotation. On a node that has
+  adopted nothing, loading the state walks that rotation from the stored set and stores the new set. A node that has
+  adopted a configuration follows the rotation of the configurations it adopts.
+- **For a root-epoch release** (below), the default carries the new `rootEpoch`, no rotation, and the new root set,
+  and is signed by that set.
+
 ### Rotation, test, revocation and recovery of root keys (steps 7–10)
 
 - **Test, every 6 months.** On the offline device, run `pocol-sign --chain-id 1 --address --backup <copy>` for every
@@ -297,10 +314,18 @@ Its safety rules:
      itself is then signed by the new set.
   6. Re-sign every observer key's revocation notice under the new set (below).
 - **One root lost or exposed.** Rotate it out with the other two, and publish a dated notice.
-- **Two roots compromised or lost.** Ship a client release with a higher root epoch and a new root set. A higher
-  compiled epoch replaces the stored roots and resets the stored sequence to 0, so an attacker who pushed the
-  sequence to its maximum cannot freeze clients. The revoked set is kept. That release rests on the release signing
-  key and, for Android, the APK signing key.
+- **Two roots compromised or lost.** Ship a client release with a higher root epoch and a new root set.
+  1. Run the ceremony (steps 1–5) for three new roots, and record and publish them.
+  2. Sign, with the new set, a default configuration of the new epoch (above) and compile it into the release with
+     the new roots and epoch.
+  3. Re-sign every enrolled key's revocation notice under the new epoch and set (below).
+
+  A higher compiled epoch replaces the stored roots and resets the stored sequence to 0, so an attacker who pushed
+  the sequence to its maximum cannot freeze clients. The revoked set is kept. That release rests on the release
+  signing key and, for Android, the APK signing key.
+
+  Clients that have not installed it stay on the old epoch. They refuse every file of the new epoch, so when their
+  last file expires they show no presence until they install the release (revision 4 §6.4 step 10).
 
 ### Observer keys and sealed revocation notices (revision 5 §2.4)
 
@@ -344,18 +369,30 @@ Its safety rules:
 **The publisher account.**
 - It is a dedicated key, generated and backed up like any other key with `pocol-key generate` and `pocol-key
   export`. It is never a root, observer, miner or reward key.
-- It is funded once with about 0.1 PCOL. A document of 3–6 KB costs about 0.0001 PCOL at a base fee near the floor.
-  The faucet cannot send calldata, so it cannot be used.
+- It is funded once with about 0.5 PCOL. The pool admits a transaction only if the balance covers the gas limit at
+  `--max-fee` (its overdraft rule): the intrinsic gas that `beacon` prints, times `--max-fee`.
+  - A document of 3–6 KB costs about 0.0001 PCOL at a base fee near the floor.
+  - The largest document (64 KiB) needs about 1.07 million gas. At `pocol-sign`'s default `--max-fee` of 100 gwei,
+    the balance must cover about 0.107 PCOL for that one transaction, even though far less is charged.
+- The faucet cannot send calldata, so it cannot be used.
 - Its key grants nothing: authority comes only from the root signatures. Anyone holding a validly signed document
   may publish it from any account, so the owner never has to be online in an emergency.
 - Losing the publisher key costs only its balance.
 
 **The procedure.** This applies once B3 is released. Until then no node reads the beacon, and nothing is published.
 1. **Verify the document** against the published anchors with `pocol-observer-config verify`.
-   - For a notice, pass `--kind revocation`.
-   - For a configuration, also pass `--beacon-baseline <the signed configuration clients currently hold>`. The tool
-     refuses a baseline that is not signed by the given roots for this network and epoch. It then applies all ten
-     rules of VA-SPEC §8.7, and the beacon adopts the configuration only if it:
+   - For a notice, pass `--kind revocation`. A notice reaches every client that holds the set which signed it.
+   - For a configuration, also pass `--beacon-baseline <BASELINE> --sequence <SEQUENCE>`.
+     - Each node applies the rules against its own baseline: the configuration it adopted in this epoch, or else
+       its release's compiled default. Clients that missed an update still hold an older one.
+     - So run `verify` once for **every baseline still in circulation**: the compiled default of each supported
+       release of this epoch, with `--sequence 0`, and each published configuration that has not expired, with its
+       own sequence.
+     - A beacon configuration reaches only the clients whose baseline passes. The others need HTTPS, a check-in or
+       a manual import, or a notice if the aim is to stop a key.
+     - The tool refuses a baseline that is not signed by the given roots for this network and epoch, and refuses
+       `--beacon-baseline` without `--sequence`, because the node skips a document at or below its stored sequence.
+   - It then applies all ten rules of VA-SPEC §8.7, and the beacon adopts the configuration only if it:
      - carries no new rotation and keeps the root set;
      - lists only keys the baseline lists under the same observer id;
      - keeps revoked every entry the baseline marks revoked;
@@ -375,8 +412,8 @@ Its safety rules:
    the code-less beacon address uses: 21,000 + 16 per non-zero byte + 4 per zero byte).
 3. **Sign the transaction** on the publisher's device. Value is 0. The nonce comes from `eth_getTransactionCount` of
    the publisher address on the operator's own node. `pocol-sign` takes `--nonce`, `--gas` and `--count` in decimal or
-   `0x` hexadecimal, as that call answers, and refuses anything else. Every option is checked before the passphrase is
-   asked for.
+   `0x` hexadecimal, as that call answers, and refuses anything else, including an option given without a value (an
+   unset shell variable). Every option is checked before the passphrase is asked for.
    ```sh
    pocol-sign --chain-id <MAINNET_CHAIN_ID> --backup publisher.pocol-backup \
      --to <BEACON_ADDRESS> --data-file calldata.hex --gas <INTRINSIC_GAS> \
@@ -385,8 +422,8 @@ Its safety rules:
    - The tip defaults to 1 gwei. For an emergency notice in a full pool, raise it: the node's pool evicts its
      lowest-priority transaction for a new one of strictly higher priority (the exact rules are in `node.rs`,
      `admit_tx`).
-   - The publisher's balance must cover the gas limit at `--max-fee` (the pool's overdraft rule). Keep a margin above
-     the 0.1 PCOL estimate for emergency fees and the largest documents.
+   - The publisher's balance must cover `--gas` × `--max-fee` (the pool's overdraft rule). Check this before
+     signing: the largest document at the default `--max-fee` needs about 0.107 PCOL.
    - The tip can never exceed `--max-fee`.
    - `--data-file` takes the hex from a file, because a 64 KiB document is longer than one command-line argument may
      be.

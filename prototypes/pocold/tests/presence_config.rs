@@ -666,9 +666,14 @@ fn before_any_adoption_the_compiled_default_lists_the_keys_and_is_the_beacon_bas
     assert_eq!(st.listed_keys(), f.observer_keys().into_iter().collect());
     let names = f.signer_names();
     let junk: Vec<_> = (0..REVOKED_UNLISTED_MAX as u64).map(|i| (junk_key(i), 1, false)).collect();
-    crafted_state(&f, &home, 1, &f.roots, None, &junk);
-    let mut st_full = State::load(&home.0, &compiled).unwrap();
-    st_full.accept_revocation(&f.notice(1, &f.roots, f.observer_keys()[0], &names), f.now(), 0).unwrap();
+    // On another home (one process owns a state file): with the unlisted allowance full and nothing adopted, a key
+    // the default lists is still revocable, and the revocation persists.
+    let home_full = Home::new("default-full");
+    crafted_state(&f, &home_full, 1, &f.roots, None, &junk);
+    let mut st_full = State::load(&home_full.0, &compiled).unwrap();
+    assert!(st_full.accept_revocation(&f.notice(1, &f.roots, f.observer_keys()[0], &names), f.now(), 0).unwrap().listed);
+    let reloaded = State::load(&home_full.0, &compiled).unwrap();
+    assert!(reloaded.is_revoked(&f.observer_keys()[0]) && reloaded.unlisted_in_epoch() == REVOKED_UNLISTED_MAX);
     // The beacon adopts a configuration that only narrows the default (here: a later sequence, nothing added).
     let beacon = config::beacon_address();
     let v = st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_CONFIG, &f.config(11)), f.now(), 0).unwrap();
@@ -810,6 +815,19 @@ fn the_written_state_always_loads_at_the_per_epoch_bound() {
     let st = State::load(&home.0, &c2).unwrap();
     assert!(st.revoked_in_epoch() > EPOCH_REVOKED_MAX && st.revoked_in_epoch() <= EPOCH_REVOKED_MAX + MAX_LISTED_KEYS);
     assert!(new_keys.iter().all(|k| st.is_revoked(k)));
+    // Above the bound a configuration whose keys are all revoked already needs no room and is adopted; one listing a
+    // key not revoked yet is refused.
+    let mut st = st;
+    let narrowed = f.config_with(None, |b| {
+        set(b, "sequence", Json::Int(7));
+        fresh_keys(b, 1 << 44);
+    });
+    assert_eq!(st.accept_config(&narrowed, Channel::Https, f.now(), 0).unwrap().config.sequence, 7);
+    let fresh = f.config_with(None, |b| {
+        set(b, "sequence", Json::Int(8));
+        fresh_keys(b, 1 << 45);
+    });
+    assert_eq!(code(st.accept_config(&fresh, Channel::Https, f.now(), 0)), "revoked-store-full");
     // At the reader's bound the writer refuses rather than write a file the reader would refuse.
     let full = rows(0, EPOCH_REVOKED_MAX + MAX_LISTED_KEYS, 1, true);
     crafted_state(&f, &home, 1, &f.roots, None, &full);
@@ -966,7 +984,7 @@ fn a_two_step_rotation_is_walked_again_from_the_stored_middle_set_after_a_restar
     let mut fresh = State::load(&home2.0, &e1).unwrap();
     fresh.accept_config(&second, Channel::Https, f.now(), 0).unwrap();
     assert_eq!(fresh.roots(), &r2);
-    // The retired roots sign nothing any more, and the beacon cannot carry a rotation.
+    // The retired roots sign nothing any more.
     let by_old = f.config_with(Some(&[names[0], names[1]]), |b| set(b, "sequence", Json::Int(13)));
     assert_eq!(code(st.accept_config(&by_old, Channel::Https, f.now(), 0)), "roots-mismatch");
 }
@@ -1009,6 +1027,146 @@ fn a_release_recovers_from_roots_rotated_to_an_attackers_keys() {
         set(b, "roots", roots2.to_json());
     });
     st2.accept_config(&honest, Channel::Https, f.now(), 0).unwrap();
+}
+
+#[test]
+fn a_same_epoch_release_after_a_rotation_moves_the_stored_roots_so_the_beacon_works() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let mut keys: Vec<_> = f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect();
+    keys.sort();
+    let r1 = Roots { keys, threshold: 2 };
+    let s1 = rotation(&f, 1, &f.roots, &r1, &[names[0], names[1]]);
+    let on_r1 = |sequence: u64| {
+        f.config_with(Some(&[names[0], "root-x"]), |b| {
+            set(b, "sequence", Json::Int(sequence));
+            set(b, "roots", r1.to_json());
+            set(b, "rotation", Json::Arr(vec![s1.clone()]));
+        })
+    };
+    // Installed from the earlier release (roots R0, nothing adopted); the next release of epoch 1 compiles R1 and a
+    // default carrying the rotation.
+    let home = Home::new("same-epoch-rotation");
+    drop(State::load(&home.0, &f.compiled(1, None)).unwrap());
+    let c1 = Compiled::new(f.chain(), f.genesis(), 1, r1.clone(), Some(&on_r1(5))).unwrap();
+    let mut st = State::load(&home.0, &c1).unwrap();
+    assert_eq!(st.roots(), &r1, "the stored set follows the default's rotation");
+    assert_eq!(State::load(&home.0, &f.compiled(1, None)).unwrap().roots(), &r1, "and it was written");
+    let beacon = config::beacon_address();
+    let v = st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_CONFIG, &on_r1(11)), f.now(), 0).unwrap();
+    assert!(matches!(v, BeaconVerdict::Config(ref a) if a.config.sequence == 11), "{v:?}");
+    // A stored set the default's rotation does not start from (here: rotated by stolen roots) stays, and the default
+    // is no baseline on it.
+    let evil = f.keys.roots(&["attacker", "beacon-new", "root-d"], 2);
+    let home2 = Home::new("same-epoch-foreign");
+    crafted_state(&f, &home2, 1, &evil, None, &[]);
+    let mut st2 = State::load(&home2.0, &c1).unwrap();
+    assert_eq!((st2.roots(), st2.baseline().is_none()), (&evil, true));
+    let v2 = st2.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_CONFIG, &on_r1(11)), f.now(), 0);
+    assert!(!matches!(v2, Ok(BeaconVerdict::Config(_))), "{v2:?}");
+    assert_eq!(State::load(&home2.0, &c1).unwrap().roots(), &evil);
+    // An adopted configuration carries its own rotation: the stored set is left to it.
+    let home3 = Home::new("same-epoch-adopted");
+    let mut st3 = State::load(&home3.0, &f.compiled(1, None)).unwrap();
+    st3.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    let st3 = State::load(&home3.0, &c1).unwrap();
+    assert_eq!((st3.roots(), st3.sequence()), (&f.roots, 11));
+}
+
+#[test]
+fn compiled_anchors_the_state_file_could_not_hold_are_refused() {
+    let f = Fixture::new();
+    let one = Roots { keys: vec![f.roots.keys[0]], threshold: 1 };
+    let low = Roots { keys: f.roots.keys.clone(), threshold: 1 };
+    let mut unsorted = f.roots.clone();
+    unsorted.keys.reverse();
+    for roots in [one, low, unsorted] {
+        assert_eq!(Compiled::new(f.chain(), f.genesis(), 1, roots, None).unwrap_err().code, "compiled");
+    }
+    for (chain, epoch) in [(f.chain(), 0), (f.chain(), json::MAX_JSON_INT + 1), (json::MAX_JSON_INT + 1, 1)] {
+        assert_eq!(Compiled::new(chain, f.genesis(), epoch, f.roots.clone(), None).unwrap_err().code, "compiled");
+    }
+}
+
+#[test]
+fn a_failed_write_at_load_leaves_the_stored_epoch_and_reports_store() {
+    let f = Fixture::new();
+    let home = Home::new("load-write");
+    let e1 = f.compiled(1, None);
+    let mut st = State::load(&home.0, &e1).unwrap();
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    let before = std::fs::read(home.state()).unwrap();
+    // The temporary file's name is taken by a directory: the epoch raise cannot be written.
+    let tmp = home.state().with_extension("json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
+    let e2 = Compiled::new(f.chain(), f.genesis(), 2, roots2, None).unwrap();
+    assert_eq!(code(State::load(&home.0, &e2)), "store");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    std::fs::remove_dir(&tmp).unwrap();
+    assert_eq!(State::load(&home.0, &e2).unwrap().root_epoch(), 2);
+    // A fresh state that cannot be written (the home is missing) is not handed out either.
+    assert_eq!(code(State::load(&home.0.join("missing"), &e1)), "store");
+}
+
+#[test]
+fn the_beacon_adopts_at_the_per_epoch_bound_only_with_room_for_its_keys() {
+    let f = Fixture::new();
+    let r = f.observer_keys().len();
+    let beacon = config::beacon_address();
+    let narrowing = config::beacon_calldata(config::KIND_CONFIG, &f.config(12));
+    // count + reserve = 4,096: adopted.
+    let home = Home::new("beacon-bound");
+    crafted_state(&f, &home, 1, &f.roots, Some((&f.config(11), 11)), &rows(0, EPOCH_REVOKED_MAX - r, 1, true));
+    let mut st = State::load(&home.0, &f.compiled(1, None)).unwrap();
+    assert!(matches!(st.accept_beacon(&beacon, &narrowing, f.now(), 0).unwrap(), BeaconVerdict::Config(_)));
+    // One more revoked key (a state the reader accepts): refused, not trimmed, and nothing is written.
+    let home2 = Home::new("beacon-bound-over");
+    crafted_state(&f, &home2, 1, &f.roots, Some((&f.config(11), 11)), &rows(0, EPOCH_REVOKED_MAX - r + 1, 1, true));
+    let mut st2 = State::load(&home2.0, &f.compiled(1, None)).unwrap();
+    let before = std::fs::read(home2.state()).unwrap();
+    assert_eq!(code(st2.accept_beacon(&beacon, &narrowing, f.now(), 0)), "revoked-store-full");
+    assert_eq!(std::fs::read(home2.state()).unwrap(), before);
+}
+
+#[test]
+fn at_the_whole_file_bound_every_growing_change_is_refused_and_nothing_is_written() {
+    let f = Fixture::new();
+    let home = Home::new("file-bound");
+    let names = f.signer_names();
+    let epoch = 60;
+    let adopted = f.config_with(None, |b| {
+        set(b, "rootEpoch", Json::Int(epoch));
+        set(b, "sequence", Json::Int(11));
+    });
+    // Rows of earlier epochs, each epoch filled to the reader's bound, until one more row would pass 16 MiB.
+    crafted_state(&f, &home, epoch, &f.roots, Some((&adopted, 11)), &[]);
+    let mut size = std::fs::metadata(home.state()).unwrap().len() as usize;
+    let mut junk = Vec::new();
+    let row = |i: u64, e: u64| format!("{{\"epoch\":{e},\"key\":\"{}\",\"listed\":true}}", hex(&junk_key(i))).len();
+    'fill: for e in 1..epoch {
+        for _ in 0..EPOCH_REVOKED_MAX + MAX_LISTED_KEYS {
+            let add = row(junk.len() as u64, e) + usize::from(!junk.is_empty());
+            if size + add > MAX_STATE_BYTES {
+                break 'fill;
+            }
+            size += add;
+            junk.push((junk_key(junk.len() as u64), e, true));
+        }
+    }
+    crafted_state(&f, &home, epoch, &f.roots, Some((&adopted, 11)), &junk);
+    assert_eq!(std::fs::metadata(home.state()).unwrap().len() as usize, size);
+    let compiled = Compiled::new(f.chain(), f.genesis(), epoch, f.roots.clone(), None).unwrap();
+    let mut st = State::load(&home.0, &compiled).unwrap();
+    let before = std::fs::read(home.state()).unwrap();
+    // An unlisted and a listed notice of the current epoch (whose own count is 0): refused at the file bound.
+    let unlisted = f.notice(epoch, &f.roots, junk_key(1 << 50), &names);
+    let listed = f.notice(epoch, &f.roots, f.observer_keys()[0], &names);
+    assert_eq!(code(st.accept_revocation(&unlisted, f.now(), 0)), "revoked-store-full");
+    assert_eq!(code(st.accept_revocation(&listed, f.now(), 0)), "revoked-store-full");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    assert!(!st.is_revoked(&f.observer_keys()[0]));
 }
 
 #[test]

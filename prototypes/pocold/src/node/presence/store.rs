@@ -1,13 +1,18 @@
 //! The adopted observer-configuration state (VA-SPEC §8.5, §8.6; revision 5 §2.4): the root epoch, the root set
 //! reached by rotation, the highest adopted sequence, the adopted signed document and the revoked set, kept together
-//! in one file of the engine home and replaced atomically (temporary file, fsync, rename, directory fsync).
+//! in one file of the engine home and replaced atomically (temporary file, fsync, rename, then a best-effort
+//! directory fsync on Unix). One process owns the file: two `State`s on one home overwrite each other's changes.
 //!
 //! - **Anti-rollback.** A configuration is adopted only with a higher sequence than the stored one, and only after
-//!   the new state is durable; `now = max(wall clock, synced head time)`. A release with a higher compiled root epoch
+//!   the new state is written; `now = max(wall clock, synced head time)`. The write survives a power loss when the
+//!   directory fsync succeeds; where it fails, and on Windows, which has none, a power loss right after the rename
+//!   can bring back the previous file (a lower sequence, or a revocation lost until its notice comes again). A release with a higher compiled root epoch
 //!   replaces the roots and resets the sequence to 0 (an attacker who pushed the sequence to its maximum cannot
 //!   freeze clients) and keeps the revoked set. That raise is written at once, so going back to an older binary
 //!   never brings back the old epoch's roots or adopted file; a binary with a lower compiled epoch keeps the stored
-//!   state.
+//!   state. A release of the same epoch whose compiled default carries a rotation from the stored root set to the
+//!   compiled one moves the stored set forward too (only while nothing is adopted; an adopted configuration carries
+//!   its own rotation), so the default can serve as the beacon's baseline.
 //! - **Revocation is permanent.** A verified notice adds its key with the epoch it was revoked under; nothing removes
 //!   it. Unlisted keys are bounded per root epoch ([`REVOKED_UNLISTED_MAX`]). A notice for a key the adopted
 //!   configuration (or, before any adoption, the compiled default) lists is accepted.
@@ -15,13 +20,16 @@
 //!   ([`EPOCH_REVOKED_MAX`]), a limit that only stolen roots can reach (by adopting configurations that list fresh
 //!   keys and revoking them). Room is reserved for every key the baseline lists: a configuration is adopted only if
 //!   all its unrevoked keys still fit (`revoked-store-full`), and an unlisted notice only if it leaves that room
-//!   (`revoked-full`). So a listed key always stays revocable, and a release with a higher root epoch starts with an
-//!   empty allowance: junk under a compromised epoch never blocks the next one. No limit drops a revoked key or lets
-//!   a configuration re-admit one. The file as a whole is bounded by [`MAX_STATE_BYTES`] (about 40 root epochs filled
-//!   to their bound); the writer never writes a file the reader would refuse.
+//!   (`revoked-full`). So a listed key stays revocable, and a release with a higher root epoch starts with an empty
+//!   allowance: junk under a compromised epoch does not block the next one. No limit drops a revoked key or lets a
+//!   configuration re-admit one. Two exceptions, both refused with `revoked-store-full` rather than weakened: the
+//!   file as a whole is bounded by [`MAX_STATE_BYTES`], which about 40 separately compromised root epochs, each
+//!   filled to its bound, would reach (every change that grows the file is then refused, a listed revocation
+//!   included); and the compiled-default path below. The writer never writes a file the reader would refuse.
 //! - **Fail-safe reader.** A state file that is oversized, not canonical, inconsistent, for another network, or whose
 //!   adopted document no longer verifies under the stored root set is refused with code `state`, never reset or
-//!   repaired: presence stays off until the owner restores or removes it.
+//!   repaired: presence stays off until the owner restores a good copy. Removing the file is not a repair: the fresh
+//!   state it leads to has forgotten every revocation, so every sealed notice must then be imported again.
 use super::config::{
     self, beacon_verdict, verify_config, verify_revocation, Accepted, BeaconVerdict, Channel, Config, Context,
     Revocation, Roots, REVOKED_UNLISTED_MAX,
@@ -37,9 +45,11 @@ pub const STATE_FILE: &str = "observers-state.json";
 pub const SCHEMA_STATE: &str = "pocol-presence-state-v1";
 /// At most 64 observers of at most 2 keys.
 pub const MAX_LISTED_KEYS: usize = 2 * config::MAX_OBSERVERS;
-/// Keys revoked under one root epoch, listed and unlisted (the unlisted ones are also bounded by
-/// [`REVOKED_UNLISTED_MAX`]). The reader accepts [`MAX_LISTED_KEYS`] more per epoch: the keys of a compiled default
-/// that changed without an adoption (another release of the same epoch).
+/// Keys revoked under one root epoch, listed and unlisted together (the unlisted ones also stay within
+/// [`REVOKED_UNLISTED_MAX`]). Adoption reserves room for the keys it lists, but a compiled default is not adopted:
+/// while nothing is adopted, each same-epoch release that changes the default can bring up to [`MAX_LISTED_KEYS`]
+/// new listed keys. A listed notice is therefore accepted up to [`MAX_LISTED_KEYS`] above this bound (the reader
+/// accepts the same), which only some 24 such releases in one epoch without any adoption could exhaust.
 pub const EPOCH_REVOKED_MAX: usize = 4 * REVOKED_UNLISTED_MAX;
 /// One revoked entry is at most 93 bytes in the file, so an epoch filled to its bound takes under 0.4 MB; the adopted
 /// document at most 2 + 2 × 65,536 hex characters.
@@ -58,8 +68,15 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// The compiled anchors; a default document must verify under them (as at its own issue time).
+    /// The compiled anchors (code `compiled` unless the state file could hold them); a default document must verify
+    /// under them (as at its own issue time).
     pub fn new(chain_id: u64, genesis_hash: [u8; 32], root_epoch: u64, roots: Roots, default_doc: Option<&[u8]>) -> Result<Self, Refused> {
+        if chain_id > json::MAX_JSON_INT || !(1..=json::MAX_JSON_INT).contains(&root_epoch) {
+            return Err(Refused::with("compiled", "chain id or root epoch out of range"));
+        }
+        if Roots::from_json(&roots.to_json()).as_ref() != Some(&roots) {
+            return Err(Refused::with("compiled", "the root set is not a valid set (2 to 7 sorted keys, threshold 2 or more)"));
+        }
         let default = match default_doc {
             None => None,
             Some(doc) => {
@@ -98,7 +115,7 @@ pub struct RevokedKey {
     pub listed: bool,
 }
 
-/// The adopted state. Every change is written durably before it takes effect in memory.
+/// The adopted state. Every change is written (see the module doc on durability) before it takes effect in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     path: PathBuf,
@@ -149,8 +166,33 @@ impl State {
             s.sequence = 0;
             s.adopted = None;
             s.write()?;
+        } else if compiled.root_epoch == s.root_epoch && s.adopted.is_none() && s.roots != compiled.roots {
+            // A release of the same epoch after a rotation: when its default's statements lead from the stored set to
+            // the compiled one (signatures checked here, walked forward only), the stored set moves with it.
+            if let Some(d) = &compiled.default {
+                let empty = BTreeSet::new();
+                let ctx = Context {
+                    chain_id: s.chain_id,
+                    genesis_hash: s.genesis_hash,
+                    root_epoch: s.root_epoch,
+                    roots: &s.roots,
+                    stored_sequence: 0,
+                    wall_clock: d.issued_at,
+                    head_time: 0,
+                    revoked: &empty,
+                    channel: Channel::Import,
+                    baseline: None,
+                    listed: &empty,
+                    unlisted_in_epoch: 0,
+                };
+                if matches!(config::walk_rotation(&d.rotation, &s.roots, &ctx), Ok(r) if r == compiled.roots) {
+                    s.roots = compiled.roots.clone();
+                    s.write()?;
+                }
+            }
         }
-        s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
+        // The default is the baseline only on the stored root set (it always ends at the compiled one).
+        s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch && d.roots == s.roots);
         Ok(s)
     }
 
@@ -271,8 +313,8 @@ impl State {
         write_atomic(&self.path, &bytes).map_err(|e| Refused::with("store", format!("{}: {e}", self.path.display())))
     }
 
-    /// Writes `next` durably, then makes it the state; when the write fails the state in memory is unchanged, and so
-    /// is the file unless the rename had already happened.
+    /// Writes `next`, then makes it the state; when the write fails both the state in memory and the file are
+    /// unchanged (the rename is the last step that can fail).
     fn commit(&mut self, next: State) -> Result<(), Refused> {
         next.write()?;
         *self = next;
@@ -329,8 +371,10 @@ impl State {
     }
 
     fn adopt(&mut self, doc: &[u8], a: Accepted) -> Result<Accepted, Refused> {
-        // Room to revoke every key it lists, under this epoch's bound.
-        if self.revoked_in_epoch() + self.reserve(&a.config.listed_keys()) > EPOCH_REVOKED_MAX {
+        // Room to revoke every key it lists, under this epoch's bound (a configuration whose keys are all revoked
+        // already needs none).
+        let reserve = self.reserve(&a.config.listed_keys());
+        if reserve > 0 && self.revoked_in_epoch() + reserve > EPOCH_REVOKED_MAX {
             return Err(Refused::with(
                 "revoked-store-full",
                 "the revoked keys of this root epoch leave no room to revoke every key this configuration lists",

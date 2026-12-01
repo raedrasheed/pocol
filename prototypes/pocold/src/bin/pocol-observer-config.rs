@@ -28,7 +28,8 @@ const USAGE: &str = "usage: pocol-observer-config COMMAND [OPTIONS]
                                                      the old set, as --old-root/--old-threshold)
   verify        --doc DOC --chain-id N --genesis-hash 0x.. --root-epoch E --root ADDR... --threshold N
                 [--sequence S] [--now UNIX] [--head-time UNIX] [--revoked ADDR...] [--kind config|revocation]
-                [--beacon-baseline DOC]              (the signed configuration clients hold: the beacon's rules)
+                [--beacon-baseline DOC]              (the signed configuration clients hold: the beacon's rules;
+                                                     needs --sequence; run once per baseline in circulation)
   revoke-notice --chain-id N --genesis-hash 0x.. --root-epoch E --root ADDR... --threshold N --key ADDR --out BODY
   beacon        --doc DOC --out CALLDATA             the chain beacon transaction's address, calldata and gas";
 
@@ -503,6 +504,12 @@ fn verify(o: &Opts) -> Result<(), String> {
             Some(c)
         }
     };
+    if baseline.is_some() && o.opt("--sequence")?.is_none() {
+        // The node skips a document at or below its stored sequence, so a pass without it would mislead.
+        return Err("--beacon-baseline needs --sequence: the sequence clients have adopted (the baseline's own when they \
+                    adopted it, 0 when they hold only the compiled default)"
+            .into());
+    }
     let empty = BTreeSet::new();
     let ctx = Context {
         chain_id,

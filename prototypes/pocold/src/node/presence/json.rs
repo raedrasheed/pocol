@@ -5,7 +5,7 @@
 //! it. It refuses non-ASCII bytes, duplicate keys (after unescaping), numbers with a sign, fraction or exponent,
 //! integers above 2^53 − 1 and `null`: values the canonical form cannot hold, so refusing them while parsing gives the
 //! code the reference checker gives them later (its callers map both to one code). It also refuses nesting deeper than
-//! [`MAX_DEPTH`], where the reference checker itself fails. Strings are kept unescaped; a lone surrogate escape becomes
+//! [`MAX_DEPTH`], the library's own bound (see there). Strings are kept unescaped; a lone surrogate escape becomes
 //! U+FFFD, which no check accepts either (every accepted string is printable ASCII).
 use super::Refused;
 use std::collections::BTreeMap;
@@ -16,9 +16,12 @@ pub const MAX_JSON_INT: u64 = (1 << 53) - 1;
 pub const MAX_DOCUMENT: usize = 65_536;
 /// Nesting bound of the parser. A valid body nests 6 levels where it is constrained (a rotation statement's root keys),
 /// but the signature list of a rotation statement that the walk does not reach is not constrained (§8.5 step 6), so
-/// any bound is observable. The reference checker (Python's `json`) stops with a recursion error a little below 1,000
-/// levels, so with this bound the parser refuses only documents the reference cannot decide either, and agrees with
-/// it on every other input. 1,000 levels need about 0.2 MB of stack (`deep_documents_fit_a_small_stack`).
+/// any bound is observable. The reference checker has no explicit bound: Python's recursion limit stops it, at a depth
+/// that depends on the interpreter (a body: about 330 levels on Python 3.11, about 500 on 3.12 and later; an
+/// envelope: about 990 on 3.11, none below 10,000 on 3.12 and later). Where the reference decides a document the
+/// library gives the same code: it decides alone the bodies nested between the reference's limit and 1,000 levels,
+/// and refuses an envelope nested deeper than 1,000 levels with `envelope`, as the reference does. 1,000 levels need
+/// about 0.4 MB of stack in a release build and about 1.5 MB in a debug build (`deep_documents_fit_a_small_stack`).
 pub const MAX_DEPTH: usize = 1000;
 
 /// A parsed value. Objects keep their keys sorted by byte value, which is the canonical order.
@@ -473,7 +476,9 @@ mod tests {
     /// thread stack (a presence worker may run on a small one).
     #[test]
     fn deep_documents_fit_a_small_stack() {
-        let t = std::thread::Builder::new().stack_size(512 << 10).spawn(|| {
+        // The release figure is what the node runs; a debug build needs about three times as much.
+        let stack = if cfg!(debug_assertions) { 4 << 20 } else { 512 << 10 };
+        let t = std::thread::Builder::new().stack_size(stack).spawn(|| {
             let raw = [b"{\"a\":".repeat(MAX_DEPTH - 1), b"[]".to_vec(), b"}".repeat(MAX_DEPTH - 1)].concat();
             let v = parse(&raw).unwrap();
             assert_eq!(cjson(&v).unwrap(), raw);
