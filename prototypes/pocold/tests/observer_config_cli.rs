@@ -400,6 +400,9 @@ fn pocol_sign_tip_and_data_file() {
     refused(&run(sign, &[&base[..], &["--tip", "5", "--tip", "7"]].concat(), ""), "--tip is given more than once");
     refused(&run(sign, &[no_gas, &["--nonce", "1", "--nonce", "2"]].concat(), ""), "--nonce is given more than once");
     refused(&run(sign, &[no_gas, &["--count", "0"]].concat(), ""), "--count is at least 1");
+    // The key options follow the same rules before keyfile::signer reads them.
+    refused(&run(sign, &["--chain-id", "1", "--account", "", "--to", "0x30a63fc1602f32c7f3400d4caa327e03c35cf219"], ""), "--account needs a value");
+    refused(&run(sign, &["--chain-id", "1", "--account", "publisher", "--address", "--address"], ""), "--address is given more than once");
     // --value and --max-fee in hexadecimal sign the same transaction as in decimal.
     let dec = ok(&run(sign, &[no_gas, &["--value", "4096", "--max-fee", "2000000000"]].concat(), ""));
     assert_eq!(dec, ok(&run(sign, &[no_gas, &["--value", "0x1000", "--max-fee", "0x77359400"]].concat(), "")));

@@ -12,10 +12,11 @@
 //!   never brings back the old epoch's roots or adopted file; a binary with a lower compiled epoch keeps the stored
 //!   state. A release of the same epoch whose compiled default carries a rotation from the stored root set to the
 //!   compiled one moves the stored set along it (only while nothing is adopted; an adopted configuration carries
-//!   its own rotation), so the default can serve as the beacon's baseline. The state records how many statements of
-//!   the epoch's chain lie behind the stored set (`rotationIndex`), and that walk only starts at or after it: a
-//!   chain may return to an earlier set (VA-SPEC §8.5 allows it), and an older release run after such a return must
-//!   not walk the stored set back onto a retired one.
+//!   its own rotation), so the default can serve as the beacon's baseline. The state records the stored set's
+//!   position in the epoch's chain (`rotationIndex`, the length of the longest chain known to end at it; it only
+//!   grows). A chain may return to an earlier set (VA-SPEC §8.5 allows it), so that walk, and any adopted
+//!   configuration that moves the stored set (`rotation-back` otherwise), must start at or after it: neither an older
+//!   release nor a chain cut short before a return walks the stored set back onto a retired one.
 //! - **Revocation is permanent.** A verified notice adds its key with the epoch it was revoked under; nothing removes
 //!   it. Unlisted keys are bounded per root epoch ([`REVOKED_UNLISTED_MAX`]). A notice for a key the adopted
 //!   configuration (or, before any adoption, the compiled default of the epoch) lists is accepted. The default's keys
@@ -61,8 +62,8 @@ pub const EPOCH_REVOKED_MAX: usize = 4 * REVOKED_UNLISTED_MAX;
 /// One revoked entry is at most 93 bytes in the file, so an epoch filled to its bound takes under 0.4 MB; the adopted
 /// document at most 2 + 2 × 65,536 hex characters.
 pub const MAX_STATE_BYTES: usize = 16 << 20;
-/// Extra room for the rewrites at load, which only change the root set, the epoch and the sequence and drop nothing
-/// but the adopted document: a root set is at most about 350 bytes.
+/// Extra room for the rewrites at load, which only change the root set, the epoch, `rotationIndex` and the sequence and
+/// drop nothing but the adopted document: a root set is at most about 350 bytes.
 pub const LOAD_SLACK: usize = 4096;
 const STATE_KEYS: [&str; 9] =
     ["adopted", "chainId", "genesisHash", "revoked", "rootEpoch", "roots", "rotationIndex", "schema", "sequence"];
@@ -140,7 +141,8 @@ pub struct State {
     genesis_hash: [u8; 32],
     root_epoch: u64,
     roots: Roots,
-    /// Rotation statements of this epoch's chain behind `roots` (the last walked statement's `index`, 0 before any).
+    /// The position of `roots` in this epoch's rotation chain: the length (the last statement's `index`) of the
+    /// longest chain known to end at it, 0 without one. It only grows within an epoch.
     rotation_index: u64,
     sequence: u64,
     /// The adopted signed document and its body (always of `root_epoch`).
@@ -214,6 +216,12 @@ impl State {
                     s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
                 }
             }
+        }
+        if compiled.root_epoch == s.root_epoch && s.roots == compiled.roots && compiled.rotation_index() > s.rotation_index {
+            // The release's chain ends at the stored set further along than recorded (the chain returned to this set
+            // since): record that position, so an older release can never walk back from an earlier one.
+            s.rotation_index = compiled.rotation_index();
+            s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
         }
         // The default of this epoch lists the keys; it is the beacon's baseline only on the stored root set.
         s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
@@ -295,8 +303,8 @@ impl State {
         if adopted.is_none() != (sequence == 0) {
             return Err(bad("sequence without an adopted configuration"));
         }
-        if adopted.as_ref().is_some_and(|(_, c)| !c.rotation.is_empty() && c.rotation.len() as u64 != rotation_index) {
-            return Err(bad("rotationIndex differs from the adopted configuration's chain"));
+        if adopted.as_ref().is_some_and(|(_, c)| c.rotation.len() as u64 > rotation_index) {
+            return Err(bad("rotationIndex behind the adopted configuration's chain"));
         }
         Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None })
     }
@@ -421,6 +429,16 @@ impl State {
     }
 
     fn adopt(&mut self, doc: &[u8], a: Accepted) -> Result<Accepted, Refused> {
+        // Forward only along the epoch's chain: a configuration that moves the root set must walk from at or after the
+        // position this node has reached. §8.5 alone would let a chain cut short before a return to an earlier set
+        // (signed by the set retired since) move the node back onto it.
+        let moves = a.roots != self.roots;
+        if moves && config::rotation_start(&a.config.rotation, &self.roots).is_none_or(|k| (k as u64) < self.rotation_index) {
+            return Err(Refused::with(
+                "rotation-back",
+                "the configuration's rotation walks from a point of the chain this node has already passed",
+            ));
+        }
         // Room to revoke every key it lists, under this epoch's bound (a configuration whose keys are all revoked
         // already needs none).
         let reserve = self.reserve(&a.config.listed_keys());
@@ -432,10 +450,8 @@ impl State {
         }
         let mut next = self.clone();
         next.roots = a.roots.clone();
-        if !a.config.rotation.is_empty() {
-            // The walk ends at the chain's last set, whatever statement it started from.
-            next.rotation_index = a.config.rotation.len() as u64;
-        }
+        // The chain ends at the adopted set, so its length is that set's position (never lowered).
+        next.rotation_index = self.rotation_index.max(a.config.rotation.len() as u64);
         next.sequence = a.config.sequence;
         next.adopted = Some((doc.to_vec(), a.config.clone()));
         self.commit(next)?;

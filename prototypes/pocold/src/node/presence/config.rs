@@ -679,7 +679,8 @@ pub fn walk_rotation(stmts: &[Json], adopted: &Roots, ctx: &Context) -> Result<R
 }
 
 /// Where the walk of `stmts` from `adopted` starts (VA-SPEC §8.5 step 6): after the last statement whose new set is
-/// `adopted`, else at the first statement when its old set is `adopted`; None when `adopted` is not on the chain.
+/// `adopted`, else at the first statement when its old set is `adopted`; Some(0) for an empty chain; None when
+/// `adopted` is not on a non-empty chain.
 pub fn rotation_start(stmts: &[Json], adopted: &Roots) -> Option<usize> {
     let h = adopted.hash();
     let field = |st: &Json, k: &str| st.get("statement").and_then(|s| s.get(k)).cloned();

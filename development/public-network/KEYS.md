@@ -281,8 +281,8 @@ Its safety rules:
 ### The release's compiled default (revision 4 §6.3)
 
 Every client release compiles three anchors: the root epoch, the root set, and a signed default configuration. Before
-a node adopts anything, the default is its list of observer keys and the beacon's baseline. Without one, the beacon
-adopts no configuration on a fresh install.
+a node adopts anything, the default is its list of observer keys and, when its rotation leads from the node's stored
+root set (below), the beacon's baseline. Without one, the beacon adopts no configuration on a fresh install.
 
 - **Re-sign the default just before each release**, in the same way as above. Its `rotation` lists every statement
   since the epoch's first compiled set, and its `roots` is the set the release compiles. The node refuses to start
@@ -290,8 +290,10 @@ adopts no configuration on a fresh install.
 - **Verify it** against the anchors the release compiles: `verify` with `--root-epoch`, `--root` and `--threshold`
   of the release, and `--sequence 0`.
 - **Verify it again from every root set compiled earlier in the epoch** (`--root`/`--threshold` of each). Verified
-  from the release's own set, the rotation needs no walk, so a missing or under-signed statement passes there. From
-  an earlier set every statement is walked and its signatures checked.
+  from the release's own set, the rotation needs no walk, so a missing or under-signed statement passes there.
+  - From an earlier set, the statements after that set's last appearance in the chain are walked and their
+    signatures checked. Together, these runs check every statement that a node on one of those sets can walk.
+  - Statements inside a loop back to an earlier set are walked by no node, so the tool cannot check them either.
 - **After a rotation,** the release compiles the new set and a default carrying the rotation. On a node that has
   adopted nothing, loading the state walks that rotation from the stored set and stores the new set. It walks only
   forward from the node's recorded position in the chain, so an older release never moves it back. A node that has
@@ -390,7 +392,8 @@ adopts no configuration on a fresh install.
    - For a notice, pass `--kind revocation`. A notice reaches every client that holds the set which signed it.
    - For a configuration, also pass `--beacon-baseline <BASELINE> --sequence <SEQUENCE>`.
      - Each node applies the rules against its own baseline: the configuration it adopted in this epoch, or else
-       its release's compiled default. Clients that missed an update still hold an older one.
+       its release's compiled default when that default leads from the node's stored root set. Clients that missed
+       an update still hold an older one.
      - So run `verify` once for **every baseline still in circulation**: the compiled default of each supported
        release of this epoch, with `--sequence 0`, and each configuration published in this epoch that clients may
        still hold as adopted, **expired or not**, with its own sequence. An adopted configuration stays a node's

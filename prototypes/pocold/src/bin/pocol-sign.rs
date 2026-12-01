@@ -63,6 +63,9 @@ fn main(){
         Some(s)=>match s.parse::<u128>(){Ok(v) if s.bytes().all(|c|c.is_ascii_digit())=>U256::from(v),_=>fail("--tip: the priority fee in wei, a decimal integer")},
     };
     if tip>max_fee{fail("--tip is above --max-fee: the priority fee can never exceed the maximum fee")}
+    // The key options are read by keyfile::signer; the same value rules apply to them here first.
+    for k in ["--account","--key-file","--backup"]{let _=arg(&a,k);}
+    if a.iter().filter(|x|*x=="--address").count()>1{fail("--address is given more than once")}
     let key=match pocold::keyfile::signer(&a){Ok(key)=>key,Err(e)=>fail(&e)};
     if a.iter().any(|x|x=="--address"){println!("{:#x}",key.address());return}
     for i in 0..count{

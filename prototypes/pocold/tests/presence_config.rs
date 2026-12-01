@@ -1117,6 +1117,57 @@ fn an_older_release_run_after_a_rotation_back_never_walks_onto_the_retired_set()
     drop(State::load(&home2.0, &f.compiled(1, None)).unwrap());
     let st2 = State::load(&home2.0, &c_a).unwrap();
     assert_eq!((st2.roots(), st2.rotation_index(), st2.baseline_note()), (&r1, 1, None));
+    // The chain goes on, R0 -> R1 again (s3), and release C compiles R1 with all three statements. A node upgraded
+    // from A to C is already on R1: C raises its recorded position to 3, so running B afterwards moves nothing.
+    let s3 = rotation(&f, 3, &f.roots, &r1, &[names[0], names[1]]);
+    let default_c = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(7));
+        set(b, "roots", r1.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone(), s2.clone(), s3.clone()]));
+    });
+    let c_c = Compiled::new(f.chain(), f.genesis(), 1, r1.clone(), Some(&default_c)).unwrap();
+    let st2 = State::load(&home2.0, &c_c).unwrap();
+    assert_eq!((st2.roots(), st2.rotation_index()), (&r1, 3));
+    let st2 = State::load(&home2.0, &c_b).unwrap();
+    assert_eq!((st2.roots(), st2.rotation_index()), (&r1, 3), "B's chain would walk back through s2");
+    assert!(st2.baseline_note().is_some());
+}
+
+#[test]
+fn a_configuration_cut_short_before_a_return_cannot_move_a_node_back() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let mut keys: Vec<_> = f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect();
+    keys.sort();
+    let r1 = Roots { keys, threshold: 2 };
+    let s1 = rotation(&f, 1, &f.roots, &r1, &[names[0], names[1]]);
+    let s2 = rotation(&f, 2, &r1, &f.roots, &[names[0], names[1]]);
+    let s3 = rotation(&f, 3, &f.roots, &r1, &[names[0], names[1]]);
+    let default = f.config_with(None, |b| {
+        set(b, "sequence", Json::Int(6));
+        set(b, "rotation", Json::Arr(vec![s1.clone(), s2.clone()]));
+    });
+    let c = Compiled::new(f.chain(), f.genesis(), 1, f.roots.clone(), Some(&default)).unwrap();
+    let home = Home::new("cut-short");
+    let mut st = State::load(&home.0, &c).unwrap();
+    assert_eq!((st.roots(), st.rotation_index()), (&f.roots, 2));
+    // The retired set R1 signs a configuration whose chain stops after s1: §8.5 alone would walk R0 -> R1.
+    let by_r1 = |sequence: u64, chain: Vec<Json>| {
+        f.config_with(Some(&[names[0], "root-x"]), |b| {
+            set(b, "sequence", Json::Int(sequence));
+            set(b, "roots", r1.to_json());
+            set(b, "rotation", Json::Arr(chain));
+        })
+    };
+    let before = std::fs::read(home.state()).unwrap();
+    assert_eq!(code(st.accept_config(&by_r1(50, vec![s1.clone()]), Channel::Https, f.now(), 0)), "rotation-back");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    // The chain carried on (s3): a configuration with the whole chain walks forward from the node's position.
+    let a = st.accept_config(&by_r1(51, vec![s1, s2, s3]), Channel::Https, f.now(), 0).unwrap();
+    assert_eq!(a.roots, r1);
+    let st = State::load(&home.0, &c).unwrap();
+    assert_eq!((st.roots(), st.rotation_index(), st.sequence()), (&r1, 3, 51));
 }
 
 #[test]

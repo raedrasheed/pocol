@@ -1030,7 +1030,8 @@ yet. These choices go beyond the text above:
      So a listed key stays revocable, through every channel, except in the two cases below.
    - **A release with a higher root epoch starts with an empty allowance.** Junk under a compromised epoch does not
      block the next epoch's configurations or notices, except at the file bound below.
-   - **Exception 1, the whole file.** The file stays under 16 MiB. That is some 40 to 50 separately compromised root
+   - **Exception 1, the whole file.** The file stays under 16 MiB, apart from the load-time rewrites of item 2 (at
+     most 4 KiB more). That is some 40 to 50 separately compromised root
      epochs, each filled to its bound, and each needing its own release (about 50 at realistic epoch numbers; an
      entry is 76 to 93 bytes, depending on the digits of its epoch). Past it the writer refuses every change that
      grows the file with `revoked-store-full`, a listed revocation included, rather than write a file the reader would
@@ -1047,10 +1048,17 @@ yet. These choices go beyond the text above:
      default carrying the rotation. When nothing is adopted, loading the state walks that rotation from the stored set
      (signatures checked), stores the compiled set and its position, and writes them.
    - **Only forward.** §8.5 lets a chain return to an earlier set, so the stored set alone does not say where in the
-     chain a node is. The walk at load therefore starts only at or after the stored `rotationIndex`. An older release
-     run after the chain returned to a set never walks the stored set back onto a retired one.
-     - A fresh state takes the compiled default's chain length as its position.
-     - An adopted configuration with a rotation sets the position to its chain length.
+     chain a node is. The state therefore records `rotationIndex`: the length of the longest chain known to end at
+     the stored set. It only grows within an epoch.
+     - A fresh state, and a release whose compiled set is the stored set, record the compiled default's chain length.
+     - An adopted configuration records its chain length when that is longer.
+     - The walk at load starts only at or after `rotationIndex`, so an older release run after the chain returned to
+       a set never walks the stored set back onto a retired one.
+     - A configuration that would move the stored set must also walk from at or after `rotationIndex`; otherwise it
+       is refused with `rotation-back`. This is a store rule beyond §8.5 (the stateless rules, and the B1 vectors,
+       are unchanged). It stops a chain cut short before a return to an earlier set, signed by the set retired since,
+       from moving the node back. Configurations that carry the whole chain since the epoch's first compiled set, as
+       `KEYS.md` prescribes, always pass.
    - **Baseline.** The default is the beacon's baseline only while the stored set equals the compiled one. Otherwise
      (a default missing earlier statements, an older release run after a rotation) it is not, and the state reports
      it (`baseline_note`) instead of staying silent. HTTPS, check-ins and import still work, and the default's keys
