@@ -345,10 +345,10 @@ SCHEMA_ROTATION = 'pocol-observer-rotation-v1'
 SCHEMA_REVOCATION = 'pocol-observer-revocation-v1'
 
 MAX_DOCUMENT = 65536
-# VA-SPEC §8.3: a document nested deeper than this many arrays and objects is refused before it is parsed, so every
-# implementation decides every input (the recursion limit below leaves Python ample room within the bound).
+# VA-SPEC §8.3: a document nested deeper than this many arrays and objects is refused before it is parsed. The parser
+# and the canonical serializer below are iterative, so every input within the bound is decided the same way on every
+# platform and interpreter, whatever its recursion limit or C stack.
 MAX_DEPTH = 1000
-sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
 MAX_JSON_INT = (1 << 53) - 1
 MAX_SEQUENCE_JUMP = 1 << 32
 MAX_VALIDITY = 200 * 86400
@@ -398,23 +398,44 @@ def _cstr_ok(s):
 
 def cjson(v):
     """The canonical serialization: sorted keys, no whitespace, printable-ASCII strings without quote or
-    backslash, non-negative integers <= 2^53-1, true/false; no null, floats or escapes."""
-    if isinstance(v, bool):
-        return b'true' if v else b'false'
-    if isinstance(v, int):
-        if not 0 <= v <= MAX_JSON_INT:
-            raise Refused('body-canonical', 'integer range')
-        return str(v).encode('ascii')
-    if isinstance(v, str):
-        if not _cstr_ok(v):
-            raise Refused('body-canonical', 'string characters')
-        return b'"' + v.encode('ascii') + b'"'
-    if isinstance(v, list):
-        return b'[' + b','.join(cjson(x) for x in v) + b']'
-    if isinstance(v, dict):
-        keys = sorted(v)
-        return b'{' + b','.join(cjson(k) + b':' + cjson(v[k]) for k in keys) + b'}'
-    raise Refused('body-canonical', 'type')
+    backslash, non-negative integers <= 2^53-1, true/false; no null, floats or escapes. Iterative (an explicit stack),
+    so its depth is bounded only by the data."""
+    out = []
+    stack = [(False, v)]  # (is_literal_bytes, item)
+    while stack:
+        literal, x = stack.pop()
+        if literal:
+            out.append(x)
+        elif isinstance(x, bool):
+            out.append(b'true' if x else b'false')
+        elif isinstance(x, int):
+            if not 0 <= x <= MAX_JSON_INT:
+                raise Refused('body-canonical', 'integer range')
+            out.append(str(x).encode('ascii'))
+        elif isinstance(x, str):
+            if not _cstr_ok(x):
+                raise Refused('body-canonical', 'string characters')
+            out.append(b'"' + x.encode('ascii') + b'"')
+        elif isinstance(x, list):
+            stack.append((True, b']'))
+            for k in range(len(x) - 1, -1, -1):
+                stack.append((False, x[k]))
+                if k:
+                    stack.append((True, b','))
+            stack.append((True, b'['))
+        elif isinstance(x, dict):
+            keys = sorted(x)
+            stack.append((True, b'}'))
+            for k in range(len(keys) - 1, -1, -1):
+                stack.append((False, x[keys[k]]))
+                stack.append((True, b':'))
+                stack.append((False, keys[k]))
+                if k:
+                    stack.append((True, b','))
+            stack.append((True, b'{'))
+        else:
+            raise Refused('body-canonical', 'type')
+    return b''.join(out)
 
 
 def _no_dupes(pairs):
@@ -456,9 +477,168 @@ def nesting_depth(text):
     return deepest
 
 
+_WS = ' \t\n\r'
+_ESCAPES = {'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
+_HEX = set('0123456789abcdefABCDEF')
+
+
+def _json_error(detail):
+    raise Refused('json', detail)
+
+
+def _hex4(text, i):
+    esc = text[i:i + 4]
+    if len(esc) != 4 or not set(esc) <= _HEX:
+        _json_error('invalid \\uXXXX escape')
+    return int(esc, 16)
+
+
+def _json_string(text, i):
+    """The string starting at text[i] == '"' (json's strict scanstring): returns (value, index after it)."""
+    i += 1
+    chunks = []
+    while True:
+        j = i
+        while j < len(text) and text[j] not in '"\\' and ord(text[j]) >= 0x20:
+            j += 1
+        if j >= len(text):
+            _json_error('unterminated string')
+        chunks.append(text[i:j])
+        c = text[j]
+        if c == '"':
+            return ''.join(chunks), j + 1
+        if c != '\\':
+            _json_error('invalid control character')
+        if j + 1 >= len(text):
+            _json_error('unterminated string')
+        e = text[j + 1]
+        if e != 'u':
+            if e not in _ESCAPES:
+                _json_error('invalid escape')
+            chunks.append(_ESCAPES[e])
+            i = j + 2
+            continue
+        u = _hex4(text, j + 2)
+        i = j + 6
+        if 0xd800 <= u <= 0xdbff and text[i:i + 2] == '\\u':
+            u2 = _hex4(text, i + 2)
+            if 0xdc00 <= u2 <= 0xdfff:
+                u = 0x10000 + (((u - 0xd800) << 10) | (u2 - 0xdc00))
+                i += 6
+        chunks.append(chr(u))
+
+
+def _json_scalar(text, i):
+    """A literal or number at text[i] (json's scanner order); returns (value, index after it)."""
+    for word, value in (('null', None), ('true', True), ('false', False)):
+        if text.startswith(word, i):
+            return value, i + len(word)
+    j = i + 1 if text.startswith('-', i) else i
+    if j < len(text) and text[j].isdigit():
+        k = j + 1
+        if text[j] != '0':  # a leading zero is the whole integer part, as in json's number grammar
+            while k < len(text) and text[k].isdigit():
+                k += 1
+        frac = k + 1 < len(text) and text[k] == '.' and text[k + 1].isdigit()
+        end = k
+        if frac:
+            end = k + 1
+            while end < len(text) and text[end].isdigit():
+                end += 1
+        m = end
+        if m < len(text) and text[m] in 'eE':
+            n = m + 1 + (1 if m + 1 < len(text) and text[m + 1] in '+-' else 0)
+            if n < len(text) and text[n].isdigit():
+                while n < len(text) and text[n].isdigit():
+                    n += 1
+                end = n
+        if end != k:
+            _refuse_float(text[i:end])
+        try:
+            return int(text[i:k]), k
+        except ValueError as e:
+            _json_error(str(e))
+    for word in ('NaN', 'Infinity', '-Infinity'):
+        if text.startswith(word, i):
+            _refuse_constant(word)
+    _json_error('expecting value')
+
+
+def _json_parse(text):
+    """json.loads(text) with object_pairs_hook=_no_dupes, parse_float and parse_constant refused, as an iterative
+    parser (an explicit stack of open arrays and objects)."""
+    n = len(text)
+
+    def skip(i):
+        while i < n and text[i] in _WS:
+            i += 1
+        return i
+
+    def key_at(i):
+        if i >= n or text[i] != '"':
+            _json_error('expecting property name')
+        k, i = _json_string(text, i)
+        i = skip(i)
+        if i >= n or text[i] != ':':
+            _json_error("expecting ':'")
+        return k, skip(i + 1)
+
+    stack = []  # [list] for an array, [pairs, key] for an object
+    i = skip(0)
+    while True:
+        if i >= n:
+            _json_error('expecting value')
+        c = text[i]
+        if c == '[':
+            i = skip(i + 1)
+            if i < n and text[i] == ']':
+                v, i = [], i + 1
+            else:
+                stack.append(('a', []))
+                continue
+        elif c == '{':
+            i = skip(i + 1)
+            if i < n and text[i] == '}':
+                v, i = _no_dupes([]), i + 1
+            else:
+                k, i = key_at(i)
+                stack.append(('o', [], k))
+                continue
+        elif c == '"':
+            v, i = _json_string(text, i)
+        else:
+            v, i = _json_scalar(text, i)
+        # A complete value: attach it, closing every container it completes.
+        while True:
+            if not stack:
+                if skip(i) != n:
+                    _json_error('extra data')
+                return v
+            top = stack[-1]
+            i = skip(i)
+            if top[0] == 'a':
+                top[1].append(v)
+                closer = ']'
+            else:
+                top[1].append((top[2], v))
+                closer = '}'
+            if i < n and text[i] == ',':
+                i = skip(i + 1)
+                if top[0] == 'o':
+                    k, i = key_at(i)
+                    stack[-1] = ('o', top[1], k)
+                break
+            if i < n and text[i] == closer:
+                i += 1
+                stack.pop()
+                v = top[1] if top[0] == 'a' else _no_dupes(top[1])
+                continue
+            _json_error("expecting ',' or '%s'" % closer)
+
+
 def strict_json(raw):
     """json.loads with duplicate keys, floats, NaN/Infinity, non-ASCII and nesting deeper than MAX_DEPTH refused;
-    raises Refused('json')."""
+    raises Refused('json'). Iterative: no recursion at any depth."""
     try:
         text = raw.decode('ascii')
     except UnicodeDecodeError:
@@ -466,12 +646,11 @@ def strict_json(raw):
     if nesting_depth(text) > MAX_DEPTH:
         raise Refused('json', 'nesting depth')
     try:
-        return json.loads(text, object_pairs_hook=_no_dupes, parse_float=_refuse_float,
-                          parse_constant=_refuse_constant)
+        return _json_parse(text)
     except Refused as e:
+        if e.code == 'json':
+            raise
         raise Refused('json', e.code)
-    except ValueError as e:
-        raise Refused('json', str(e))
 
 
 def parse_canonical(raw, code):

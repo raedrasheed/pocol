@@ -976,7 +976,9 @@ beacon, endpoint, URL and answer-filter vectors (`tests/presence_config.rs`). Th
 and `pocol-sign --tip` are described in `development/public-network/KEYS.md`. Nothing calls the library from the node
 yet. These choices go beyond the text above:
 1. **Parser bound.** Normative since owner approval (2026-12-01): §8.3 bounds nesting at 1,000 levels, the reference
-   checker applies it explicitly before parsing (with ample recursion headroom), and three golden vectors pin it.
+   checker applies it explicitly before parsing, and three golden vectors pin it. The reference checker's parser and
+   canonical serializer are iterative (explicit stacks), so it decides every input the same way on every platform,
+   whatever the interpreter's recursion limit or C stack (the Windows runner's smaller C recursion limit included).
    - Most of a valid body nests at most 6 levels, but the signatures of a rotation statement that the walk does not
      reach have no shape rule (§8.5 step 6), so any bound can be observed.
    - Before the bound was normative, Python's recursion limit stopped the reference at a depth that depended on the
@@ -987,9 +989,10 @@ yet. These choices go beyond the text above:
      | 3.11 | about 330 levels | about 990 levels |
      | 3.12 and later | about 500 levels | about 9,997 levels |
 
-     Past its limit the reference raised a recursion error instead of refusing. With the explicit bound and the raised
-     recursion limit, the reference and the library now decide every input the same way on Python 3.11, 3.12 and
-     3.13 (all three regenerate the vectors byte for byte).
+     Past its limit the reference raised a recursion error instead of refusing. With the explicit bound and the
+     iterative parser and serializer, the reference and the library now decide every input the same way on Python
+     3.11, 3.12 and 3.13: all three regenerate the vectors byte for byte, even with the recursion limit forced down to
+     120. The iterative parser agrees with `json.loads` (with the checker's hooks) on 600,120 differential-fuzz inputs.
    - 1,000 levels need about 0.4 MB of stack in a release build and about 1.5 MB in a debug build.
    - Values the canonical form cannot hold are refused while parsing, with the code the reference checker gives them
      later: `null`, signs, fractions, exponents and integers above 2^53 − 1.
