@@ -192,9 +192,12 @@ pub enum Note {
     /// The stored root set appears in the running release's rotation chain before its end: the release shows it
     /// retired. Only configurations extending that chain are adopted (`rotation-behind`).
     RootsBehindRelease,
-    /// The stored root set is not on the running release's rotation chain at all (a fork, or a release whose default
-    /// lacks earlier statements).
+    /// The stored root set is not on the running release's rotation chain at all, and the adopted configuration's
+    /// chain does not extend it either (a fork, or a release whose default lacks earlier statements).
     RootsOffReleaseChain,
+    /// The adopted configuration's chain extends the running release's past its end: the node is ahead of an older
+    /// release (or, with stolen roots of that release's set, captured; only a root-epoch release tells them apart).
+    RootsAheadOfRelease,
     /// The running release compiles a lower root epoch than the stored one.
     OlderEpochRelease,
     /// The compiled default is not on the stored root set, so the beacon has no baseline until an adoption.
@@ -271,8 +274,10 @@ impl State {
             s.adopted = None;
             dirty = true;
         }
-        for (_, c) in &candidates {
-            dirty |= s.absorb(c, compiled, main_missing)?;
+        for (p, c) in &candidates {
+            dirty |= s
+                .absorb(c, compiled, main_missing)
+                .map_err(|e| Refused::with(e.code, format!("{}: {}", p.display(), e.detail)))?;
         }
         if compiled.root_epoch == s.root_epoch {
             // The running release's chain may show the stored set further along than recorded (the chain returned to
@@ -311,6 +316,13 @@ impl State {
         }
         // The unfinished writes go only once their content is in a state file whose durability is confirmed; otherwise
         // they stay, and the next load merges them again (a no-op by then).
+        if !candidates.is_empty() && !dirty {
+            // Nothing new to write: the main file already holds everything, but an earlier rename may not be durable
+            // yet, so the directory is synced before the unfinished writes go.
+            if let Err(e) = sync_dir(home) {
+                s.durability = Some(format!("directory sync before removing the unfinished writes: {e}"));
+            }
+        }
         if s.durability.is_none() {
             remove_all(&candidates.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
         }
@@ -366,6 +378,12 @@ impl State {
                 && c.root_epoch == compiled.root_epoch
                 && compiled.default.as_ref().is_some_and(|d| config::rotation_start(&d.rotation, &c.roots).is_some()));
         if !verified {
+            if c.adopted.is_none() && c.sequence == self.sequence {
+                // A write that adopted nothing (a revocation, or a root set followed at load from a release) and that
+                // the running release cannot confirm: its revocations count, its root set does not. The release's own
+                // walk below moves the stored set as far as it can verify.
+                return Ok(changed);
+            }
             return refuse("its root set is neither the stored one nor reached from it by signed rotation statements");
         }
         if c.sequence == self.sequence && c.adopted.as_ref().map(|a| &a.0) != self.adopted.as_ref().map(|a| &a.0) && self.adopted.is_some() {
@@ -389,21 +407,7 @@ impl State {
             return false;
         }
         let empty = BTreeSet::new();
-        let ctx = Context {
-            chain_id: self.chain_id,
-            genesis_hash: self.genesis_hash,
-            root_epoch: self.root_epoch,
-            roots: &self.roots,
-            stored_sequence: 0,
-            wall_clock: 0,
-            head_time: 0,
-            revoked: &empty,
-            channel: Channel::Import,
-            baseline: None,
-            listed: &empty,
-            unlisted_in_epoch: 0,
-        };
-        matches!(config::walk_rotation(stmts, &self.roots, &ctx), Ok(r) if r == *to)
+        matches!(config::walk_rotation(stmts, &self.roots, &self.walk_context(&self.roots, &empty)), Ok(r) if r == *to)
     }
 
     fn fresh(path: PathBuf, c: &Compiled) -> State {
@@ -491,7 +495,8 @@ impl State {
         Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None, older_release: false, recovered: false, fresh: false, durability: None })
     }
 
-    /// The canonical bytes of the state file.
+    /// The canonical bytes of the state file (empty if an anchor were out of canonical range, which [`Compiled::new`]
+    /// prevents; the writer then refuses with `compiled` instead of panicking).
     pub fn encode(&self) -> Vec<u8> {
         let revoked = self
             .revoked
@@ -522,7 +527,7 @@ impl State {
             ]
             .into(),
         );
-        cjson(&v).expect("the state is canonical")
+        cjson(&v).unwrap_or_default()
     }
 
     /// Writes the state file: `revoked-store-full` above [`MAX_STATE_BYTES`] (a file the reader would refuse is
@@ -531,6 +536,9 @@ impl State {
     /// rename; Ok(Some(reason)) when it was renamed into place but its durability is not confirmed.
     fn write_with(&self, limit: usize, tmp_name: &str) -> Result<Option<String>, Refused> {
         let bytes = self.encode();
+        if bytes.is_empty() {
+            return Err(Refused::with("compiled", "the state cannot be written in canonical form (anchors out of range)"));
+        }
         if bytes.len() > limit {
             return Err(Refused::with("revoked-store-full", "the state file would exceed its bound"));
         }
@@ -553,10 +561,19 @@ impl State {
             out.push(Note::OlderEpochRelease);
         }
         if let Some(d) = &self.default {
-            match config::rotation_start(&d.rotation, &self.roots) {
-                Some(k) if k < d.rotation.len() => out.push(Note::RootsBehindRelease),
-                None => out.push(Note::RootsOffReleaseChain),
-                _ => {}
+            let statement = |st: &Json| st.get("statement").cloned();
+            let start = config::rotation_start(&d.rotation, &self.roots);
+            // An empty chain holds only the release's own set.
+            let on_chain = if d.rotation.is_empty() { self.roots == d.roots } else { start.is_some() };
+            let ahead = self.adopted.as_ref().is_some_and(|(_, a)| {
+                a.rotation.len() > d.rotation.len()
+                    && d.rotation.iter().zip(&a.rotation).all(|(x, y)| statement(x).is_some() && statement(x) == statement(y))
+            });
+            match (on_chain, start) {
+                (true, Some(k)) if k < d.rotation.len() => out.push(Note::RootsBehindRelease),
+                (true, _) => {}
+                (false, _) if ahead => out.push(Note::RootsAheadOfRelease),
+                (false, _) => out.push(Note::RootsOffReleaseChain),
             }
             if self.adopted.is_none() && d.roots != self.roots {
                 out.push(Note::DefaultNotBaseline);
@@ -574,11 +591,29 @@ impl State {
         out
     }
 
-    /// The length of the running release's rotation chain when it shows the stored root set retired (the set appears
-    /// in it before its end).
-    fn behind_release(&self) -> Option<&[Json]> {
+    /// The running release's default when it shows the stored root set retired (the set appears in its chain before
+    /// the end).
+    fn behind_release(&self) -> Option<&Config> {
         let d = self.default.as_ref()?;
-        config::rotation_start(&d.rotation, &self.roots).filter(|k| *k < d.rotation.len()).map(|_| d.rotation.as_slice())
+        config::rotation_start(&d.rotation, &self.roots).filter(|k| *k < d.rotation.len()).map(|_| d)
+    }
+
+    /// A context for walking rotation statements of this network and epoch (no time rule applies to a walk).
+    fn walk_context<'a>(&self, roots: &'a Roots, empty: &'a BTreeSet<[u8; 20]>) -> Context<'a> {
+        Context {
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+            root_epoch: self.root_epoch,
+            roots,
+            stored_sequence: 0,
+            wall_clock: 0,
+            head_time: 0,
+            revoked: empty,
+            channel: Channel::Import,
+            baseline: None,
+            listed: empty,
+            unlisted_in_epoch: 0,
+        }
     }
 
     /// The beacon's baseline: the adopted configuration of this epoch, else the compiled default of this epoch when
@@ -654,10 +689,18 @@ impl State {
         // Known chain (owner decision 2026-12-01, R2): when the running release shows the stored set retired, only a
         // configuration whose rotation extends the release's chain (the same statements, in order) is adopted, so the
         // retired set cannot keep or regain authority over this node on any channel.
-        if let Some(chain) = self.behind_release() {
+        if let Some(d) = self.behind_release() {
+            let chain = &d.rotation;
             let statement = |st: &Json| st.get("statement").cloned();
+            let empty = BTreeSet::new();
+            // The same statements as the release's chain, then every further statement walked, with its signatures,
+            // from the release's end set (no shortcut past a statement that returns to an earlier set).
             let extends = a.config.rotation.len() >= chain.len()
-                && chain.iter().zip(&a.config.rotation).all(|(x, y)| statement(x).is_some() && statement(x) == statement(y));
+                && chain.iter().zip(&a.config.rotation).all(|(x, y)| statement(x).is_some() && statement(x) == statement(y))
+                && matches!(
+                    config::walk_rotation_from(&a.config.rotation, chain.len(), &d.roots, &self.walk_context(&d.roots, &empty)),
+                    Ok(r) if r == a.roots
+                );
             if !extends {
                 return Err(Refused::with(
                     "rotation-behind",
@@ -811,7 +854,10 @@ pub fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<Op
         if let Err(e) = sync_dir(&dir) {
             unconfirmed.push(format!("directory sync before the rename: {e}"));
         }
-        rename_durably(tmp, path)
+        if let Some(note) = rename_durably(tmp, path)? {
+            unconfirmed.push(note);
+        }
+        Ok(())
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(tmp);
@@ -861,22 +907,25 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Renames `from` over `to`; Ok(Some(reason)) when it fell back to a rename without write-through.
 #[cfg(windows)]
-fn rename_durably(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_durably(from: &Path, to: &Path) -> std::io::Result<Option<String>> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (f, t) = (wide(from), wide(to));
     // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call.
     if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
-        return Ok(());
+        return Ok(None);
     }
-    std::fs::rename(from, to)
+    let first = std::io::Error::last_os_error();
+    std::fs::rename(from, to)?;
+    Ok(Some(format!("write-through rename failed ({first}); renamed without write-through")))
 }
 
 #[cfg(not(windows))]
-fn rename_durably(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to)
+fn rename_durably(from: &Path, to: &Path) -> std::io::Result<Option<String>> {
+    std::fs::rename(from, to).map(|_| None)
 }
 
 /// Reads `path` within the reader's bound: None when it does not exist, `state` when it cannot be read or is too large.

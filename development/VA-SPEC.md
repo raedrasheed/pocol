@@ -1021,7 +1021,12 @@ yet. These choices go beyond the text above:
      reached from it by signed rotation statements walked forward (or, with the main file missing, is on the running
      release's own chain). Its sequence and position never go back, and another document under the same sequence is
      refused.
-   - Anything that fails these checks stops presence (`state`) and leaves every file in place for the owner.
+   - An unfinished write that adopted nothing and whose root set the running release cannot confirm (a set followed
+     at load from a release, or one the release has already carried past) contributes its revocations only; the
+     release's own walk then moves the stored set as far as it can verify.
+   - Anything else that fails these checks stops presence (`state`, naming the refused file) and leaves every file in
+     place for the owner.
+   - When nothing new has to be written, the directory is synced before the unfinished writes are removed.
    - A recovery writes through its own temporary file (`.merge`). The unfinished write is removed only once the
      merged state is in place with confirmed durability, so a crash during recovery loses nothing.
    - A corrupted main file is never repaired automatically.
@@ -1102,12 +1107,17 @@ yet. These choices go beyond the text above:
    - An adopted configuration carries its own rotation, so the stored set is then left to it.
    - **Known chain** (owner decision 2026-12-01, R2). When the running release's default shows the stored set
      retired (the set appears in its chain before the end), only a configuration whose rotation extends that chain
-     is adopted: the same statements, in order, compared by their statement objects. Otherwise it is refused with
-     `rotation-behind`, on every channel, the beacon included. A retired set therefore never keeps or regains
+     is adopted: the same statements, in order, compared by their statement objects, and every further statement
+     walked with its signatures from the release's end set, with no shortcut past a statement that returns to an
+     earlier set. Otherwise it is refused with `rotation-behind`, on every channel, the beacon included. A retired set therefore never keeps or regains
      authority over a node that runs a release which knows of the rotation, adopted or not. Notices keep their own
      rule (§8.6): they only remove trust, and the owner's superseded notices must keep working.
    - **Status** (R3). `State::notes` reports:
-     - a stored set behind the release's chain (`RootsBehindRelease`) or off it (`RootsOffReleaseChain`);
+     - a stored set behind the release's chain (`RootsBehindRelease`);
+     - a stored set ahead of it, when the adopted configuration's chain extends the release's (`RootsAheadOfRelease`:
+       an older release, or a node captured by stolen roots of that release's set, which only a root-epoch release
+       can tell apart);
+     - a stored set off it (`RootsOffReleaseChain`; with an empty release chain, any set other than the release's);
      - an older-epoch release, and a default that is not the baseline;
      - a recovered unfinished write, a fresh state, and unconfirmed durability.
 

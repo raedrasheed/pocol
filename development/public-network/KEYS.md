@@ -496,12 +496,21 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 - Anything doubtful stops presence alone. Mining, consensus, transactions, wallets and chain synchronization carry
   on.
 
-**When presence reports `state`** (a refused file or a doubtful unfinished write).
-1. Do not delete anything. Stop the node.
-2. Keep a copy of the whole engine home's `observers-state.*` files for the record.
-3. Restore the most recent good copy of `observers-state.json` from your backups, if you have one.
-4. Move a refused `observers-state.json.tmp` or `.merge` out of the home, and start the node again.
-5. If no good copy exists, follow the next case.
+**When presence reports `state`.** The detail names the file that was refused. Never delete anything.
+1. Stop the node, and copy every `observers-state.*` file of the engine home aside, for the record.
+2. **If the refused file is an unfinished write** (`observers-state.json.tmp` or `.merge`, "unfinished write not
+   recovered"):
+   - Keep `observers-state.json`: it is current.
+   - Move only the file named in the detail out of the home, and start the node again.
+   - If another file is then named, repeat one file at a time.
+   - Never restore an older backup in this case: it would roll back the revocations and the rotation position the
+     current file holds.
+3. **If the refused file is `observers-state.json` itself:**
+   - Restore the most recent good copy from your backups, then start the node.
+   - Then import the latest signed configuration, followed by every sealed notice issued since the epoch's first
+     compiled set, current and superseded.
+   - A backup is older than the lost file, so anything accepted after it is back only once those imports are done.
+4. If no good copy exists, follow the next case.
 
 **When presence reports `state-lost`** (the state file is missing although the marker shows one existed).
 - First restore the file as above, if a copy exists.

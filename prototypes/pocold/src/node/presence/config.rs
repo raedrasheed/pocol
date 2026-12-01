@@ -617,6 +617,33 @@ struct Statement {
 /// Revision 4 §6.3, VA-SPEC §8.5 step 6: from the adopted set, along the statements that follow it, to the
 /// resulting set. Every statement's fields and values are checked, walked or not.
 pub fn walk_rotation(stmts: &[Json], adopted: &Roots, ctx: &Context) -> Result<Roots, Refused> {
+    let parsed = parse_statements(stmts, ctx)?;
+    let h = adopted.hash();
+    let start = if let Some(k) = parsed.iter().rposition(|p| p.new_roots.hash() == h) {
+        k + 1
+    } else if parsed.first().is_some_and(|p| p.old_hash == h) {
+        0
+    } else if parsed.is_empty() {
+        return Ok(adopted.clone());
+    } else {
+        return Err(Refused::with("rotation", "adopted root set not on the chain"));
+    };
+    walk_parsed(stmts, &parsed, start, adopted)
+}
+
+/// The walk of `stmts` from statement `start` on, beginning at the set `from`, every statement walked (no shortcut
+/// past later statements): the store's known-chain rule walks a configuration's statements after the release's
+/// prefix from the release's end set this way.
+pub fn walk_rotation_from(stmts: &[Json], start: usize, from: &Roots, ctx: &Context) -> Result<Roots, Refused> {
+    let parsed = parse_statements(stmts, ctx)?;
+    if start > parsed.len() {
+        return Err(Refused::with("rotation", "start beyond the chain"));
+    }
+    walk_parsed(stmts, &parsed, start, from)
+}
+
+/// Every statement's fields and values, checked whether it is walked or not.
+fn parse_statements(stmts: &[Json], ctx: &Context) -> Result<Vec<Statement>, Refused> {
     let genesis = Json::Str(hex(&ctx.genesis_hash));
     let mut parsed = Vec::with_capacity(stmts.len());
     for (k, st) in stmts.iter().enumerate() {
@@ -641,17 +668,12 @@ pub fn walk_rotation(stmts: &[Json], adopted: &Roots, ctx: &Context) -> Result<R
         };
         parsed.push(values.ok_or_else(|| Refused::with("rotation", "statement values"))?);
     }
-    let h = adopted.hash();
-    let start = if let Some(k) = parsed.iter().rposition(|p| p.new_roots.hash() == h) {
-        k + 1
-    } else if parsed.first().is_some_and(|p| p.old_hash == h) {
-        0
-    } else if parsed.is_empty() {
-        return Ok(adopted.clone());
-    } else {
-        return Err(Refused::with("rotation", "adopted root set not on the chain"));
-    };
-    let mut cur = adopted.clone();
+    Ok(parsed)
+}
+
+/// Walks `stmts[start..]` from `from`: each statement's old set must be the current one, signed by both thresholds.
+fn walk_parsed(stmts: &[Json], parsed: &[Statement], start: usize, from: &Roots) -> Result<Roots, Refused> {
+    let mut cur = from.clone();
     for (st, p) in stmts[start..].iter().zip(&parsed[start..]) {
         if p.old_hash != cur.hash() {
             return Err(Refused::with("rotation", "old set hash"));

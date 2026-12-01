@@ -1632,7 +1632,9 @@ fn unfinished_writes_that_would_roll_back_or_are_not_verified_are_refused_and_ch
     let equivocation = std::fs::read(twin.state()).unwrap();
     for (what, bytes) in [("unverified root set", crafted_bytes.clone()), ("newer root epoch", newer_epoch), ("other network", foreign), ("equivocation", equivocation)] {
         std::fs::write(&tmp, &bytes).unwrap();
-        assert_eq!(code(State::load(&home.0, &compiled)), "state", "{what}");
+        let e = State::load(&home.0, &compiled).unwrap_err();
+        assert_eq!(e.code, "state", "{what}");
+        assert!(e.detail.contains(store::TMP_FILE), "{what}: the refusal names the file: {}", e.detail);
         assert_eq!(std::fs::read(home.state()).unwrap(), main, "{what}: the main file is untouched");
         assert_eq!(std::fs::read(&tmp).unwrap(), bytes, "{what}: the unfinished write is kept for the owner");
     }
@@ -1698,4 +1700,121 @@ fn notes_report_outdated_or_divergent_root_sets_and_older_releases() {
     assert_eq!(st3.notes(), vec![store::Note::FreshState]);
     let st3 = State::load(&home3.0, &r2).unwrap();
     assert!(st3.notes().is_empty(), "{:?}", st3.notes());
+}
+
+#[test]
+fn a_forged_statement_returning_to_the_retired_set_does_not_bypass_the_known_chain() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let b = f.keys.roots(&["root-d", "root-x"], 2);
+    let s1 = rotation(&f, 1, &f.roots, &b, &[names[0], names[1], "root-d", "root-x"]);
+    let home = Home::new("forged-return");
+    let mut st = State::load(&home.0, &f.compiled(1, None)).unwrap();
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    let c1 = Compiled::new(f.chain(), f.genesis(), 1, b.clone(), Some(&f.config_with(Some(&["root-d", "root-x"]), |x| {
+        set(x, "sequence", Json::Int(5));
+        set(x, "roots", b.to_json());
+        set(x, "rotation", Json::Arr(vec![s1.clone()]));
+    }))).unwrap();
+    let mut st = State::load(&home.0, &c1).unwrap();
+    // The retired set copies s1 and appends an unsigned statement "back to A": §8.5 alone would skip it.
+    let forged = rotation(&f, 2, &b, &f.roots, &[]);
+    let attack = f.config_with(None, |x| {
+        set(x, "sequence", Json::Int(12));
+        set(x, "rotation", Json::Arr(vec![s1.clone(), forged]));
+    });
+    let before = std::fs::read(home.state()).unwrap();
+    assert_eq!(code(st.accept_config(&attack, Channel::Https, f.now(), 0)), "rotation-behind");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    // The owner's configuration on the release's chain still moves the node on.
+    let owner = f.config_with(Some(&["root-d", "root-x"]), |x| {
+        set(x, "sequence", Json::Int(13));
+        set(x, "roots", b.to_json());
+        set(x, "rotation", Json::Arr(vec![s1.clone()]));
+    });
+    assert_eq!(st.accept_config(&owner, Channel::Https, f.now(), 0).unwrap().roots, b);
+}
+
+#[test]
+fn unfinished_writes_already_carried_past_by_the_release_are_recovered_not_refused() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let x = f.keys.roots(&["root-d", "root-x"], 2);
+    let z = f.keys.roots(&["root-d", "root-e2-c"], 2);
+    let s1 = rotation(&f, 1, &f.roots, &x, &[names[0], names[1], "root-d", "root-x"]);
+    let s2 = rotation(&f, 2, &x, &z, &["root-d", "root-x", "root-e2-c"]);
+    let release = |roots: &Roots, signers: &[&str], chain: Vec<Json>| {
+        Compiled::new(f.chain(), f.genesis(), 1, roots.clone(), Some(&f.config_with(Some(signers), |b| {
+            set(b, "sequence", Json::Int(5));
+            set(b, "roots", roots.to_json());
+            set(b, "rotation", Json::Arr(chain));
+        })))
+        .unwrap()
+    };
+    let r2 = release(&x, &["root-d", "root-x"], vec![s1.clone()]);
+    let r3 = release(&z, &["root-d", "root-e2-c"], vec![s1.clone(), s2.clone()]);
+    let a0 = f.compiled(1, None);
+    // (a) A revocation's rename was lost; R2's load merged it and moved on to X, then crashed before removing the
+    // unfinished write. The next load must not refuse it.
+    let home = Home::new("carried-past");
+    drop(State::load(&home.0, &a0).unwrap());
+    let next = next_state(&home, &a0, |s| {
+        s.accept_revocation(&f.notice(1, &f.roots, junk_key(21), &names), f.now(), 0).unwrap();
+    });
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    let st = State::load(&home.0, &r2).unwrap();
+    assert_eq!(st.roots(), &x);
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    let st = State::load(&home.0, &r2).unwrap();
+    assert!(st.is_revoked(&junk_key(21)) && st.roots() == &x);
+    assert!(!home.0.join(store::TMP_FILE).exists());
+    // (c) R2's rotation follow was lost (unfinished write on X), then R3 (A -> X -> Z) runs: it carries the node to Z.
+    let home2 = Home::new("carried-past-2");
+    drop(State::load(&home2.0, &a0).unwrap());
+    let followed = next_state(&home2, &r2, |_| {});
+    std::fs::write(home2.0.join(store::TMP_FILE), &followed).unwrap();
+    let st = State::load(&home2.0, &r3).unwrap();
+    assert_eq!((st.roots(), st.rotation_index()), (&z, 2));
+    // An unadopted unfinished write on a set nothing confirms still adds its revocations and changes no root.
+    let evil = f.keys.roots(&["attacker", "beacon-new"], 2);
+    let home3 = Home::new("carried-past-3");
+    drop(State::load(&home3.0, &a0).unwrap());
+    let lone = Home::new("carried-past-3-tmp");
+    crafted_state(&f, &lone, 1, &evil, None, &[(junk_key(22), 1, false)]);
+    std::fs::write(home3.0.join(store::TMP_FILE), std::fs::read(lone.state()).unwrap()).unwrap();
+    let st = State::load(&home3.0, &a0).unwrap();
+    assert_eq!(st.roots(), &f.roots);
+    assert!(st.is_revoked(&junk_key(22)));
+}
+
+#[test]
+fn notes_tell_a_node_ahead_of_its_release_and_an_empty_release_chain_reports_a_foreign_set() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    // (a) A release before any rotation (empty chain on A); the node adopted a rotation A -> evil (stolen A).
+    let evil = f.keys.roots(&["attacker", "beacon-new"], 2);
+    let to_evil = rotation(&f, 1, &f.roots, &evil, &[names[0], names[1], "attacker", "beacon-new"]);
+    let home = Home::new("notes-ahead");
+    let c0 = f.compiled(1, Some(&f.config(5)));
+    let mut st = State::load(&home.0, &c0).unwrap();
+    st.accept_config(&f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "sequence", Json::Int(11));
+        set(b, "roots", evil.to_json());
+        set(b, "rotation", Json::Arr(vec![to_evil]));
+    }), Channel::Https, f.now(), 0).unwrap();
+    let st = State::load(&home.0, &c0).unwrap();
+    assert!(st.notes().contains(&store::Note::RootsAheadOfRelease), "{:?}", st.notes());
+    // A foreign set with nothing adopted under an empty release chain: off the chain.
+    let home2 = Home::new("notes-empty-off");
+    crafted_state(&f, &home2, 1, &evil, None, &[]);
+    assert!(State::load(&home2.0, &c0).unwrap().notes().contains(&store::Note::RootsOffReleaseChain));
+}
+
+#[test]
+fn anchors_out_of_canonical_range_are_refused_not_a_panic() {
+    let f = Fixture::new();
+    let home = Home::new("literal-anchors");
+    let bad = Compiled { chain_id: 1 << 60, genesis_hash: f.genesis(), root_epoch: 1, roots: f.roots.clone(), default: None };
+    assert_eq!(code(State::load(&home.0, &bad)), "compiled");
+    assert!(!home.state().exists());
 }
