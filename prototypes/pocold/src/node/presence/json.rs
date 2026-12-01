@@ -5,7 +5,7 @@
 //! it. It refuses non-ASCII bytes, duplicate keys (after unescaping), numbers with a sign, fraction or exponent,
 //! integers above 2^53 − 1 and `null`: values the canonical form cannot hold, so refusing them while parsing gives the
 //! code the reference checker gives them later (its callers map both to one code). It also refuses nesting deeper than
-//! [`MAX_DEPTH`], the library's own bound (see there). Strings are kept unescaped; a lone surrogate escape becomes
+//! [`MAX_DEPTH`] (VA-SPEC §8.3). Strings are kept unescaped; a lone surrogate escape becomes
 //! U+FFFD, which no check accepts either (every accepted string is printable ASCII).
 use super::Refused;
 use std::collections::BTreeMap;
@@ -14,15 +14,12 @@ use std::collections::BTreeMap;
 pub const MAX_JSON_INT: u64 = (1 << 53) - 1;
 /// A configuration or revocation document, on every path (check-in, HTTPS, import, beacon).
 pub const MAX_DOCUMENT: usize = 65_536;
-/// Nesting bound of the parser. A valid body nests 6 levels where it is constrained (a rotation statement's root keys),
-/// but the signature list of a rotation statement that the walk does not reach is not constrained (§8.5 step 6), so
-/// any bound is observable. The reference checker has no explicit bound: Python's recursion limit stops it, at a depth
-/// that depends on the interpreter (a body: about 330 levels on Python 3.11, about 500 on 3.12 and later; an
-/// envelope: about 990 on 3.11, about 9,997 on 3.12 and later), past which it raises a recursion error. Where the
-/// reference decides a document the library gives the same code: it decides alone the bodies nested between the
-/// reference's limit and 1,000 levels, and refuses an envelope nested deeper than 1,000 levels with `envelope`, as
-/// the reference does on 3.12 and later up to its limit. 1,000 levels need
-/// about 0.4 MB of stack in a release build and about 1.5 MB in a debug build (`deep_documents_fit_a_small_stack`).
+/// Nesting bound of the parser (VA-SPEC §8.3, normative): at most 1,000 arrays and objects inside one another; a
+/// deeper document is refused while parsing, as the reference checker does, and the golden vectors
+/// `envelope-nesting-1001`, `body-nesting-1001` and `schema-nesting-1000` pin it. A valid body nests 6 levels where it is
+/// constrained, but the signature list of a rotation statement that the walk does not reach is not (§8.5 step 6), so
+/// the bound is observable. 1,000 levels need about 0.4 MB of stack in a release build and about 1.5 MB in a debug
+/// build (`deep_documents_fit_a_small_stack`).
 pub const MAX_DEPTH: usize = 1000;
 
 /// A parsed value. Objects keep their keys sorted by byte value, which is the canonical order.

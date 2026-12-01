@@ -583,7 +583,11 @@ bytes refused, serializes the result canonically, and refuses the document unles
 - numbers: non-negative integers without sign, fraction, exponent or leading zero, at most 2^53 − 1 (the same value
   on every platform, JavaScript and C# included);
 - `true` and `false`; no `null`;
-- hex values: `0x` and lowercase digits, fixed length (20-byte addresses, 32-byte hashes, 65-byte signatures).
+- hex values: `0x` and lowercase digits, fixed length (20-byte addresses, 32-byte hashes, 65-byte signatures);
+- nesting: at most 1,000 arrays and objects inside one another, counted outside strings. A deeper document is refused
+  while it is parsed, with the code of the document being parsed (`envelope` for the envelope, `body-canonical` for a
+  body), so every implementation decides every input. A valid body nests at most 6 levels where it is constrained.
+  Golden vectors: `envelope-nesting-1001`, `body-nesting-1001` and `schema-nesting-1000` (1,000 levels parse).
 
 ### 8.4 Documents
 **Envelope** (configurations and revocation notices), at most 65,536 bytes on every path (check-in, HTTPS, import,
@@ -971,10 +975,11 @@ functions port the reference checker check by check and reproduce every `expect`
 beacon, endpoint, URL and answer-filter vectors (`tests/presence_config.rs`). The owner tool `pocol-observer-config`
 and `pocol-sign --tip` are described in `development/public-network/KEYS.md`. Nothing calls the library from the node
 yet. These choices go beyond the text above:
-1. **Parser bound.** The strict parser refuses nesting deeper than 1,000 levels. This bound is the library's own rule.
+1. **Parser bound.** Normative since owner approval (2026-12-01): §8.3 bounds nesting at 1,000 levels, the reference
+   checker applies it explicitly before parsing (with ample recursion headroom), and three golden vectors pin it.
    - Most of a valid body nests at most 6 levels, but the signatures of a rotation statement that the walk does not
      reach have no shape rule (§8.5 step 6), so any bound can be observed.
-   - The reference checker has no explicit bound. Python's recursion limit stops it at a depth that depends on the
+   - Before the bound was normative, Python's recursion limit stopped the reference at a depth that depended on the
      interpreter, measured as follows:
 
      | Python | Body | Envelope |
@@ -982,13 +987,9 @@ yet. These choices go beyond the text above:
      | 3.11 | about 330 levels | about 990 levels |
      | 3.12 and later | about 500 levels | about 9,997 levels |
 
-     Past its limit the reference raises a recursion error instead of refusing.
-   - Where the reference decides a document, the library gives the same code:
-     - Bodies nested between the reference's limit and 1,000 levels are decided by the library alone.
-     - An envelope nested deeper than 1,000 levels is refused with `envelope`. The reference refuses it the same way
-       on Python 3.12 and later, up to about 9,997 levels; elsewhere it fails with a recursion error.
-   - For review: the bound could be made normative in §8.3 and in the reference checker, with a vector. That would
-     change B1's merged files, so B2 leaves it to the owner.
+     Past its limit the reference raised a recursion error instead of refusing. With the explicit bound and the raised
+     recursion limit, the reference and the library now decide every input the same way on Python 3.11, 3.12 and
+     3.13 (all three regenerate the vectors byte for byte).
    - 1,000 levels need about 0.4 MB of stack in a release build and about 1.5 MB in a debug build.
    - Values the canonical form cannot hold are refused while parsing, with the code the reference checker gives them
      later: `null`, signs, fractions, exponents and integers above 2^53 − 1.
@@ -999,16 +1000,45 @@ yet. These choices go beyond the text above:
    - the adopted signed document (hex);
    - the revoked keys, each with its epoch and whether it was listed when revoked.
 
-   How it is written:
-   - It is replaced atomically (temporary file, fsync, rename, then a best-effort directory fsync on Unix) before a
-     change takes effect. A write that fails leaves the file and the state in memory unchanged.
-   - Durability is not guaranteed across a power loss on Windows, or where the directory fsync fails. There, a power
-     loss right after the rename can bring back the previous file: a lower sequence, or a revocation lost until its
-     notice arrives again.
+   How it is written (owner decision 2026-12-01, existing dependencies only):
+   - A new temporary file (`observers-state.json.tmp`; created exclusively, mode 0600 on Unix, write-through on
+     Windows) is written and flushed (`fsync`; F_FULLFSYNC on Apple; FlushFileBuffers on Windows).
+   - Unix: the directory is synced before the rename (so an unfinished write survives for recovery) and after it.
+     Windows: the rename is `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` (std's rename as the fallback, which also
+     replaces a target that a scanner holds open), then the renamed file is flushed.
+   - A write that fails before the rename leaves the file and the state in memory unchanged. A sync that fails after
+     the rename is reported as "durability unconfirmed" (`Note::DurabilityUnconfirmed`), never ignored silently and
+     never turned into an error that would let memory and disk disagree.
+   - Real power-cut behaviour on Windows is tested on a VM hard reset in the G1 drills (`KEYS.md`).
    - One process owns the file. Two states opened on one home overwrite each other's changes.
+
+   How a power loss or a crash is recovered (`State::load`):
+   - A leftover temporary file (`.tmp`, or `.merge` from an interrupted recovery) that does not decode was never
+     acknowledged and is discarded.
+   - One that decodes is not trusted for that alone. It must be for the same network, of no higher root epoch than
+     the running release, and a successor of the main file. Its revoked keys are added (revocation only restricts).
+     Its root set, position, sequence and adopted document are taken only when its root set is the stored one, or is
+     reached from it by signed rotation statements walked forward (or, with the main file missing, is on the running
+     release's own chain). Its sequence and position never go back, and another document under the same sequence is
+     refused.
+   - Anything that fails these checks stops presence (`state`) and leaves every file in place for the owner.
+   - A recovery writes through its own temporary file (`.merge`). The unfinished write is removed only once the
+     merged state is in place with confirmed durability, so a crash during recovery loses nothing.
+   - A corrupted main file is never repaired automatically.
+
+   First installation or lost state:
+   - After the first state file, `observers-state.created` is written; a state file from an earlier build gains it at
+     its next load.
+   - No state file, no usable unfinished write and no marker: a first installation (`Note::FreshState`).
+   - No state file but the marker: the state was lost. Presence stays off (`state-lost`) until the owner restores the
+     file or calls `State::reset_after_loss`, after which every sealed notice is imported again.
+   - Losing every presence file together, marker included (a wiped home or a new device), cannot be told from a
+     first installation. Such a node starts from its release's anchors (its compiled default carries the current
+     chain) and gets its revocations back from the sealed notices and, once B3 exists, from a beacon re-scan.
    - A fresh state, and a root epoch raised by a release, are written when the state is loaded. Going back to an older
      binary therefore never brings back an older epoch's roots or adopted file.
-   - These rewrites at load add no revoked key. They may use 4 KiB beyond the file bound (a root set is at most about
+   - These rewrites at load (and a recovery, which adds only revocations the node had already accepted) may use 4 KiB
+     beyond the file bound (a root set is at most about
      350 bytes), so a recovery release still starts when the file is at its bound. If such a write fails, loading
      fails with `store` (or `revoked-store-full`, beyond that slack).
    - The compiled anchors must be values the file can hold: chain id and root epoch at most 2^53 − 1, a root epoch of
@@ -1018,8 +1048,8 @@ yet. These choices go beyond the text above:
    - a file over 16 MiB plus the 4 KiB load slack, not canonical, inconsistent or for another network;
    - a file whose adopted document no longer verifies under the stored root set.
 
-   Removing a refused file is not a repair. The fresh state that follows has forgotten every revocation, so every
-   sealed notice must then be imported again (`KEYS.md`).
+   Removing a refused file is not a repair. The marker then reports `state-lost`, and only the explicit reset starts
+   afresh, after which every sealed notice must be imported again (`KEYS.md`).
 3. **A per-epoch bound** on the revoked keys: 4,096 per root epoch, listed and unlisted together. The unlisted ones
    also stay within §8.6's 1,024. Only stolen roots can reach the bound, by adopting configurations that list fresh
    keys and revoking them.
@@ -1070,5 +1100,39 @@ yet. These choices go beyond the text above:
      has no default of the stored epoch and no listed keys; `baseline_note` reports that too. HTTPS, check-ins and import still work, and the default's keys
      stay listed, so they stay revocable when the unlisted allowance is full.
    - An adopted configuration carries its own rotation, so the stored set is then left to it.
+   - **Known chain** (owner decision 2026-12-01, R2). When the running release's default shows the stored set
+     retired (the set appears in its chain before the end), only a configuration whose rotation extends that chain
+     is adopted: the same statements, in order, compared by their statement objects. Otherwise it is refused with
+     `rotation-behind`, on every channel, the beacon included. A retired set therefore never keeps or regains
+     authority over a node that runs a release which knows of the rotation, adopted or not. Notices keep their own
+     rule (§8.6): they only remove trust, and the owner's superseded notices must keep working.
+   - **Status** (R3). `State::notes` reports:
+     - a stored set behind the release's chain (`RootsBehindRelease`) or off it (`RootsOffReleaseChain`);
+     - an older-epoch release, and a default that is not the baseline;
+     - a recovered unfinished write, a fresh state, and unconfirmed durability.
+
+     The node shows these and never stops anything else because of them.
 5. **Beacon calldata gas** is 21,000 + 16 per non-zero byte + 4 per zero byte (Cancun), the exact gas of a call to
    the code-less beacon address.
+6. **Isolation, and requirements for B3 and B6** (owner decision 2026-12-01, R4; recorded here, not implemented in
+   B2).
+   - **Isolation.** Every presence failure (a refused document, a refused, lost or unwritable state file, an
+     unconfirmed write) is a code returned to the presence code alone. It turns presence off or shows a note, and
+     never stops or slows mining, consensus, transactions, wallets or normal chain synchronization. B3, B5 and B6
+     keep that boundary.
+   - **B3 beacon cursor.** The beacon scan position is stored inside the presence state file and written with every
+     adoption or revocation. A state that goes back after a power loss rewinds the cursor with it, so the chain
+     delivers the same notices again.
+   - **B3 re-scan.** After any change of the stored root set, B3 re-checks the beacon candidates it skipped as
+     signed by other roots, from a bounded list. Unsigned hints that are cheap to forge never trigger network fetches.
+   - **B3 and B6 ordering.** After a node has been offline longer than `configFetchSec`, beacon notices apply at
+     once. Beacon configurations wait until one HTTPS or check-in round has completed successfully.
+   - **A failed HTTPS attempt never lowers a check.** A configuration from any channel is adopted only under every
+     rule of §8.5–§8.7 and the store rules above (sequence, rotation position, known chain). Failing, timing out or
+     being blocked on HTTPS never makes a stale or attacker-signed configuration acceptable, and never releases the
+     wait on beacon configurations. They stay paused until a fetch succeeds, while notices keep applying.
+   - **Beacon-carried root rotations stay prohibited** (§8.7 rule 1; owner decisions D7-A and 2026-12-01).
+7. **Filesystem.** The engine home must be on a local journaled or copy-on-write filesystem: ext4, XFS, btrfs, ZFS,
+   APFS, NTFS, or f2fs on Android. It must not be on FAT or exFAT, which can lose both names in a crash, nor on a
+   network filesystem (NFS, SMB), where directory syncs may be no-ops. The node does not check this; `KEYS.md`
+   gives the recovery procedures.

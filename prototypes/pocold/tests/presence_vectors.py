@@ -345,6 +345,10 @@ SCHEMA_ROTATION = 'pocol-observer-rotation-v1'
 SCHEMA_REVOCATION = 'pocol-observer-revocation-v1'
 
 MAX_DOCUMENT = 65536
+# VA-SPEC §8.3: a document nested deeper than this many arrays and objects is refused before it is parsed, so every
+# implementation decides every input (the recursion limit below leaves Python ample room within the bound).
+MAX_DEPTH = 1000
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
 MAX_JSON_INT = (1 << 53) - 1
 MAX_SEQUENCE_JUMP = 1 << 32
 MAX_VALIDITY = 200 * 86400
@@ -430,12 +434,37 @@ def _refuse_float(_):
     raise Refused('float')
 
 
+def nesting_depth(text):
+    """The deepest nesting of arrays and objects, outside strings (a quote inside a string is escaped)."""
+    depth = deepest = 0
+    in_string = escaped = False
+    for c in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == '\\':
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in '[{':
+            depth += 1
+            deepest = max(deepest, depth)
+        elif c in ']}':
+            depth -= 1
+    return deepest
+
+
 def strict_json(raw):
-    """json.loads with duplicate keys, floats, NaN/Infinity and non-ASCII refused; raises Refused('json')."""
+    """json.loads with duplicate keys, floats, NaN/Infinity, non-ASCII and nesting deeper than MAX_DEPTH refused;
+    raises Refused('json')."""
     try:
         text = raw.decode('ascii')
     except UnicodeDecodeError:
         raise Refused('json', 'non-ASCII byte')
+    if nesting_depth(text) > MAX_DEPTH:
+        raise Refused('json', 'nesting depth')
     try:
         return json.loads(text, object_pairs_hook=_no_dupes, parse_float=_refuse_float,
                           parse_constant=_refuse_constant)
@@ -1505,6 +1534,14 @@ def config_vectors(gen):
             ('body-null', good_body.replace(b'"revoked":false', b'"revoked":null', 1), 'No null.'),
             ('body-non-ascii', good_body.replace(b'PoCol test', b'PoCol t\xc3\xa9st', 1), 'ASCII only.')]:
         add(name, envelope_like(raw, gen, name, ab), ctx(), why)
+    # VA-SPEC §8.3 nesting bound: 1,001 levels are refused while parsing, in the envelope and in the body; 1,000 levels
+    # parse, so the body below reaches the schema check.
+    add('envelope-nesting-1001', b'{"body":"x","signatures":[' + b'[' * 999 + b']' * 999 + b']}', ctx(),
+        'The envelope nests 1,001 arrays and objects: refused while parsing (VA-SPEC 8.3).')
+    add('body-nesting-1001', envelope_like(b'[' * 1001 + b']' * 1001, gen, 'body-nesting-1001', ab), ctx(),
+        'The body nests 1,001 arrays: refused while parsing (VA-SPEC 8.3).')
+    add('schema-nesting-1000', envelope_like(b'[' * 1000 + b']' * 1000, gen, 'schema-nesting-1000', ab), ctx(),
+        'The body nests exactly 1,000 arrays: it parses and is canonical, so the schema check refuses it.')
     two = envelope_like(good_body.replace(b'"PoCol test"', b'"PoCol t\\u0065st"', 1), gen, 'two-step1', ab)
     add('envelope-whitespace-and-body-escape', two.replace(b'","signatures":', b'", "signatures":', 1), ctx(),
         'Two faults: envelope whitespace and an escape in the body. The body\'s characters are checked first '
@@ -2338,7 +2375,7 @@ def attach_expectations(doc):
 
 # Each vector's intended outcome, by name prefix: 'valid' accepts, anything else must refuse with this code.
 INTENT = {
-    'configs': {'size-': 'size', 'envelope-not-object': 'envelope', 'envelope-extra-key': 'envelope',
+    'configs': {'size-': 'size', 'envelope-nesting-': 'envelope', 'envelope-not-object': 'envelope', 'envelope-extra-key': 'envelope',
                 'envelope-uppercase-hex': 'envelope', 'envelope-duplicate-key': 'envelope',
                 'envelope-whitespace': 'envelope-canonical', 'envelope-whitespace-and-body': 'body-canonical', 'envelope-key-order': 'envelope-canonical',
                 'size-64-kib-not-canonical': 'envelope-canonical', 'size-empty': 'size', 'body-': 'body-canonical',

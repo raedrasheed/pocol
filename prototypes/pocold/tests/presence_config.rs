@@ -135,7 +135,7 @@ fn config_result(r: Result<Accepted, Refused>) -> Value {
 fn configurations_match_every_vector() {
     let doc = vectors();
     let configs = doc["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 120);
+    assert_eq!(configs.len(), 123);
     let mut codes = BTreeSet::new();
     for e in configs {
         let c = Ctx::new(&e["context"]);
@@ -1203,8 +1203,17 @@ fn a_default_that_does_not_lead_from_the_stored_set_is_reported_and_its_keys_sta
     let v = st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_REVOCATION, &f.notice(1, &f.roots, listed[1], &names)), f.now(), 0).unwrap();
     assert!(matches!(v, BeaconVerdict::Revocation(ref r) if r.listed), "{v:?}");
     assert_eq!(code(st.accept_revocation(&f.notice(1, &f.roots, junk_key(9999), &names), f.now(), 0)), "revoked-full");
-    // HTTPS still adopts a configuration signed by the stored set.
-    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    // The release shows R0 retired (by s1, however badly signed in the default): a configuration that ignores the
+    // release's chain is refused, and the owner's configuration carrying a properly signed s1 moves the node on.
+    assert!(st.notes().contains(&store::Note::RootsBehindRelease));
+    assert_eq!(code(st.accept_config(&f.config(11), Channel::Https, f.now(), 0)), "rotation-behind");
+    let s1 = rotation(&f, 1, &f.roots, &r1, &[names[0], names[1]]);
+    let proper = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(11));
+        set(b, "roots", r1.to_json());
+        set(b, "rotation", Json::Arr(vec![s1]));
+    });
+    assert_eq!(st.accept_config(&proper, Channel::Https, f.now(), 0).unwrap().roots, r1);
 }
 
 #[test]
@@ -1257,7 +1266,8 @@ fn an_adopted_node_takes_its_position_from_the_running_release_so_a_retired_set_
     assert_eq!((st.roots(), st.rotation_index()), (&x, 3));
     // The retired Y cuts the chain short before its return: refused, and nothing is written.
     let before = std::fs::read(home.state()).unwrap();
-    assert_eq!(code(st.accept_config(&doc(&["root-e2-a", "root-e2-b"], 11, &y, vec![s1.clone(), s2.clone()]), Channel::Https, f.now(), 0)), "rotation-back");
+    // (The known-chain rule refuses it first: R4 shows X retired by s4.)
+    assert_eq!(code(st.accept_config(&doc(&["root-e2-a", "root-e2-b"], 11, &y, vec![s1.clone(), s2.clone()]), Channel::Https, f.now(), 0)), "rotation-behind");
     assert_eq!(std::fs::read(home.state()).unwrap(), before);
     // The owner's configuration with the whole chain walks on to Z.
     st.accept_config(&doc(&["root-d", "root-e2-c"], 12, &z, vec![s1, s2, s3, s4]), Channel::Https, f.now(), 0).unwrap();
@@ -1296,19 +1306,20 @@ fn compiled_anchors_the_state_file_could_not_hold_are_refused() {
 }
 
 #[test]
-fn a_failed_write_at_load_leaves_the_stored_epoch_and_reports_store() {
+fn an_unreadable_unfinished_write_or_a_failed_write_at_load_leaves_the_stored_epoch() {
     let f = Fixture::new();
     let home = Home::new("load-write");
     let e1 = f.compiled(1, None);
     let mut st = State::load(&home.0, &e1).unwrap();
     st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
     let before = std::fs::read(home.state()).unwrap();
-    // The temporary file's name is taken by a directory: the epoch raise cannot be written.
-    let tmp = home.state().with_extension("json.tmp");
+    // The temporary file's name is taken by something unreadable (a directory): it cannot be judged, so presence
+    // stays off (`state`) and nothing is written, the stored epoch included.
+    let tmp = home.0.join(store::TMP_FILE);
     std::fs::create_dir(&tmp).unwrap();
     let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
     let e2 = Compiled::new(f.chain(), f.genesis(), 2, roots2, None).unwrap();
-    assert_eq!(code(State::load(&home.0, &e2)), "store");
+    assert_eq!(code(State::load(&home.0, &e2)), "state");
     assert_eq!(std::fs::read(home.state()).unwrap(), before);
     std::fs::remove_dir(&tmp).unwrap();
     assert_eq!(State::load(&home.0, &e2).unwrap().root_epoch(), 2);
@@ -1433,4 +1444,258 @@ fn adversarial_documents_on_the_store_change_nothing() {
     assert_eq!(std::fs::read(home.state()).unwrap(), snapshot, "no refused document changes the stored state");
     assert!(!st.is_revoked(&f.observer_keys()[0]));
     assert!(Path::new(&home.state()).exists());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Crash, interrupted-write, missing-state, corrupted-state, rollback and adversarial recovery (owner decision
+// 2026-12-01). A power loss after the temporary file was synced but before its rename was durable leaves the old main
+// file and the complete new state under the temporary name; these tests build exactly those files.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The bytes the store writes for `home`'s state after `change` (made on a copy, so `home` keeps the old file).
+fn next_state(home: &Home, compiled: &Compiled, change: impl FnOnce(&mut State)) -> Vec<u8> {
+    let scratch = Home::new(&format!("next-{}", home.0.file_name().unwrap().to_string_lossy()));
+    std::fs::copy(home.state(), scratch.state()).unwrap();
+    let mut st = State::load(&scratch.0, compiled).unwrap();
+    change(&mut st);
+    std::fs::read(scratch.state()).unwrap()
+}
+
+fn files(home: &Home) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(&home.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_lost_rename_after_a_revocation_or_an_adoption_is_recovered_from_the_unfinished_write() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let compiled = f.compiled(1, None);
+    let home = Home::new("lost-rename");
+    let mut st = State::load(&home.0, &compiled).unwrap();
+    assert!(st.notes().contains(&store::Note::FreshState));
+    assert!(home.0.join(store::MARKER_FILE).exists(), "the creation marker follows the first state file");
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    let old = std::fs::read(home.state()).unwrap();
+    // (1) A revocation whose rename was lost.
+    let key = f.observer_keys()[0];
+    let next = next_state(&home, &compiled, |s| {
+        s.accept_revocation(&f.notice(1, &f.roots, key, &names), f.now(), 0).unwrap();
+    });
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    let st = State::load(&home.0, &compiled).unwrap();
+    assert!(st.is_revoked(&key), "the acknowledged revocation is not lost");
+    assert!(st.notes().contains(&store::Note::RecoveredUnfinishedWrite));
+    assert_eq!(std::fs::read(home.state()).unwrap(), next, "the recovered state is written");
+    assert!(!home.0.join(store::TMP_FILE).exists() && !home.0.join(store::MERGE_FILE).exists());
+    // (2) An adoption (higher sequence, same roots) whose rename was lost.
+    std::fs::write(home.state(), &old).unwrap();
+    let next = next_state(&home, &compiled, |s| {
+        s.accept_config(&f.config(12), Channel::Https, f.now(), 0).unwrap();
+    });
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    assert_eq!(State::load(&home.0, &compiled).unwrap().sequence(), 12, "the accepted sequence is not rolled back");
+    // (3) A rotation whose rename was lost: the new set, walked from the stored one with its signatures, is kept.
+    std::fs::write(home.state(), &old).unwrap();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let mut keys: Vec<_> = f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect();
+    keys.sort();
+    let r1 = Roots { keys, threshold: 2 };
+    let s1 = rotation(&f, 1, &f.roots, &r1, &[names[0], names[1]]);
+    let rotated = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(12));
+        set(b, "roots", r1.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone()]));
+    });
+    let next = next_state(&home, &compiled, |s| {
+        s.accept_config(&rotated, Channel::Https, f.now(), 0).unwrap();
+    });
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    let st = State::load(&home.0, &compiled).unwrap();
+    assert_eq!((st.roots(), st.rotation_index(), st.sequence()), (&r1, 1, 12), "no rollback of trusted roots or position");
+    // (4) An unfinished write that never completed (torn): discarded, the old state stands.
+    std::fs::write(home.state(), &old).unwrap();
+    std::fs::write(home.0.join(store::TMP_FILE), &next[..next.len() / 2]).unwrap();
+    let st = State::load(&home.0, &compiled).unwrap();
+    assert_eq!(st.sequence(), 11);
+    assert!(!home.0.join(store::TMP_FILE).exists());
+}
+
+#[test]
+fn a_crash_during_recovery_and_a_missing_main_file_are_recovered_without_losing_revocations() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let compiled = f.compiled(1, None);
+    let home = Home::new("missing-main");
+    let mut st = State::load(&home.0, &compiled).unwrap();
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    st.accept_revocation(&f.notice(1, &f.roots, junk_key(1), &names), f.now(), 0).unwrap();
+    let next = next_state(&home, &compiled, |s| {
+        s.accept_revocation(&f.notice(1, &f.roots, junk_key(2), &names), f.now(), 0).unwrap();
+    });
+    // The main file vanished (a delete-then-rename filesystem) and the unfinished write remains.
+    std::fs::remove_file(home.state()).unwrap();
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    // A crash in the middle of an earlier recovery also left a torn merge file.
+    std::fs::write(home.0.join(store::MERGE_FILE), &next[..40]).unwrap();
+    let st = State::load(&home.0, &compiled).unwrap();
+    assert!(st.is_revoked(&junk_key(1)) && st.is_revoked(&junk_key(2)));
+    assert_eq!(st.sequence(), 11);
+    assert_eq!(files(&home), vec![store::MARKER_FILE.to_string(), STATE_FILE.to_string()]);
+    // A crash after the merged state was renamed but before the unfinished write was removed: a no-op merge.
+    std::fs::write(home.0.join(store::TMP_FILE), &next).unwrap();
+    let before = std::fs::read(home.state()).unwrap();
+    let st2 = State::load(&home.0, &compiled).unwrap();
+    assert_eq!(st2, st);
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    assert!(!home.0.join(store::TMP_FILE).exists());
+}
+
+#[test]
+fn a_lost_state_is_told_from_a_first_installation_and_is_only_reset_explicitly() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let compiled = f.compiled(1, None);
+    // First installation: no state, no unfinished write, no marker.
+    let home = Home::new("lost-state");
+    let mut st = State::load(&home.0, &compiled).unwrap();
+    st.accept_revocation(&f.notice(1, &f.roots, junk_key(7), &names), f.now(), 0).unwrap();
+    // The state file is deleted (the natural but wrong "fix"): the marker shows a state existed. Presence stays off;
+    // the revocation is never silently forgotten.
+    std::fs::remove_file(home.state()).unwrap();
+    assert_eq!(code(State::load(&home.0, &compiled)), "state-lost");
+    assert_eq!(files(&home), vec![store::MARKER_FILE.to_string()], "nothing is written");
+    // A torn unfinished write does not count as a state either.
+    std::fs::write(home.0.join(store::TMP_FILE), b"{\"adopted\":").unwrap();
+    assert_eq!(code(State::load(&home.0, &compiled)), "state-lost");
+    // The owner's explicit reset refuses while any state or unfinished write exists, then starts afresh.
+    assert_eq!(code(State::reset_after_loss(&home.0, &compiled)), "state");
+    std::fs::remove_file(home.0.join(store::TMP_FILE)).unwrap();
+    let st = State::reset_after_loss(&home.0, &compiled).unwrap();
+    assert!(!st.is_revoked(&junk_key(7)) && st.notes().contains(&store::Note::FreshState));
+    assert_eq!(code(State::reset_after_loss(&home.0, &compiled)), "state");
+    // Without the marker a torn unfinished write is an interrupted first installation: a fresh state.
+    let home2 = Home::new("first-install-torn");
+    std::fs::write(home2.0.join(store::TMP_FILE), b"{\"adopted\":").unwrap();
+    assert!(State::load(&home2.0, &compiled).unwrap().notes().contains(&store::Note::FreshState));
+    assert_eq!(files(&home2), vec![store::MARKER_FILE.to_string(), STATE_FILE.to_string()]);
+    // An existing state file without a marker (written by an earlier build) gains the marker at load.
+    std::fs::remove_file(home2.0.join(store::MARKER_FILE)).unwrap();
+    State::load(&home2.0, &compiled).unwrap();
+    assert!(home2.0.join(store::MARKER_FILE).exists());
+}
+
+#[test]
+fn unfinished_writes_that_would_roll_back_or_are_not_verified_are_refused_and_change_nothing() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let compiled = f.compiled(1, None);
+    let home = Home::new("rollback");
+    let mut st = State::load(&home.0, &compiled).unwrap();
+    let older = std::fs::read(home.state()).unwrap();
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    st.accept_revocation(&f.notice(1, &f.roots, junk_key(3), &names), f.now(), 0).unwrap();
+    let tmp = home.0.join(store::TMP_FILE);
+    // An older write (sequence 0) carrying one more revocation: the revocation is added, nothing goes back.
+    let o = Home::new("rollback-older");
+    std::fs::write(o.state(), &older).unwrap();
+    let mut os = State::load(&o.0, &compiled).unwrap();
+    os.accept_revocation(&f.notice(1, &f.roots, junk_key(4), &names), f.now(), 0).unwrap();
+    std::fs::write(&tmp, std::fs::read(o.state()).unwrap()).unwrap();
+    let st = State::load(&home.0, &compiled).unwrap();
+    assert_eq!(st.sequence(), 11, "the accepted sequence is not rolled back");
+    assert!(st.is_revoked(&junk_key(3)) && st.is_revoked(&junk_key(4)), "both revocations are kept");
+    let main = std::fs::read(home.state()).unwrap();
+    // Self-consistent but unverified: an attacker's root set with its own signed configuration (it decodes).
+    let evil = f.keys.roots(&["attacker", "beacon-new", "root-d"], 2);
+    let evil_doc = f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "sequence", Json::Int(50));
+        set(b, "roots", evil.to_json());
+    });
+    let crafted = Home::new("rollback-crafted");
+    crafted_state(&f, &crafted, 1, &evil, Some((&evil_doc, 50)), &[]);
+    let crafted_bytes = std::fs::read(crafted.state()).unwrap();
+    // A newer root epoch than this release, another network, and the same sequence with another document.
+    let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
+    let e2home = Home::new("rollback-e2");
+    std::fs::write(e2home.state(), &main).unwrap();
+    drop(State::load(&e2home.0, &Compiled::new(f.chain(), f.genesis(), 2, roots2, None).unwrap()).unwrap());
+    let newer_epoch = std::fs::read(e2home.state()).unwrap();
+    // (Decodable: nothing adopted, so no signature binds it to its network.)
+    let foreign = String::from_utf8(older.clone()).unwrap().replace(&format!("\"chainId\":{}", f.chain()), "\"chainId\":7").into_bytes();
+    let twin = Home::new("rollback-twin");
+    crafted_state(&f, &twin, 1, &f.roots, Some((&f.config_with(None, |b| {
+        set(b, "sequence", Json::Int(11));
+        set(b, "configUrls", Json::Arr(vec![Json::Str("https://other.example.test/observers.pocol.json".into())]));
+    }), 11)), &[(junk_key(3), 1, false)]);
+    let equivocation = std::fs::read(twin.state()).unwrap();
+    for (what, bytes) in [("unverified root set", crafted_bytes.clone()), ("newer root epoch", newer_epoch), ("other network", foreign), ("equivocation", equivocation)] {
+        std::fs::write(&tmp, &bytes).unwrap();
+        assert_eq!(code(State::load(&home.0, &compiled)), "state", "{what}");
+        assert_eq!(std::fs::read(home.state()).unwrap(), main, "{what}: the main file is untouched");
+        assert_eq!(std::fs::read(&tmp).unwrap(), bytes, "{what}: the unfinished write is kept for the owner");
+    }
+    // With the main file missing, the attacker's self-consistent file is not trusted either.
+    std::fs::remove_file(&tmp).unwrap();
+    let lone = Home::new("rollback-lone");
+    std::fs::write(lone.0.join(store::TMP_FILE), &crafted_bytes).unwrap();
+    assert_eq!(code(State::load(&lone.0, &compiled)), "state");
+    assert!(!lone.state().exists());
+    // A corrupted main file is never repaired from an unfinished write: presence stays off for the owner to decide.
+    let mut torn = main.clone();
+    torn.truncate(main.len() - 3);
+    std::fs::write(home.state(), &torn).unwrap();
+    std::fs::write(&tmp, &main).unwrap();
+    assert_eq!(code(State::load(&home.0, &compiled)), "state");
+    assert_eq!(std::fs::read(home.state()).unwrap(), torn);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_state_file_is_private_and_writes_confirm_their_durability() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let home = Home::new("private");
+    let mut st = State::load(&home.0, &f.compiled(1, None)).unwrap();
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    assert_eq!(std::fs::metadata(home.state()).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!st.notes().iter().any(|n| matches!(n, store::Note::DurabilityUnconfirmed(_))), "{:?}", st.notes());
+    assert!(State::load(&home.0, &f.compiled(1, None)).unwrap().notes().is_empty());
+}
+
+#[test]
+fn notes_report_outdated_or_divergent_root_sets_and_older_releases() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let x = f.keys.roots(&["root-d", "root-x"], 2);
+    let z = f.keys.roots(&["root-d", "root-e2-c"], 2);
+    let s1 = rotation(&f, 1, &f.roots, &x, &[names[0], names[1], "root-d", "root-x"]);
+    let s2 = rotation(&f, 2, &x, &z, &["root-d", "root-x", "root-e2-c"]);
+    let r2 = Compiled::new(f.chain(), f.genesis(), 1, z.clone(), Some(&f.config_with(Some(&["root-d", "root-e2-c"]), |b| {
+        set(b, "sequence", Json::Int(5));
+        set(b, "roots", z.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone(), s2.clone()]));
+    }))).unwrap();
+    // Adopted on X, then the release shows X retired by s2: behind.
+    let home = Home::new("notes-behind");
+    let mut st = State::load(&home.0, &f.compiled(1, None)).unwrap();
+    st.accept_config(&f.config_with(Some(&["root-d", "root-x"]), |b| {
+        set(b, "sequence", Json::Int(10));
+        set(b, "roots", x.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone()]));
+    }), Channel::Https, f.now(), 0).unwrap();
+    let st = State::load(&home.0, &r2).unwrap();
+    assert!(st.notes().contains(&store::Note::RootsBehindRelease), "{:?}", st.notes());
+    // Captured onto a set the release's chain does not contain: off the chain.
+    let evil = f.keys.roots(&["attacker", "beacon-new"], 2);
+    let home2 = Home::new("notes-off");
+    crafted_state(&f, &home2, 1, &evil, None, &[]);
+    assert!(State::load(&home2.0, &r2).unwrap().notes().contains(&store::Note::RootsOffReleaseChain));
+    // On the release's own end set: nothing to report.
+    let home3 = Home::new("notes-clean");
+    let st3 = State::load(&home3.0, &r2).unwrap();
+    assert_eq!(st3.notes(), vec![store::Note::FreshState]);
+    let st3 = State::load(&home3.0, &r2).unwrap();
+    assert!(st3.notes().is_empty(), "{:?}", st3.notes());
 }

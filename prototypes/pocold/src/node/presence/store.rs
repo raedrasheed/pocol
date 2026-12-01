@@ -1,29 +1,38 @@
 //! The adopted observer-configuration state (VA-SPEC §8.5, §8.6; revision 5 §2.4): the root epoch, the root set
 //! reached by rotation, the highest adopted sequence, the adopted signed document and the revoked set, kept together
-//! in one file of the engine home and replaced atomically (temporary file, fsync, rename, then a best-effort
-//! directory fsync on Unix). One process owns the file: two `State`s on one home overwrite each other's changes.
+//! in one file of the engine home. One process owns the file: two `State`s on one home overwrite each other's changes.
 //!
+//! - **Isolation.** Every failure here is returned as a [`Refused`] code for presence alone (no panic, no exit, no
+//!   global state); the node turns presence off and keeps mining, consensus, transactions, wallets and chain
+//!   synchronization running (VA-SPEC §8.18 item 6).
+//! - **Durable writes** ([`write_atomic`]). A new temporary file is written and flushed; on Unix the directory is
+//!   synced before and after the rename, on Windows the rename is write-through and the renamed file is flushed. A
+//!   failed sync after the rename is reported ([`Note::DurabilityUnconfirmed`]), never silently ignored.
+//! - **Recovery** ([`State::load`]). A temporary file left by a power loss is merged only after it is validated as a
+//!   successor (revocations are added; roots, position and sequence never go back; nothing is trusted merely because
+//!   it decodes). A main file that vanished is told from a first installation by [`MARKER_FILE`]; when safe recovery
+//!   cannot be established, presence fails closed (`state` or `state-lost`).
 //! - **Anti-rollback.** A configuration is adopted only with a higher sequence than the stored one, and only after
-//!   the new state is written; `now = max(wall clock, synced head time)`. The write survives a power loss when the
-//!   directory fsync succeeds; where it fails, and on Windows, which has none, a power loss right after the rename
-//!   can bring back the previous file (a lower sequence, or a revocation lost until its notice comes again). A release with a higher compiled root epoch
+//!   the new state is written; `now = max(wall clock, synced head time)`. A release with a higher compiled root epoch
 //!   replaces the roots and resets the sequence to 0 (an attacker who pushed the sequence to its maximum cannot
-//!   freeze clients) and keeps the revoked set. That raise is written at once, so going back to an older binary
-//!   never brings back the old epoch's roots or adopted file; a binary with a lower compiled epoch keeps the stored
-//!   state. A release of the same epoch whose compiled default carries a rotation from the stored root set to the
-//!   compiled one moves the stored set along it (only while nothing is adopted; an adopted configuration carries
-//!   its own rotation), so the default can serve as the beacon's baseline. The state records the stored set's
-//!   position in the epoch's chain (`rotationIndex`, the length of the longest chain known to end at it; it only
-//!   grows, also from the running release's default whether or not anything is adopted). A chain may return to an
-//!   earlier set (VA-SPEC §8.5 allows it), so that walk, and any adopted configuration that moves the stored set
-//!   (`rotation-back` otherwise), must start at or after it: neither an older release nor a chain cut short before a
-//!   return walks the stored set back onto a retired one. A release without a default knows no position (0), so it
-//!   may compile only the epoch's first root set (KEYS.md).
+//!   freeze clients) and keeps the revoked set; that raise is written at once, so going back to an older binary never
+//!   brings back the old epoch's roots or adopted file, and a binary with a lower compiled epoch keeps the stored
+//!   state ([`Note::OlderEpochRelease`]).
+//! - **Rotation position and known chain.** A release of the same epoch whose compiled default carries a rotation
+//!   from the stored root set to the compiled one moves the stored set along it (only while nothing is adopted). The
+//!   state records the stored set's position in the epoch's chain (`rotationIndex`, the length of the longest chain
+//!   known to end at it; it only grows, also from the running release's default whether or not anything is adopted).
+//!   A chain may return to an earlier set (VA-SPEC §8.5 allows it), so that walk, and any adopted configuration that
+//!   moves the stored set (`rotation-back` otherwise), must start at or after it. When the running release shows the
+//!   stored set retired, only a configuration extending the release's chain is adopted (`rotation-behind`), so a
+//!   retired set never keeps or regains authority over the node; [`State::notes`] reports a stored set behind or off
+//!   the release's chain. A release without a default knows no position (0), so it may compile only the epoch's first
+//!   root set (KEYS.md). Beacon-carried rotations stay prohibited (§8.7 rule 1, owner decision D7-A).
 //! - **Revocation is permanent.** A verified notice adds its key with the epoch it was revoked under; nothing removes
 //!   it. Unlisted keys are bounded per root epoch ([`REVOKED_UNLISTED_MAX`]). A notice for a key the adopted
 //!   configuration (or, before any adoption, the compiled default of the epoch) lists is accepted. The default's keys
 //!   stay listed even when its rotation does not lead from the stored set; it is then no beacon baseline, which
-//!   [`State::baseline_note`] reports.
+//!   [`State::baseline_note`] and [`State::notes`] report.
 //! - **Bounded per root epoch, never silently weakened.** The keys revoked under one root epoch are bounded too
 //!   ([`EPOCH_REVOKED_MAX`]), a limit that only stolen roots can reach (by adopting configurations that list fresh
 //!   keys and revoking them). Room is reserved for every key the baseline lists: a configuration is adopted only if
@@ -33,13 +42,14 @@
 //!   configuration re-admit one. Two exceptions, both refused with `revoked-store-full` rather than weakened: the
 //!   file as a whole is bounded by [`MAX_STATE_BYTES`], which some 40 to 50 separately compromised root epochs, each
 //!   filled to its bound, would reach (every change that grows the file is then refused, a listed revocation
-//!   included); and the compiled-default path below. The rewrites at load (a raised epoch, a rotation followed) add
-//!   no revoked key and may use [`LOAD_SLACK`] bytes more, so a recovery release still starts at the bound. The
-//!   writer never writes a file the reader would refuse.
+//!   included); and the compiled-default path below. The rewrites at load (a raised epoch, a rotation followed, a
+//!   recovery) may use [`LOAD_SLACK`] bytes more, so a recovery release still starts at the bound. The writer never
+//!   writes a file the reader would refuse.
 //! - **Fail-safe reader.** A state file that is oversized, not canonical, inconsistent, for another network, or whose
 //!   adopted document no longer verifies under the stored root set is refused with code `state`, never reset or
-//!   repaired: presence stays off until the owner restores a good copy. Removing the file is not a repair: the fresh
-//!   state it leads to has forgotten every revocation, so every sealed notice must then be imported again.
+//!   repaired: presence stays off until the owner restores a good copy. Deleting it is not a repair: the marker then
+//!   reports `state-lost`, and only the explicit [`State::reset_after_loss`] starts afresh, after which every sealed
+//!   notice must be imported again (KEYS.md).
 use super::config::{
     self, beacon_verdict, verify_config, verify_revocation, Accepted, BeaconVerdict, Channel, Config, Context,
     Revocation, Roots, REVOKED_UNLISTED_MAX,
@@ -52,6 +62,13 @@ use std::path::{Path, PathBuf};
 
 /// The state file in the engine home.
 pub const STATE_FILE: &str = "observers-state.json";
+/// The temporary file of a normal write: present after a crash or power loss before its rename was durable.
+pub const TMP_FILE: &str = "observers-state.json.tmp";
+/// The temporary file of a recovery write (so recovery never overwrites the unfinished write it recovers).
+pub const MERGE_FILE: &str = "observers-state.json.merge";
+/// Written once, after the first state file: its presence with no state file means the state was lost, not that this
+/// is a first installation (see [`State::load`]).
+pub const MARKER_FILE: &str = "observers-state.created";
 pub const SCHEMA_STATE: &str = "pocol-presence-state-v1";
 /// At most 64 observers of at most 2 keys.
 pub const MAX_LISTED_KEYS: usize = 2 * config::MAX_OBSERVERS;
@@ -136,7 +153,8 @@ pub struct RevokedKey {
 }
 
 /// The adopted state. Every change is written (see the module doc on durability) before it takes effect in memory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Two states are equal when they hold the same file content for the same release (load-time notes aside).
+#[derive(Clone, Debug)]
 pub struct State {
     path: PathBuf,
     chain_id: u64,
@@ -154,34 +172,93 @@ pub struct State {
     default: Option<Config>,
     /// The running release compiles a lower root epoch than the stored one (a binary run after a root-epoch release).
     older_release: bool,
+    /// Load-time facts and the last write's durability, for [`State::notes`] (never written to the file).
+    recovered: bool,
+    fresh: bool,
+    durability: Option<String>,
+}
+
+impl PartialEq for State {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.path, self.encode(), &self.default, self.older_release) == (&o.path, o.encode(), &o.default, o.older_release)
+    }
+}
+impl Eq for State {}
+
+/// What the node reports about its presence state (shown by status; none of these stops mining, consensus,
+/// transactions, wallets or chain synchronization).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// The stored root set appears in the running release's rotation chain before its end: the release shows it
+    /// retired. Only configurations extending that chain are adopted (`rotation-behind`).
+    RootsBehindRelease,
+    /// The stored root set is not on the running release's rotation chain at all (a fork, or a release whose default
+    /// lacks earlier statements).
+    RootsOffReleaseChain,
+    /// The running release compiles a lower root epoch than the stored one.
+    OlderEpochRelease,
+    /// The compiled default is not on the stored root set, so the beacon has no baseline until an adoption.
+    DefaultNotBaseline,
+    /// An unfinished write was found at load and merged after full validation.
+    RecoveredUnfinishedWrite,
+    /// No state existed: a first installation (indistinguishable from the loss of every presence file).
+    FreshState,
+    /// The last write was renamed into place but its directory sync failed: it may not survive a power loss.
+    DurabilityUnconfirmed(String),
 }
 
 impl State {
-    /// The state in `home`. A missing file is a fresh state from the compiled anchors; any other unreadable, oversized
-    /// or inconsistent file is refused with code `state`. A fresh state, a raised root epoch and a rotation followed are
-    /// written before they are returned (`store` if that write fails, `revoked-store-full` past the load slack), so the
-    /// stored epoch and position never go back.
+    /// The state in `home`, or `state` / `state-lost` (presence stays off; nothing else is affected).
+    ///
+    /// - The main file is read and fully decoded; one that is unreadable, oversized, inconsistent or for another
+    ///   network is refused and left untouched.
+    /// - A leftover temporary file ([`TMP_FILE`], [`MERGE_FILE`]) is an unfinished write. One that does not decode was
+    ///   never acknowledged and is discarded. One that decodes is merged only after it is validated against the main
+    ///   file (or, without one, the compiled anchors): its revoked keys are added (revocation only ever restricts), and
+    ///   its root set, position, sequence and adopted document are taken only when they verify as a successor (same
+    ///   network, no higher root epoch than this release, a higher or equal sequence, and a root set that is the
+    ///   stored one or is reached from it by signed rotation statements walked forward). Anything else is refused:
+    ///   a file that merely decodes is never trusted.
+    /// - No main file and no usable temporary file: a first installation, unless [`MARKER_FILE`] exists, which means
+    ///   the state was lost (`state-lost`, until the owner restores it or calls [`State::reset_after_loss`]).
+    /// - A raised root epoch, a rotation followed, a recovery and a fresh state are written before they are returned
+    ///   (`store` if that write fails), so the stored epoch, position, sequence and revocations never go back.
     pub fn load(home: &Path, compiled: &Compiled) -> Result<State, Refused> {
         let path = home.join(STATE_FILE);
-        let raw = match std::fs::File::open(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let s = State::fresh(path, compiled);
-                s.write()?;
+        let main = read_bounded(&path)?;
+        let mut candidates = Vec::new();
+        let mut garbage = Vec::new();
+        for name in [MERGE_FILE, TMP_FILE] {
+            let p = home.join(name);
+            if let Some(raw) = read_bounded(&p)? {
+                match State::decode(path.clone(), &raw) {
+                    Ok(c) => candidates.push((p, c)),
+                    Err(_) => garbage.push(p),
+                }
+            }
+        }
+        let marker = home.join(MARKER_FILE);
+        let main_missing = main.is_none();
+        let (mut s, mut dirty) = match main {
+            Some(raw) => (State::decode(path.clone(), &raw)?, false),
+            None if candidates.is_empty() => {
+                if marker.exists() {
+                    return Err(Refused::with(
+                        "state-lost",
+                        "the presence state file is missing although one existed: restore it (KEYS.md) or reset it after loss",
+                    ));
+                }
+                // A first installation: nothing to recover and no sign that a state ever existed.
+                let mut s = State::fresh(path, compiled);
+                s.fresh = true;
+                s.durability = s.write_with(MAX_STATE_BYTES, TMP_FILE)?;
+                remove_all(&garbage);
+                s.durability = s.durability.take().or(write_marker(&marker));
                 return Ok(s);
             }
-            Err(e) => return Err(Refused::with("state", format!("cannot open {}: {e}", path.display()))),
-            Ok(f) => {
-                let mut raw = Vec::new();
-                f.take((MAX_STATE_BYTES + LOAD_SLACK) as u64 + 1)
-                    .read_to_end(&mut raw)
-                    .map_err(|e| Refused::with("state", format!("cannot read {}: {e}", path.display())))?;
-                raw
-            }
+            // The main file is gone but an unfinished write remains: rebuild from the compiled anchors and merge it.
+            None => (State::fresh(path.clone(), compiled), true),
         };
-        if raw.len() > MAX_STATE_BYTES + LOAD_SLACK {
-            return Err(Refused::with("state", "file too large"));
-        }
-        let mut s = State::decode(path, &raw)?;
         if s.chain_id != compiled.chain_id || s.genesis_hash != compiled.genesis_hash {
             return Err(Refused::with("state", "the state belongs to another network"));
         }
@@ -192,7 +269,10 @@ impl State {
             s.rotation_index = compiled.rotation_index();
             s.sequence = 0;
             s.adopted = None;
-            s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
+            dirty = true;
+        }
+        for (_, c) in &candidates {
+            dirty |= s.absorb(c, compiled, main_missing)?;
         }
         if compiled.root_epoch == s.root_epoch {
             // The running release's chain may show the stored set further along than recorded (the chain returned to
@@ -201,7 +281,7 @@ impl State {
             if let Some(k) = compiled.default.as_ref().and_then(|d| config::rotation_start(&d.rotation, &s.roots)) {
                 if k as u64 > s.rotation_index {
                     s.rotation_index = k as u64;
-                    s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
+                    dirty = true;
                 }
             }
         }
@@ -209,34 +289,121 @@ impl State {
             // A release of the same epoch after a rotation: when its default's statements lead from the stored set to
             // the compiled one (signatures checked here), starting at or after the stored position in the chain, the
             // stored set moves with it.
-            let forward = |d: &Config| config::rotation_start(&d.rotation, &s.roots).is_some_and(|k| k as u64 >= s.rotation_index);
-            if let Some(d) = compiled.default.as_ref().filter(|d| forward(d)) {
-                let empty = BTreeSet::new();
-                let ctx = Context {
-                    chain_id: s.chain_id,
-                    genesis_hash: s.genesis_hash,
-                    root_epoch: s.root_epoch,
-                    roots: &s.roots,
-                    stored_sequence: 0,
-                    wall_clock: d.issued_at,
-                    head_time: 0,
-                    revoked: &empty,
-                    channel: Channel::Import,
-                    baseline: None,
-                    listed: &empty,
-                    unlisted_in_epoch: 0,
-                };
-                if matches!(config::walk_rotation(&d.rotation, &s.roots, &ctx), Ok(r) if r == compiled.roots) {
+            if let Some(d) = compiled.default.as_ref() {
+                if s.walks_forward(&d.rotation, &compiled.roots) {
                     s.roots = compiled.roots.clone();
                     s.rotation_index = compiled.rotation_index();
-                    s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
+                    dirty = true;
                 }
             }
         }
         // The default of this epoch lists the keys; it is the beacon's baseline only on the stored root set.
         s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
         s.older_release = compiled.root_epoch < s.root_epoch;
+        s.recovered = !candidates.is_empty();
+        if dirty {
+            // A recovery writes through its own temporary file, so the unfinished write stays intact until the merged
+            // state is in place; the merged state is checked by the reader's own rules first.
+            let tmp = if candidates.is_empty() { TMP_FILE } else { MERGE_FILE };
+            State::decode(s.path.clone(), &s.encode())
+                .map_err(|e| Refused::with("state", format!("the merged state would not load again: {e}")))?;
+            s.durability = s.write_with(MAX_STATE_BYTES + LOAD_SLACK, tmp)?;
+        }
+        // The unfinished writes go only once their content is in a state file whose durability is confirmed; otherwise
+        // they stay, and the next load merges them again (a no-op by then).
+        if s.durability.is_none() {
+            remove_all(&candidates.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
+        }
+        remove_all(&garbage);
+        if !marker.exists() {
+            s.durability = s.durability.take().or(write_marker(&marker));
+        }
         Ok(s)
+    }
+
+    /// The owner's explicit reset after the state was lost ([`MARKER_FILE`] present, no state file, no unfinished
+    /// write): a fresh state from the compiled anchors. Every revocation is forgotten, so every sealed notice must be
+    /// imported again (KEYS.md); a state file or an unfinished write that still exists is never overwritten.
+    pub fn reset_after_loss(home: &Path, compiled: &Compiled) -> Result<State, Refused> {
+        for name in [STATE_FILE, TMP_FILE, MERGE_FILE] {
+            if home.join(name).exists() {
+                return Err(Refused::with("state", format!("{name} exists: move it away first, or let the node load it")));
+            }
+        }
+        let mut s = State::fresh(home.join(STATE_FILE), compiled);
+        s.fresh = true;
+        s.durability = s.write_with(MAX_STATE_BYTES, TMP_FILE)?;
+        s.durability = s.durability.take().or(write_marker(&home.join(MARKER_FILE)));
+        Ok(s)
+    }
+
+    /// Merges a decoded unfinished write `c` into `self` (see [`State::load`]); returns whether anything changed.
+    /// `from_anchors`: `self` is the compiled anchors (the main file is missing), so `c`'s root set may also be one of
+    /// the running release's own chain.
+    fn absorb(&mut self, c: &State, compiled: &Compiled, from_anchors: bool) -> Result<bool, Refused> {
+        let refuse = |d: &str| Err(Refused::with("state", format!("unfinished write not recovered: {d}")));
+        if c.chain_id != self.chain_id || c.genesis_hash != self.genesis_hash {
+            return refuse("another network");
+        }
+        if c.root_epoch > self.root_epoch {
+            return refuse("it belongs to a newer root epoch than this release: run that release");
+        }
+        let mut changed = false;
+        for (k, r) in &c.revoked {
+            if !self.revoked.contains_key(k) {
+                self.revoked.insert(*k, *r);
+                changed = true;
+            }
+        }
+        if c.root_epoch < self.root_epoch || c.sequence < self.sequence {
+            // An older write: its revocations count, its authority does not.
+            return Ok(changed);
+        }
+        let verified = c.roots == self.roots
+            || c.adopted.as_ref().is_some_and(|(_, a)| self.walks_forward(&a.rotation, &c.roots))
+            || (c.adopted.is_none() && compiled.default.as_ref().is_some_and(|d| self.walks_forward(&d.rotation, &c.roots)))
+            || (from_anchors
+                && c.root_epoch == compiled.root_epoch
+                && compiled.default.as_ref().is_some_and(|d| config::rotation_start(&d.rotation, &c.roots).is_some()));
+        if !verified {
+            return refuse("its root set is neither the stored one nor reached from it by signed rotation statements");
+        }
+        if c.sequence == self.sequence && c.adopted.as_ref().map(|a| &a.0) != self.adopted.as_ref().map(|a| &a.0) && self.adopted.is_some() {
+            return refuse("another adopted document under the same sequence");
+        }
+        let index = if c.roots == self.roots { self.rotation_index.max(c.rotation_index) } else { c.rotation_index };
+        if (c.roots.clone(), index, c.sequence) != (self.roots.clone(), self.rotation_index, self.sequence) || c.adopted != self.adopted {
+            self.roots = c.roots.clone();
+            self.rotation_index = index;
+            self.sequence = c.sequence;
+            self.adopted = c.adopted.clone();
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Whether `stmts` lead from the stored root set to `to`, starting at or after the stored position, every walked
+    /// statement signed by the old and new thresholds (§8.5 step 6).
+    fn walks_forward(&self, stmts: &[Json], to: &Roots) -> bool {
+        if !config::rotation_start(stmts, &self.roots).is_some_and(|k| k as u64 >= self.rotation_index) {
+            return false;
+        }
+        let empty = BTreeSet::new();
+        let ctx = Context {
+            chain_id: self.chain_id,
+            genesis_hash: self.genesis_hash,
+            root_epoch: self.root_epoch,
+            roots: &self.roots,
+            stored_sequence: 0,
+            wall_clock: 0,
+            head_time: 0,
+            revoked: &empty,
+            channel: Channel::Import,
+            baseline: None,
+            listed: &empty,
+            unlisted_in_epoch: 0,
+        };
+        matches!(config::walk_rotation(stmts, &self.roots, &ctx), Ok(r) if r == *to)
     }
 
     fn fresh(path: PathBuf, c: &Compiled) -> State {
@@ -252,6 +419,9 @@ impl State {
             revoked: BTreeMap::new(),
             default: c.default.clone(),
             older_release: false,
+            recovered: false,
+            fresh: false,
+            durability: None,
         }
     }
 
@@ -318,7 +488,7 @@ impl State {
         if adopted.as_ref().is_some_and(|(_, c)| c.rotation.len() as u64 > rotation_index) {
             return Err(bad("rotationIndex behind the adopted configuration's chain"));
         }
-        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None, older_release: false })
+        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None, older_release: false, recovered: false, fresh: false, durability: None })
     }
 
     /// The canonical bytes of the state file.
@@ -357,24 +527,58 @@ impl State {
 
     /// Writes the state file: `revoked-store-full` above [`MAX_STATE_BYTES`] (a file the reader would refuse is
     /// never written), `store` on an I/O failure.
-    fn write(&self) -> Result<(), Refused> {
-        self.write_within(MAX_STATE_BYTES)
-    }
-
-    fn write_within(&self, limit: usize) -> Result<(), Refused> {
+    /// Writes the state through `tmp_name`: `revoked-store-full` above `limit`, `store` on a failure before the
+    /// rename; Ok(Some(reason)) when it was renamed into place but its durability is not confirmed.
+    fn write_with(&self, limit: usize, tmp_name: &str) -> Result<Option<String>, Refused> {
         let bytes = self.encode();
         if bytes.len() > limit {
             return Err(Refused::with("revoked-store-full", "the state file would exceed its bound"));
         }
-        write_atomic(&self.path, &bytes).map_err(|e| Refused::with("store", format!("{}: {e}", self.path.display())))
+        let tmp = self.path.with_file_name(tmp_name);
+        write_atomic(&self.path, &tmp, &bytes).map_err(|e| Refused::with("store", format!("{}: {e}", self.path.display())))
     }
 
     /// Writes `next`, then makes it the state; when the write fails both the state in memory and the file are
-    /// unchanged (the rename is the last step that can fail).
-    fn commit(&mut self, next: State) -> Result<(), Refused> {
-        next.write()?;
+    /// unchanged (the rename is the last step that can fail). An unconfirmed durability is kept for [`State::notes`].
+    fn commit(&mut self, mut next: State) -> Result<(), Refused> {
+        next.durability = next.write_with(MAX_STATE_BYTES, TMP_FILE)?;
         *self = next;
         Ok(())
+    }
+
+    /// Everything the node should report about this state (empty when all is well).
+    pub fn notes(&self) -> Vec<Note> {
+        let mut out = Vec::new();
+        if self.older_release {
+            out.push(Note::OlderEpochRelease);
+        }
+        if let Some(d) = &self.default {
+            match config::rotation_start(&d.rotation, &self.roots) {
+                Some(k) if k < d.rotation.len() => out.push(Note::RootsBehindRelease),
+                None => out.push(Note::RootsOffReleaseChain),
+                _ => {}
+            }
+            if self.adopted.is_none() && d.roots != self.roots {
+                out.push(Note::DefaultNotBaseline);
+            }
+        }
+        if self.recovered {
+            out.push(Note::RecoveredUnfinishedWrite);
+        }
+        if self.fresh {
+            out.push(Note::FreshState);
+        }
+        if let Some(e) = &self.durability {
+            out.push(Note::DurabilityUnconfirmed(e.clone()));
+        }
+        out
+    }
+
+    /// The length of the running release's rotation chain when it shows the stored root set retired (the set appears
+    /// in it before its end).
+    fn behind_release(&self) -> Option<&[Json]> {
+        let d = self.default.as_ref()?;
+        config::rotation_start(&d.rotation, &self.roots).filter(|k| *k < d.rotation.len()).map(|_| d.rotation.as_slice())
     }
 
     /// The beacon's baseline: the adopted configuration of this epoch, else the compiled default of this epoch when
@@ -447,6 +651,20 @@ impl State {
         // Forward only along the epoch's chain: a configuration that moves the root set must walk from at or after the
         // position this node has reached. §8.5 alone would let a chain cut short before a return to an earlier set
         // (signed by the set retired since) move the node back onto it.
+        // Known chain (owner decision 2026-12-01, R2): when the running release shows the stored set retired, only a
+        // configuration whose rotation extends the release's chain (the same statements, in order) is adopted, so the
+        // retired set cannot keep or regain authority over this node on any channel.
+        if let Some(chain) = self.behind_release() {
+            let statement = |st: &Json| st.get("statement").cloned();
+            let extends = a.config.rotation.len() >= chain.len()
+                && chain.iter().zip(&a.config.rotation).all(|(x, y)| statement(x).is_some() && statement(x) == statement(y));
+            if !extends {
+                return Err(Refused::with(
+                    "rotation-behind",
+                    "the running release shows this node's root set retired: only a configuration extending its chain is adopted",
+                ));
+            }
+        }
         let moves = a.roots != self.roots;
         if moves && config::rotation_start(&a.config.rotation, &self.roots).is_none_or(|k| (k as u64) < self.rotation_index) {
             return Err(Refused::with(
@@ -564,27 +782,137 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     d.chunks(2).map(|p| Some(v(p[0])? << 4 | v(p[1])?)).collect()
 }
 
-/// Temporary file in the same directory, fsync, rename over `path`, then a best-effort directory fsync (Unix). An
-/// error before the rename leaves `path` unchanged and removes the temporary file; once the rename has happened the
-/// new file is the state, so a failing directory fsync is not reported as a failed write (it only weakens durability
-/// across a power loss, as in the node's other stores).
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
-    let tmp = path.with_extension("json.tmp");
+/// Replaces `path` with `bytes` through the temporary file `tmp` in the same directory, durably where the platform
+/// allows (VA-SPEC §8.18 item 2):
+/// - the temporary file is created new (any stale one removed first; mode 0600 on Unix, write-through on Windows),
+///   written and flushed (`fsync`, F_FULLFSYNC on Apple, FlushFileBuffers on Windows);
+/// - Unix: the directory is synced before the rename (so the unfinished write survives for recovery) and after it;
+/// - Windows: the rename is MoveFileExW with MOVEFILE_WRITE_THROUGH (std's rename as the fallback, which also
+///   handles a target held open by a scanner), then the renamed file is flushed.
+///
+/// An error before the rename leaves `path` unchanged and removes the temporary file. After the rename the new file
+/// is the state, so a failed sync is returned as Ok(Some(reason)) — durability unconfirmed — never as an error that
+/// would let memory and disk disagree.
+pub fn write_atomic(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<Option<String>> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut unconfirmed: Vec<String> = Vec::new();
     let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        match std::fs::remove_file(tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut f = new_file(tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        drop(f);
+        if let Err(e) = sync_dir(&dir) {
+            unconfirmed.push(format!("directory sync before the rename: {e}"));
+        }
+        rename_durably(tmp, path)
     })();
     if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
         return Err(e);
     }
-    if cfg!(unix) {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
+    if let Err(e) = sync_dir(&dir) {
+        unconfirmed.push(format!("directory sync after the rename: {e}"));
+    }
+    if cfg!(windows) {
+        if let Err(e) = std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.sync_all()) {
+            unconfirmed.push(format!("flush of the renamed file: {e}"));
         }
     }
+    Ok((!unconfirmed.is_empty()).then(|| unconfirmed.join("; ")))
+}
+
+#[cfg(unix)]
+fn new_file(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p)
+}
+
+#[cfg(windows)]
+fn new_file(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH)
+        .open(p)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn new_file(p: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(p)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?.sync_all()
+}
+
+/// Windows has no directory sync through std; the write-through rename and the flush of the renamed file stand in.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn rename_durably(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+        return Ok(());
+    }
+    std::fs::rename(from, to)
+}
+
+#[cfg(not(windows))]
+fn rename_durably(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Reads `path` within the reader's bound: None when it does not exist, `state` when it cannot be read or is too large.
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, Refused> {
+    let f = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Refused::with("state", format!("cannot open {}: {e}", path.display()))),
+        Ok(f) => f,
+    };
+    let mut raw = Vec::new();
+    f.take((MAX_STATE_BYTES + LOAD_SLACK) as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| Refused::with("state", format!("cannot read {}: {e}", path.display())))?;
+    if raw.len() > MAX_STATE_BYTES + LOAD_SLACK {
+        return Err(Refused::with("state", format!("{} is too large", path.display())));
+    }
+    Ok(Some(raw))
+}
+
+/// Writes the creation marker once (best effort: a failure is reported as unconfirmed durability).
+fn write_marker(marker: &Path) -> Option<String> {
+    if marker.exists() {
+        return None;
+    }
+    let done = new_file(marker).and_then(|mut f| {
+        f.write_all(b"pocol presence state created\n")?;
+        f.sync_all()
+    });
+    match done.and_then(|_| sync_dir(marker.parent().unwrap_or(Path::new(".")))) {
+        Ok(()) => None,
+        Err(e) => Some(format!("creation marker: {e}")),
+    }
+}
+
+fn remove_all(paths: &[PathBuf]) {
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
 }

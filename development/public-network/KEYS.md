@@ -324,6 +324,29 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
   5. Append `rotation.json` to the configuration's `rotation` list and set `roots` to the new set. The configuration
      itself is then signed by the new set.
   6. Re-sign every observer key's revocation notice under the new set (below).
+  7. Retire the old keys (next item).
+- **Retire the old keys** (owner decision 2026-12-01). A retired root threshold keeps full authority over every node
+  that has not yet learned of the rotation, and configuration expiry does not stop it: its holder can sign fresh
+  dates. So once, and only once, the rotation is in place:
+  1. **Publish and verify the new full-chain configuration.** Publish it to every configuration URL and check that a
+     node on the old set adopts it: `verify` with the old `--root`/`--threshold` walks the new statement and passes.
+  2. **Publish the release carrying the chain.** Its default carries every statement since the epoch's first compiled
+     set and ends at the new set. Verify it from every earlier set of the epoch (above). Nodes running it refuse
+     anything that does not extend that chain (`rotation-behind`).
+  3. **Securely destroy each retired key**, only after steps 1 and 2 are verified:
+     - every backup copy (overwrite the removable media, or destroy them physically);
+     - every paper copy of the backup;
+     - both written copies of its passphrase.
+  4. **Never destroy a key that stays in the new set.** A root in both sets keeps all its copies and its passphrase,
+     at its place.
+  5. **Keep the superseded revocation notices indefinitely** (below). They are what still reaches a node that has not
+     learned of the rotation.
+  6. **Record the retirement ceremony** in a dated owner-decision record. Record:
+     - the retired addresses;
+     - the new set and its hash;
+     - the configuration's sequence and SHA-256, and the release that carries the chain;
+     - what was destroyed, where, how and by whom, with two witnesses where possible;
+     - the keys that were kept because they stay in the new set.
 - **One root lost or exposed.** Rotate it out with the other two, and publish a dated notice.
 - **Two roots compromised or lost.** Ship a client release with a higher root epoch and a new root set.
   1. Run the ceremony (steps 1–5) for three new roots, and record and publish them.
@@ -366,10 +389,11 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
   - The 98-byte backup format holds only a 32-byte key, so it cannot hold a notice. Encrypting notices would need
     another format, and none is added here.
 - **Renewal.** At every root rotation and every root-epoch release, re-sign a notice for every enrolled key under
-  the new set. Keep the superseded notices, stored apart in the same way, until every configuration signed under the
-  old set or epoch has expired (at most 200 days).
-- **Emergency.** Publish the current notice **and** every superseded notice for that key that is still within its
-  window (revision 5 §2.4: "in an emergency both are published"). A client that has not yet adopted the latest root
+  the new set. **Keep every superseded notice indefinitely**, stored apart in the same way (owner decision
+  2026-12-01). A node that never learned of the rotation accepts only the notice signed by the set it holds, however
+  old.
+- **Emergency.** Publish the current notice **and** every superseded notice for that key (revision 5 §2.4: "in an
+  emergency both are published"). A client that has not yet adopted the latest root
   rotation accepts only the notice signed by the set it holds. Publish them through the beacon (below), and also
   through the configuration URLs and check-ins once B3, B5 and B6 serve them. No signing session is needed.
 - **Never re-admitted.** A revoked key is never accepted again. A replacement observer uses a new key, enrolled with a
@@ -453,6 +477,47 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 6. **Record** the transaction hash, block and document SHA-256 in the operations log, and publish the same document
    on pocol.net and the explorer.
 
+### Presence state: filesystem, durability and recovery (owner decision 2026-12-01)
+
+**Where it lives.**
+- The node's presence state is `observers-state.json` in the engine home, next to `observers-state.created`, the
+  marker that says a state existed.
+- The engine home must be on a local journaled or copy-on-write filesystem: ext4, XFS, btrfs, ZFS, APFS, NTFS, or
+  f2fs on Android.
+- It must not be on FAT or exFAT (USB sticks, some SD cards), nor on a network share (NFS, SMB). The node does not
+  check this.
+
+**What the node does by itself** (VA-SPEC §8.18 item 2).
+- Every change is written to a new temporary file, flushed, and renamed into place. A rename whose durability could
+  not be confirmed is shown as a status note.
+- After a crash or a power loss, a leftover temporary file is merged at the next start, but only if it validates as a
+  successor: same network, no higher root epoch, no lower sequence or rotation position, and root sets reached by
+  signed rotation statements. Revocations are only ever added.
+- Anything doubtful stops presence alone. Mining, consensus, transactions, wallets and chain synchronization carry
+  on.
+
+**When presence reports `state`** (a refused file or a doubtful unfinished write).
+1. Do not delete anything. Stop the node.
+2. Keep a copy of the whole engine home's `observers-state.*` files for the record.
+3. Restore the most recent good copy of `observers-state.json` from your backups, if you have one.
+4. Move a refused `observers-state.json.tmp` or `.merge` out of the home, and start the node again.
+5. If no good copy exists, follow the next case.
+
+**When presence reports `state-lost`** (the state file is missing although the marker shows one existed).
+- First restore the file as above, if a copy exists.
+- Otherwise reset it explicitly, which a later B5 tool will expose. This forgets every revocation and the rotation
+  position.
+- Then, in this order:
+  1. import the latest signed configuration, so that a rotation is followed first;
+  2. import every sealed notice issued since the epoch's first compiled set, current and superseded;
+  3. once B3 exists, let the beacon re-scan deliver the notices published on the chain.
+
+**First installation.**
+- A home with no state file, no unfinished write and no marker is a first installation.
+- So is a wiped home or a new device: losing every presence file together cannot be told apart. Such a node starts
+  from its release's anchors. Install the current release, whose default carries the current chain, then import the
+  sealed notices.
+
 **Drills before release (gate G1, on a devnet only).**
 - A pre-signed notice is published from sealed storage, after which every client and the aggregator stop using the
   key.
@@ -460,3 +525,11 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 - A notice is published into a full pool with `--tip`.
 - A notice is published in a side branch.
 - A node restarts.
+- **Windows power-cut test (scheduled under G1).** On a Windows VM:
+  1. Hard-reset the VM (power off, no shutdown) immediately after the node acknowledges each of these: a revocation,
+     an adoption of a newer root set, and a recovery.
+  2. Repeat at least 20 times each.
+  3. After each restart, check that the acknowledged change is present, or that presence reports `state` or
+     `state-lost`. A silently older state is a failure.
+  4. Record the results in the G1 evidence.
+- **The same power-cut test on a Linux machine** (ext4) and on an Android device (f2fs).
