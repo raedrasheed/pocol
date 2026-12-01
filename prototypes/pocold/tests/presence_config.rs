@@ -1775,16 +1775,98 @@ fn unfinished_writes_already_carried_past_by_the_release_are_recovered_not_refus
     std::fs::write(home2.0.join(store::TMP_FILE), &followed).unwrap();
     let st = State::load(&home2.0, &r3).unwrap();
     assert_eq!((st.roots(), st.rotation_index()), (&z, 2));
-    // An unadopted unfinished write on a set nothing confirms still adds its revocations and changes no root.
+    // Not carried past: an unadopted unfinished write on a set nothing confirms, at a position the stored state has
+    // not passed, fails closed and stays for the owner (never a silent rollback of what it recorded).
     let evil = f.keys.roots(&["attacker", "beacon-new"], 2);
     let home3 = Home::new("carried-past-3");
     drop(State::load(&home3.0, &a0).unwrap());
     let lone = Home::new("carried-past-3-tmp");
     crafted_state(&f, &lone, 1, &evil, None, &[(junk_key(22), 1, false)]);
-    std::fs::write(home3.0.join(store::TMP_FILE), std::fs::read(lone.state()).unwrap()).unwrap();
-    let st = State::load(&home3.0, &a0).unwrap();
-    assert_eq!(st.roots(), &f.roots);
-    assert!(st.is_revoked(&junk_key(22)));
+    let lone_bytes = std::fs::read(lone.state()).unwrap();
+    std::fs::write(home3.0.join(store::TMP_FILE), &lone_bytes).unwrap();
+    let main3 = std::fs::read(home3.state()).unwrap();
+    let e = State::load(&home3.0, &a0).unwrap_err();
+    assert!(e.code == "state" && e.detail.contains(store::TMP_FILE), "{e:?}");
+    assert_eq!((std::fs::read(home3.state()).unwrap(), std::fs::read(home3.0.join(store::TMP_FILE)).unwrap()), (main3, lone_bytes));
+    // A lost rotation follow (unfinished write on X, position 1), then an older release that cannot confirm X: refused,
+    // the record of X kept. The newer release recovers it.
+    let a1 = f.compiled(1, Some(&f.config(5)));
+    let home4 = Home::new("carried-past-4");
+    drop(State::load(&home4.0, &a1).unwrap());
+    let followed = next_state(&home4, &r2, |_| {});
+    std::fs::write(home4.0.join(store::TMP_FILE), &followed).unwrap();
+    assert_eq!(code(State::load(&home4.0, &a1)), "state");
+    assert!(home4.0.join(store::TMP_FILE).exists());
+    assert_eq!(State::load(&home4.0, &r2).unwrap().roots(), &x);
+    // The same with the main file missing: the older release does not drop the only record of Z.
+    let home5 = Home::new("carried-past-5");
+    drop(State::load(&home5.0, &a0).unwrap());
+    let at_z = next_state(&home5, &r3, |_| {});
+    std::fs::remove_file(home5.state()).unwrap();
+    std::fs::write(home5.0.join(store::TMP_FILE), &at_z).unwrap();
+    assert_eq!(code(State::load(&home5.0, &r2)), "state");
+    assert!(home5.0.join(store::TMP_FILE).exists() && !home5.state().exists());
+    assert_eq!(State::load(&home5.0, &r3).unwrap().roots(), &z);
+}
+
+#[test]
+fn with_the_main_file_missing_an_empty_release_chain_confirms_only_its_own_set() {
+    let f = Fixture::new();
+    let evil = f.keys.roots(&["attacker", "beacon-new"], 2);
+    let c0 = f.compiled(1, Some(&f.config(5)));
+    let home = Home::new("empty-chain-missing");
+    drop(State::load(&home.0, &c0).unwrap());
+    let evil_doc = f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "sequence", Json::Int(11));
+        set(b, "roots", evil.to_json());
+    });
+    let crafted = Home::new("empty-chain-missing-tmp");
+    crafted_state(&f, &crafted, 1, &evil, Some((&evil_doc, 11)), &[]);
+    std::fs::remove_file(home.state()).unwrap();
+    std::fs::write(home.0.join(store::TMP_FILE), std::fs::read(crafted.state()).unwrap()).unwrap();
+    assert_eq!(code(State::load(&home.0, &c0)), "state");
+    assert!(!home.state().exists());
+}
+
+#[test]
+fn refusals_of_the_main_file_name_it_and_literal_anchors_are_checked() {
+    let f = Fixture::new();
+    let home = Home::new("named-main");
+    drop(State::load(&home.0, &f.compiled(1, None)).unwrap());
+    let text = String::from_utf8(std::fs::read(home.state()).unwrap()).unwrap().replace("\"rotationIndex\":0", "\"rotationIndex\":17");
+    std::fs::write(home.state(), text).unwrap();
+    let e = State::load(&home.0, &f.compiled(1, None)).unwrap_err();
+    assert!(e.code == "state" && e.detail.starts_with(STATE_FILE), "{e:?}");
+    let zero = Compiled { chain_id: f.chain(), genesis_hash: f.genesis(), root_epoch: 0, roots: f.roots.clone(), default: None };
+    let home2 = Home::new("literal-zero");
+    assert_eq!(code(State::load(&home2.0, &zero)), "compiled");
+    assert_eq!(code(State::reset_after_loss(&home2.0, &zero)), "compiled");
+    assert!(!home2.state().exists());
+}
+
+#[test]
+fn an_unadopted_node_ahead_of_an_older_release_is_reported_ahead() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let x = f.keys.roots(&["root-d", "root-x"], 2);
+    let z = f.keys.roots(&["root-d", "root-e2-c"], 2);
+    let s1 = rotation(&f, 1, &f.roots, &x, &[names[0], names[1], "root-d", "root-x"]);
+    let s2 = rotation(&f, 2, &x, &z, &["root-d", "root-x", "root-e2-c"]);
+    let release = |roots: &Roots, signers: &[&str], chain: Vec<Json>| {
+        Compiled::new(f.chain(), f.genesis(), 1, roots.clone(), Some(&f.config_with(Some(signers), |b| {
+            set(b, "sequence", Json::Int(5));
+            set(b, "roots", roots.to_json());
+            set(b, "rotation", Json::Arr(chain));
+        })))
+        .unwrap()
+    };
+    let r2 = release(&x, &["root-d", "root-x"], vec![s1.clone()]);
+    let r3 = release(&z, &["root-d", "root-e2-c"], vec![s1, s2]);
+    let home = Home::new("ahead-unadopted");
+    drop(State::load(&home.0, &r3).unwrap());
+    let st = State::load(&home.0, &r2).unwrap();
+    assert!(st.notes().contains(&store::Note::RootsAheadOfRelease), "{:?}", st.notes());
+    assert!(!st.notes().contains(&store::Note::RootsOffReleaseChain));
 }
 
 #[test]

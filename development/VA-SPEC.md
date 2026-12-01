@@ -1021,9 +1021,13 @@ yet. These choices go beyond the text above:
      reached from it by signed rotation statements walked forward (or, with the main file missing, is on the running
      release's own chain). Its sequence and position never go back, and another document under the same sequence is
      refused.
-   - An unfinished write that adopted nothing and whose root set the running release cannot confirm (a set followed
-     at load from a release, or one the release has already carried past) contributes its revocations only; the
-     release's own walk then moves the stored set as far as it can verify.
+   - Some unfinished writes adopted nothing, and have a root set the running release cannot confirm (a set followed at
+     load from a release, or one the release has already carried past). Such a write contributes its revocations,
+     then the release's own walk moves the stored set as far as it can verify.
+   - The write's root set may be left behind only if the stored set then equals it or is strictly further along the
+     chain (a higher `rotationIndex`). Otherwise presence fails closed (`state`) and the file is kept, so a newer
+     release can recover it. A root set or position it recorded is never dropped silently.
+   - With the main file missing, a release with an empty chain confirms only its own set.
    - Anything else that fails these checks stops presence (`state`, naming the refused file) and leaves every file in
      place for the owner.
    - When nothing new has to be written, the directory is synced before the unfinished writes are removed.

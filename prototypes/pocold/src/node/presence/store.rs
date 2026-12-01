@@ -102,12 +102,7 @@ impl Compiled {
     /// The compiled anchors (code `compiled` unless the state file could hold them); a default document must verify
     /// under them (as at its own issue time).
     pub fn new(chain_id: u64, genesis_hash: [u8; 32], root_epoch: u64, roots: Roots, default_doc: Option<&[u8]>) -> Result<Self, Refused> {
-        if chain_id > json::MAX_JSON_INT || !(1..=json::MAX_JSON_INT).contains(&root_epoch) {
-            return Err(Refused::with("compiled", "chain id or root epoch out of range"));
-        }
-        if Roots::from_json(&roots.to_json()).as_ref() != Some(&roots) {
-            return Err(Refused::with("compiled", "the root set is not a valid set (2 to 7 sorted keys, threshold 2 or more)"));
-        }
+        Compiled::check_anchors(chain_id, root_epoch, &roots)?;
         let default = match default_doc {
             None => None,
             Some(doc) => {
@@ -136,6 +131,26 @@ impl Compiled {
             }
         };
         Ok(Compiled { chain_id, genesis_hash, root_epoch, roots, default })
+    }
+
+    fn check_anchors(chain_id: u64, root_epoch: u64, roots: &Roots) -> Result<(), Refused> {
+        if chain_id > json::MAX_JSON_INT || !(1..=json::MAX_JSON_INT).contains(&root_epoch) {
+            return Err(Refused::with("compiled", "chain id or root epoch out of range"));
+        }
+        if Roots::from_json(&roots.to_json()).as_ref() != Some(roots) {
+            return Err(Refused::with("compiled", "the root set is not a valid set (2 to 7 sorted keys, threshold 2 or more)"));
+        }
+        Ok(())
+    }
+
+    /// Whether `roots` is on the default's chain: its old start set or a later set (an empty chain holds only the
+    /// release's own set).
+    fn on_chain(d: &Config, roots: &Roots) -> bool {
+        if d.rotation.is_empty() {
+            *roots == d.roots
+        } else {
+            config::rotation_start(&d.rotation, roots).is_some()
+        }
     }
 
     /// The compiled set's position in the epoch's chain: the default's statements (it lists every one since the
@@ -227,7 +242,9 @@ impl State {
     /// - A raised root epoch, a rotation followed, a recovery and a fresh state are written before they are returned
     ///   (`store` if that write fails), so the stored epoch, position, sequence and revocations never go back.
     pub fn load(home: &Path, compiled: &Compiled) -> Result<State, Refused> {
+        Compiled::check_anchors(compiled.chain_id, compiled.root_epoch, &compiled.roots)?;
         let path = home.join(STATE_FILE);
+        let named = |e: Refused| Refused::with(e.code, format!("{}: {}", STATE_FILE, e.detail));
         let main = read_bounded(&path)?;
         let mut candidates = Vec::new();
         let mut garbage = Vec::new();
@@ -243,7 +260,7 @@ impl State {
         let marker = home.join(MARKER_FILE);
         let main_missing = main.is_none();
         let (mut s, mut dirty) = match main {
-            Some(raw) => (State::decode(path.clone(), &raw)?, false),
+            Some(raw) => (State::decode(path.clone(), &raw).map_err(named)?, false),
             None if candidates.is_empty() => {
                 if marker.exists() {
                     return Err(Refused::with(
@@ -263,7 +280,7 @@ impl State {
             None => (State::fresh(path.clone(), compiled), true),
         };
         if s.chain_id != compiled.chain_id || s.genesis_hash != compiled.genesis_hash {
-            return Err(Refused::with("state", "the state belongs to another network"));
+            return Err(named(Refused::with("state", "the state belongs to another network")));
         }
         if compiled.root_epoch > s.root_epoch {
             // A release with a higher root epoch: its roots, sequence 0, nothing adopted; the revoked set survives.
@@ -274,10 +291,16 @@ impl State {
             s.adopted = None;
             dirty = true;
         }
+        // Unfinished writes whose root set this release cannot confirm, to be checked once the release has moved the
+        // stored set as far as it can.
+        let mut pending = Vec::new();
         for (p, c) in &candidates {
-            dirty |= s
-                .absorb(c, compiled, main_missing)
-                .map_err(|e| Refused::with(e.code, format!("{}: {}", p.display(), e.detail)))?;
+            let name = |e: Refused| Refused::with(e.code, format!("{}: {}", p.display(), e.detail));
+            let (changed, unconfirmed) = s.absorb(c, compiled, main_missing).map_err(name)?;
+            dirty |= changed;
+            if unconfirmed {
+                pending.push((p, c));
+            }
         }
         if compiled.root_epoch == s.root_epoch {
             // The running release's chain may show the stored set further along than recorded (the chain returned to
@@ -302,6 +325,19 @@ impl State {
                 }
             }
         }
+        for (p, c) in pending {
+            // Its revocations are kept; its root set may be left behind only when the stored set is that set or
+            // strictly further along the chain: never a rollback of the root set or position it recorded.
+            if !(s.roots == c.roots || s.rotation_index > c.rotation_index) {
+                return Err(Refused::with(
+                    "state",
+                    format!(
+                        "{}: unfinished write not recovered: it records a root set this release cannot confirm, at a position the stored state has not passed (run the newer release, or see KEYS.md)",
+                        p.display()
+                    ),
+                ));
+            }
+        }
         // The default of this epoch lists the keys; it is the beacon's baseline only on the stored root set.
         s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
         s.older_release = compiled.root_epoch < s.root_epoch;
@@ -311,7 +347,7 @@ impl State {
             // state is in place; the merged state is checked by the reader's own rules first.
             let tmp = if candidates.is_empty() { TMP_FILE } else { MERGE_FILE };
             State::decode(s.path.clone(), &s.encode())
-                .map_err(|e| Refused::with("state", format!("the merged state would not load again: {e}")))?;
+                .map_err(|e| Refused::with("state", format!("recovery: the merged state would not load again ({e}); no file was changed")))?;
             s.durability = s.write_with(MAX_STATE_BYTES + LOAD_SLACK, tmp)?;
         }
         // The unfinished writes go only once their content is in a state file whose durability is confirmed; otherwise
@@ -337,6 +373,7 @@ impl State {
     /// write): a fresh state from the compiled anchors. Every revocation is forgotten, so every sealed notice must be
     /// imported again (KEYS.md); a state file or an unfinished write that still exists is never overwritten.
     pub fn reset_after_loss(home: &Path, compiled: &Compiled) -> Result<State, Refused> {
+        Compiled::check_anchors(compiled.chain_id, compiled.root_epoch, &compiled.roots)?;
         for name in [STATE_FILE, TMP_FILE, MERGE_FILE] {
             if home.join(name).exists() {
                 return Err(Refused::with("state", format!("{name} exists: move it away first, or let the node load it")));
@@ -352,7 +389,10 @@ impl State {
     /// Merges a decoded unfinished write `c` into `self` (see [`State::load`]); returns whether anything changed.
     /// `from_anchors`: `self` is the compiled anchors (the main file is missing), so `c`'s root set may also be one of
     /// the running release's own chain.
-    fn absorb(&mut self, c: &State, compiled: &Compiled, from_anchors: bool) -> Result<bool, Refused> {
+    /// Returns (changed, unconfirmed): `unconfirmed` when only the revocations were taken from a write that adopted
+    /// nothing and whose root set the release cannot confirm; [`State::load`] then checks that the stored set ends up
+    /// at or past it.
+    fn absorb(&mut self, c: &State, compiled: &Compiled, from_anchors: bool) -> Result<(bool, bool), Refused> {
         let refuse = |d: &str| Err(Refused::with("state", format!("unfinished write not recovered: {d}")));
         if c.chain_id != self.chain_id || c.genesis_hash != self.genesis_hash {
             return refuse("another network");
@@ -369,20 +409,20 @@ impl State {
         }
         if c.root_epoch < self.root_epoch || c.sequence < self.sequence {
             // An older write: its revocations count, its authority does not.
-            return Ok(changed);
+            return Ok((changed, false));
         }
         let verified = c.roots == self.roots
             || c.adopted.as_ref().is_some_and(|(_, a)| self.walks_forward(&a.rotation, &c.roots))
             || (c.adopted.is_none() && compiled.default.as_ref().is_some_and(|d| self.walks_forward(&d.rotation, &c.roots)))
             || (from_anchors
                 && c.root_epoch == compiled.root_epoch
-                && compiled.default.as_ref().is_some_and(|d| config::rotation_start(&d.rotation, &c.roots).is_some()));
+                && compiled.default.as_ref().is_some_and(|d| Compiled::on_chain(d, &c.roots)));
         if !verified {
             if c.adopted.is_none() && c.sequence == self.sequence {
                 // A write that adopted nothing (a revocation, or a root set followed at load from a release) and that
-                // the running release cannot confirm: its revocations count, its root set does not. The release's own
-                // walk below moves the stored set as far as it can verify.
-                return Ok(changed);
+                // the running release cannot confirm: its revocations count now; whether its root set may be left
+                // behind is decided after the release's own walk.
+                return Ok((changed, true));
             }
             return refuse("its root set is neither the stored one nor reached from it by signed rotation statements");
         }
@@ -397,7 +437,7 @@ impl State {
             self.adopted = c.adopted.clone();
             changed = true;
         }
-        Ok(changed)
+        Ok((changed, false))
     }
 
     /// Whether `stmts` lead from the stored root set to `to`, starting at or after the stored position, every walked
@@ -563,17 +603,19 @@ impl State {
         if let Some(d) = &self.default {
             let statement = |st: &Json| st.get("statement").cloned();
             let start = config::rotation_start(&d.rotation, &self.roots);
-            // An empty chain holds only the release's own set.
-            let on_chain = if d.rotation.is_empty() { self.roots == d.roots } else { start.is_some() };
-            let ahead = self.adopted.as_ref().is_some_and(|(_, a)| {
-                a.rotation.len() > d.rotation.len()
-                    && d.rotation.iter().zip(&a.rotation).all(|(x, y)| statement(x).is_some() && statement(x) == statement(y))
-            });
-            match (on_chain, start) {
-                (true, Some(k)) if k < d.rotation.len() => out.push(Note::RootsBehindRelease),
-                (true, _) => {}
-                (false, _) if ahead => out.push(Note::RootsAheadOfRelease),
-                (false, _) => out.push(Note::RootsOffReleaseChain),
+            let on_chain = Compiled::on_chain(d, &self.roots);
+            // Ahead: the recorded position is past the release's chain, or the adopted chain extends it.
+            let ahead = self.rotation_index > d.rotation.len() as u64
+                || self.adopted.as_ref().is_some_and(|(_, a)| {
+                    a.rotation.len() > d.rotation.len()
+                        && d.rotation.iter().zip(&a.rotation).all(|(x, y)| statement(x).is_some() && statement(x) == statement(y))
+                });
+            if ahead && self.roots != d.roots {
+                out.push(Note::RootsAheadOfRelease);
+            } else if on_chain && start.is_some_and(|k| k < d.rotation.len()) {
+                out.push(Note::RootsBehindRelease);
+            } else if !on_chain {
+                out.push(Note::RootsOffReleaseChain);
             }
             if self.adopted.is_none() && d.roots != self.roots {
                 out.push(Note::DefaultNotBaseline);
