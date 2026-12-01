@@ -302,6 +302,9 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
   beacon baseline: the node reports this. Its keys stay listed, and HTTPS, check-ins and import still work.
 - **For a root-epoch release** (below), the default carries the new `rootEpoch`, no rotation, and the new root set,
   and is signed by that set.
+- **Never ship a release without a default after a rotation.** A node records how far along the epoch's rotation
+  chain its root set is, so that a retired set can never move it back. A release without a default tells it nothing,
+  so it records position 0. Such a release may compile only the epoch's first root set, before any rotation.
 
 ### Rotation, test, revocation and recovery of root keys (steps 7–10)
 

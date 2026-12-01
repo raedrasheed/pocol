@@ -1228,6 +1228,59 @@ fn a_stored_rotation_index_that_contradicts_the_adopted_chain_is_refused() {
 }
 
 #[test]
+fn an_adopted_node_takes_its_position_from_the_running_release_so_a_retired_set_cannot_capture_it() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    // Chain of epoch 1: A -> X -> Y -> X -> Z. The attacker holds Y, retired by s3.
+    let x = f.keys.roots(&["root-d", "root-x"], 2);
+    let y = f.keys.roots(&["root-e2-a", "root-e2-b"], 2);
+    let z = f.keys.roots(&["root-d", "root-e2-c"], 2);
+    let s1 = rotation(&f, 1, &f.roots, &x, &[names[0], names[1], "root-d", "root-x"]);
+    let s2 = rotation(&f, 2, &x, &y, &["root-d", "root-x", "root-e2-a", "root-e2-b"]);
+    let s3 = rotation(&f, 3, &y, &x, &["root-d", "root-x", "root-e2-a", "root-e2-b"]);
+    let s4 = rotation(&f, 4, &x, &z, &["root-d", "root-x", "root-e2-c"]);
+    let doc = |signers: &[&str], sequence: u64, roots: &Roots, chain: Vec<Json>| {
+        f.config_with(Some(signers), |b| {
+            set(b, "sequence", Json::Int(sequence));
+            set(b, "roots", roots.to_json());
+            set(b, "rotation", Json::Arr(chain));
+        })
+    };
+    // The node adopted [s1] (on X, position 1) and missed every later configuration.
+    let home = Home::new("adopted-position");
+    let mut st = State::load(&home.0, &f.compiled(1, None)).unwrap();
+    st.accept_config(&doc(&["root-d", "root-x"], 10, &x, vec![s1.clone()]), Channel::Https, f.now(), 0).unwrap();
+    assert_eq!((st.roots(), st.rotation_index()), (&x, 1));
+    // It installs release R4 (Z, the whole chain): adopted, it stays on X, but R4 shows X at position 3.
+    let r4 = Compiled::new(f.chain(), f.genesis(), 1, z.clone(), Some(&doc(&["root-d", "root-e2-c"], 5, &z, vec![s1.clone(), s2.clone(), s3.clone(), s4.clone()]))).unwrap();
+    let mut st = State::load(&home.0, &r4).unwrap();
+    assert_eq!((st.roots(), st.rotation_index()), (&x, 3));
+    // The retired Y cuts the chain short before its return: refused, and nothing is written.
+    let before = std::fs::read(home.state()).unwrap();
+    assert_eq!(code(st.accept_config(&doc(&["root-e2-a", "root-e2-b"], 11, &y, vec![s1.clone(), s2.clone()]), Channel::Https, f.now(), 0)), "rotation-back");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    // The owner's configuration with the whole chain walks on to Z.
+    st.accept_config(&doc(&["root-d", "root-e2-c"], 12, &z, vec![s1, s2, s3, s4]), Channel::Https, f.now(), 0).unwrap();
+    let st = State::load(&home.0, &r4).unwrap();
+    assert_eq!((st.roots(), st.rotation_index(), st.sequence()), (&z, 4, 12));
+}
+
+#[test]
+fn an_older_epoch_binary_after_a_root_epoch_release_reports_that_it_has_no_baseline() {
+    let f = Fixture::new();
+    let home = Home::new("older-epoch");
+    let e1 = f.compiled(1, Some(&f.config(5)));
+    let st = State::load(&home.0, &e1).unwrap();
+    assert!(st.baseline().is_some() && st.baseline_note().is_none());
+    let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
+    drop(State::load(&home.0, &Compiled::new(f.chain(), f.genesis(), 2, roots2, None).unwrap()).unwrap());
+    let st = State::load(&home.0, &e1).unwrap();
+    assert_eq!(st.root_epoch(), 2);
+    assert!(st.baseline().is_none() && st.listed_keys().is_empty());
+    assert!(st.baseline_note().is_some_and(|n| n.contains("older root epoch")));
+}
+
+#[test]
 fn compiled_anchors_the_state_file_could_not_hold_are_refused() {
     let f = Fixture::new();
     let one = Roots { keys: vec![f.roots.keys[0]], threshold: 1 };

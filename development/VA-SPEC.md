@@ -1050,8 +1050,13 @@ yet. These choices go beyond the text above:
    - **Only forward.** §8.5 lets a chain return to an earlier set, so the stored set alone does not say where in the
      chain a node is. The state therefore records `rotationIndex`: the length of the longest chain known to end at
      the stored set. It only grows within an epoch.
-     - A fresh state, and a release whose compiled set is the stored set, record the compiled default's chain length.
+     - A fresh state records the compiled default's chain length.
+     - At every load of the same epoch, adopted or not, the running release's default raises it to the stored set's
+       last position in the default's chain. The release is trusted for this, since a higher position only ever
+       blocks walks.
      - An adopted configuration records its chain length when that is longer.
+     - A release without a default knows no position and records 0. It may therefore compile only the epoch's first
+       root set, before any rotation; every later release of the epoch carries a default.
      - The walk at load starts only at or after `rotationIndex`, so an older release run after the chain returned to
        a set never walks the stored set back onto a retired one.
      - A configuration that would move the stored set must also walk from at or after `rotationIndex`; otherwise it
@@ -1061,7 +1066,8 @@ yet. These choices go beyond the text above:
        `KEYS.md` prescribes, always pass.
    - **Baseline.** The default is the beacon's baseline only while the stored set equals the compiled one. Otherwise
      (a default missing earlier statements, an older release run after a rotation) it is not, and the state reports
-     it (`baseline_note`) instead of staying silent. HTTPS, check-ins and import still work, and the default's keys
+     it (`baseline_note`) instead of staying silent. A binary of an older root epoch, run after a root-epoch release,
+     has no default of the stored epoch and no listed keys; `baseline_note` reports that too. HTTPS, check-ins and import still work, and the default's keys
      stay listed, so they stay revocable when the unlisted allowance is full.
    - An adopted configuration carries its own rotation, so the stored set is then left to it.
 5. **Beacon calldata gas** is 21,000 + 16 per non-zero byte + 4 per zero byte (Cancun), the exact gas of a call to

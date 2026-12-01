@@ -14,9 +14,11 @@
 //!   compiled one moves the stored set along it (only while nothing is adopted; an adopted configuration carries
 //!   its own rotation), so the default can serve as the beacon's baseline. The state records the stored set's
 //!   position in the epoch's chain (`rotationIndex`, the length of the longest chain known to end at it; it only
-//!   grows). A chain may return to an earlier set (VA-SPEC §8.5 allows it), so that walk, and any adopted
-//!   configuration that moves the stored set (`rotation-back` otherwise), must start at or after it: neither an older
-//!   release nor a chain cut short before a return walks the stored set back onto a retired one.
+//!   grows, also from the running release's default whether or not anything is adopted). A chain may return to an
+//!   earlier set (VA-SPEC §8.5 allows it), so that walk, and any adopted configuration that moves the stored set
+//!   (`rotation-back` otherwise), must start at or after it: neither an older release nor a chain cut short before a
+//!   return walks the stored set back onto a retired one. A release without a default knows no position (0), so it
+//!   may compile only the epoch's first root set (KEYS.md).
 //! - **Revocation is permanent.** A verified notice adds its key with the epoch it was revoked under; nothing removes
 //!   it. Unlisted keys are bounded per root epoch ([`REVOKED_UNLISTED_MAX`]). A notice for a key the adopted
 //!   configuration (or, before any adoption, the compiled default of the epoch) lists is accepted. The default's keys
@@ -150,6 +152,8 @@ pub struct State {
     revoked: BTreeMap<[u8; 20], RevokedKey>,
     /// The compiled default, kept only when it belongs to `root_epoch`.
     default: Option<Config>,
+    /// The running release compiles a lower root epoch than the stored one (a binary run after a root-epoch release).
+    older_release: bool,
 }
 
 impl State {
@@ -189,7 +193,19 @@ impl State {
             s.sequence = 0;
             s.adopted = None;
             s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
-        } else if compiled.root_epoch == s.root_epoch && s.adopted.is_none() && s.roots != compiled.roots {
+        }
+        if compiled.root_epoch == s.root_epoch {
+            // The running release's chain may show the stored set further along than recorded (the chain returned to
+            // it since): record that position, adopted or not, so nothing can walk back from an earlier one. The
+            // release is trusted for this (it only ever blocks walks, never moves the set).
+            if let Some(k) = compiled.default.as_ref().and_then(|d| config::rotation_start(&d.rotation, &s.roots)) {
+                if k as u64 > s.rotation_index {
+                    s.rotation_index = k as u64;
+                    s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
+                }
+            }
+        }
+        if compiled.root_epoch == s.root_epoch && s.adopted.is_none() && s.roots != compiled.roots {
             // A release of the same epoch after a rotation: when its default's statements lead from the stored set to
             // the compiled one (signatures checked here), starting at or after the stored position in the chain, the
             // stored set moves with it.
@@ -217,14 +233,9 @@ impl State {
                 }
             }
         }
-        if compiled.root_epoch == s.root_epoch && s.roots == compiled.roots && compiled.rotation_index() > s.rotation_index {
-            // The release's chain ends at the stored set further along than recorded (the chain returned to this set
-            // since): record that position, so an older release can never walk back from an earlier one.
-            s.rotation_index = compiled.rotation_index();
-            s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
-        }
         // The default of this epoch lists the keys; it is the beacon's baseline only on the stored root set.
         s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
+        s.older_release = compiled.root_epoch < s.root_epoch;
         Ok(s)
     }
 
@@ -240,6 +251,7 @@ impl State {
             adopted: None,
             revoked: BTreeMap::new(),
             default: c.default.clone(),
+            older_release: false,
         }
     }
 
@@ -306,7 +318,7 @@ impl State {
         if adopted.as_ref().is_some_and(|(_, c)| c.rotation.len() as u64 > rotation_index) {
             return Err(bad("rotationIndex behind the adopted configuration's chain"));
         }
-        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None })
+        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None, older_release: false })
     }
 
     /// The canonical bytes of the state file.
@@ -376,6 +388,9 @@ impl State {
     /// The node reports it; HTTPS, check-ins and import still work, and the default's keys stay listed.
     pub fn baseline_note(&self) -> Option<&'static str> {
         match (&self.adopted, &self.default) {
+            (None, _) if self.older_release => {
+                Some("this release is for an older root epoch: no beacon baseline and no listed keys until a configuration of the stored epoch is adopted")
+            }
             (None, Some(d)) if d.roots != self.roots => {
                 Some("the compiled default's rotation does not lead from the stored root set: no beacon baseline until a configuration is adopted")
             }
