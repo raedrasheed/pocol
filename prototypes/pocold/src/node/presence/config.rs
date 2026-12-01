@@ -678,6 +678,20 @@ pub fn walk_rotation(stmts: &[Json], adopted: &Roots, ctx: &Context) -> Result<R
     Ok(cur)
 }
 
+/// Where the walk of `stmts` from `adopted` starts (VA-SPEC §8.5 step 6): after the last statement whose new set is
+/// `adopted`, else at the first statement when its old set is `adopted`; None when `adopted` is not on the chain.
+pub fn rotation_start(stmts: &[Json], adopted: &Roots) -> Option<usize> {
+    let h = adopted.hash();
+    let field = |st: &Json, k: &str| st.get("statement").and_then(|s| s.get(k)).cloned();
+    if let Some(k) = stmts.iter().rposition(|st| field(st, "newRoots").as_ref().and_then(Roots::from_json).is_some_and(|r| r.hash() == h)) {
+        return Some(k + 1);
+    }
+    if stmts.is_empty() {
+        return Some(0);
+    }
+    (field(&stmts[0], "oldRootSetHash").as_ref().and_then(hex_of::<32>) == Some(h)).then_some(0)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Acceptance (§8.5, §8.6) and eligibility (§8.8).
 // ---------------------------------------------------------------------------------------------------------------

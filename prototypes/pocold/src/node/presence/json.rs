@@ -18,9 +18,10 @@ pub const MAX_DOCUMENT: usize = 65_536;
 /// but the signature list of a rotation statement that the walk does not reach is not constrained (§8.5 step 6), so
 /// any bound is observable. The reference checker has no explicit bound: Python's recursion limit stops it, at a depth
 /// that depends on the interpreter (a body: about 330 levels on Python 3.11, about 500 on 3.12 and later; an
-/// envelope: about 990 on 3.11, none below 10,000 on 3.12 and later). Where the reference decides a document the
-/// library gives the same code: it decides alone the bodies nested between the reference's limit and 1,000 levels,
-/// and refuses an envelope nested deeper than 1,000 levels with `envelope`, as the reference does. 1,000 levels need
+/// envelope: about 990 on 3.11, about 9,997 on 3.12 and later), past which it raises a recursion error. Where the
+/// reference decides a document the library gives the same code: it decides alone the bodies nested between the
+/// reference's limit and 1,000 levels, and refuses an envelope nested deeper than 1,000 levels with `envelope`, as
+/// the reference does on 3.12 and later up to its limit. 1,000 levels need
 /// about 0.4 MB of stack in a release build and about 1.5 MB in a debug build (`deep_documents_fit_a_small_stack`).
 pub const MAX_DEPTH: usize = 1000;
 

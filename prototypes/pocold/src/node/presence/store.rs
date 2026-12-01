@@ -11,11 +11,16 @@
 //!   freeze clients) and keeps the revoked set. That raise is written at once, so going back to an older binary
 //!   never brings back the old epoch's roots or adopted file; a binary with a lower compiled epoch keeps the stored
 //!   state. A release of the same epoch whose compiled default carries a rotation from the stored root set to the
-//!   compiled one moves the stored set forward too (only while nothing is adopted; an adopted configuration carries
-//!   its own rotation), so the default can serve as the beacon's baseline.
+//!   compiled one moves the stored set along it (only while nothing is adopted; an adopted configuration carries
+//!   its own rotation), so the default can serve as the beacon's baseline. The state records how many statements of
+//!   the epoch's chain lie behind the stored set (`rotationIndex`), and that walk only starts at or after it: a
+//!   chain may return to an earlier set (VA-SPEC §8.5 allows it), and an older release run after such a return must
+//!   not walk the stored set back onto a retired one.
 //! - **Revocation is permanent.** A verified notice adds its key with the epoch it was revoked under; nothing removes
 //!   it. Unlisted keys are bounded per root epoch ([`REVOKED_UNLISTED_MAX`]). A notice for a key the adopted
-//!   configuration (or, before any adoption, the compiled default) lists is accepted.
+//!   configuration (or, before any adoption, the compiled default of the epoch) lists is accepted. The default's keys
+//!   stay listed even when its rotation does not lead from the stored set; it is then no beacon baseline, which
+//!   [`State::baseline_note`] reports.
 //! - **Bounded per root epoch, never silently weakened.** The keys revoked under one root epoch are bounded too
 //!   ([`EPOCH_REVOKED_MAX`]), a limit that only stolen roots can reach (by adopting configurations that list fresh
 //!   keys and revoking them). Room is reserved for every key the baseline lists: a configuration is adopted only if
@@ -23,9 +28,11 @@
 //!   (`revoked-full`). So a listed key stays revocable, and a release with a higher root epoch starts with an empty
 //!   allowance: junk under a compromised epoch does not block the next one. No limit drops a revoked key or lets a
 //!   configuration re-admit one. Two exceptions, both refused with `revoked-store-full` rather than weakened: the
-//!   file as a whole is bounded by [`MAX_STATE_BYTES`], which about 40 separately compromised root epochs, each
+//!   file as a whole is bounded by [`MAX_STATE_BYTES`], which some 40 to 50 separately compromised root epochs, each
 //!   filled to its bound, would reach (every change that grows the file is then refused, a listed revocation
-//!   included); and the compiled-default path below. The writer never writes a file the reader would refuse.
+//!   included); and the compiled-default path below. The rewrites at load (a raised epoch, a rotation followed) add
+//!   no revoked key and may use [`LOAD_SLACK`] bytes more, so a recovery release still starts at the bound. The
+//!   writer never writes a file the reader would refuse.
 //! - **Fail-safe reader.** A state file that is oversized, not canonical, inconsistent, for another network, or whose
 //!   adopted document no longer verifies under the stored root set is refused with code `state`, never reset or
 //!   repaired: presence stays off until the owner restores a good copy. Removing the file is not a repair: the fresh
@@ -54,7 +61,11 @@ pub const EPOCH_REVOKED_MAX: usize = 4 * REVOKED_UNLISTED_MAX;
 /// One revoked entry is at most 93 bytes in the file, so an epoch filled to its bound takes under 0.4 MB; the adopted
 /// document at most 2 + 2 × 65,536 hex characters.
 pub const MAX_STATE_BYTES: usize = 16 << 20;
-const STATE_KEYS: [&str; 8] = ["adopted", "chainId", "genesisHash", "revoked", "rootEpoch", "roots", "schema", "sequence"];
+/// Extra room for the rewrites at load, which only change the root set, the epoch and the sequence and drop nothing
+/// but the adopted document: a root set is at most about 350 bytes.
+pub const LOAD_SLACK: usize = 4096;
+const STATE_KEYS: [&str; 9] =
+    ["adopted", "chainId", "genesisHash", "revoked", "rootEpoch", "roots", "rotationIndex", "schema", "sequence"];
 
 /// What a release compiles in: the network, its root epoch and root set, and the signed default configuration.
 #[derive(Clone, Debug)]
@@ -106,6 +117,12 @@ impl Compiled {
         };
         Ok(Compiled { chain_id, genesis_hash, root_epoch, roots, default })
     }
+
+    /// The compiled set's position in the epoch's chain: the default's statements (it lists every one since the
+    /// epoch's first compiled set and ends at the compiled set), 0 without a default.
+    fn rotation_index(&self) -> u64 {
+        self.default.as_ref().map_or(0, |d| d.rotation.len() as u64)
+    }
 }
 
 /// One revoked key: the root epoch its notice was accepted under, and whether the adopted configuration listed it.
@@ -123,6 +140,8 @@ pub struct State {
     genesis_hash: [u8; 32],
     root_epoch: u64,
     roots: Roots,
+    /// Rotation statements of this epoch's chain behind `roots` (the last walked statement's `index`, 0 before any).
+    rotation_index: u64,
     sequence: u64,
     /// The adopted signed document and its body (always of `root_epoch`).
     adopted: Option<(Vec<u8>, Config)>,
@@ -133,8 +152,9 @@ pub struct State {
 
 impl State {
     /// The state in `home`. A missing file is a fresh state from the compiled anchors; any other unreadable, oversized
-    /// or inconsistent file is refused with code `state`. A fresh state and a raised root epoch are written before
-    /// they are returned (`store` if that write fails), so the stored epoch never goes back.
+    /// or inconsistent file is refused with code `state`. A fresh state, a raised root epoch and a rotation followed are
+    /// written before they are returned (`store` if that write fails, `revoked-store-full` past the load slack), so the
+    /// stored epoch and position never go back.
     pub fn load(home: &Path, compiled: &Compiled) -> Result<State, Refused> {
         let path = home.join(STATE_FILE);
         let raw = match std::fs::File::open(&path) {
@@ -146,13 +166,13 @@ impl State {
             Err(e) => return Err(Refused::with("state", format!("cannot open {}: {e}", path.display()))),
             Ok(f) => {
                 let mut raw = Vec::new();
-                f.take(MAX_STATE_BYTES as u64 + 1)
+                f.take((MAX_STATE_BYTES + LOAD_SLACK) as u64 + 1)
                     .read_to_end(&mut raw)
                     .map_err(|e| Refused::with("state", format!("cannot read {}: {e}", path.display())))?;
                 raw
             }
         };
-        if raw.len() > MAX_STATE_BYTES {
+        if raw.len() > MAX_STATE_BYTES + LOAD_SLACK {
             return Err(Refused::with("state", "file too large"));
         }
         let mut s = State::decode(path, &raw)?;
@@ -163,13 +183,16 @@ impl State {
             // A release with a higher root epoch: its roots, sequence 0, nothing adopted; the revoked set survives.
             s.root_epoch = compiled.root_epoch;
             s.roots = compiled.roots.clone();
+            s.rotation_index = compiled.rotation_index();
             s.sequence = 0;
             s.adopted = None;
-            s.write()?;
+            s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
         } else if compiled.root_epoch == s.root_epoch && s.adopted.is_none() && s.roots != compiled.roots {
             // A release of the same epoch after a rotation: when its default's statements lead from the stored set to
-            // the compiled one (signatures checked here, walked forward only), the stored set moves with it.
-            if let Some(d) = &compiled.default {
+            // the compiled one (signatures checked here), starting at or after the stored position in the chain, the
+            // stored set moves with it.
+            let forward = |d: &Config| config::rotation_start(&d.rotation, &s.roots).is_some_and(|k| k as u64 >= s.rotation_index);
+            if let Some(d) = compiled.default.as_ref().filter(|d| forward(d)) {
                 let empty = BTreeSet::new();
                 let ctx = Context {
                     chain_id: s.chain_id,
@@ -187,12 +210,13 @@ impl State {
                 };
                 if matches!(config::walk_rotation(&d.rotation, &s.roots, &ctx), Ok(r) if r == compiled.roots) {
                     s.roots = compiled.roots.clone();
-                    s.write()?;
+                    s.rotation_index = compiled.rotation_index();
+                    s.write_within(MAX_STATE_BYTES + LOAD_SLACK)?;
                 }
             }
         }
-        // The default is the baseline only on the stored root set (it always ends at the compiled one).
-        s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch && d.roots == s.roots);
+        // The default of this epoch lists the keys; it is the beacon's baseline only on the stored root set.
+        s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
         Ok(s)
     }
 
@@ -203,6 +227,7 @@ impl State {
             genesis_hash: c.genesis_hash,
             root_epoch: c.root_epoch,
             roots: c.roots.clone(),
+            rotation_index: c.rotation_index(),
             sequence: 0,
             adopted: None,
             revoked: BTreeMap::new(),
@@ -217,7 +242,10 @@ impl State {
             return Err(bad("schema or keys"));
         }
         let int = |k: &str| v.get(k).and_then(Json::int).ok_or_else(|| bad(k));
-        let (chain_id, root_epoch, sequence) = (int("chainId")?, int("rootEpoch")?, int("sequence")?);
+        let (chain_id, root_epoch, sequence, rotation_index) = (int("chainId")?, int("rootEpoch")?, int("sequence")?, int("rotationIndex")?);
+        if rotation_index > config::MAX_ROTATION as u64 {
+            return Err(bad("rotationIndex"));
+        }
         let genesis_hash = v.get("genesisHash").and_then(hex_of::<32>).ok_or_else(|| bad("genesisHash"))?;
         let roots = v.get("roots").and_then(Roots::from_json).ok_or_else(|| bad("roots"))?;
         if root_epoch < 1 {
@@ -267,7 +295,10 @@ impl State {
         if adopted.is_none() != (sequence == 0) {
             return Err(bad("sequence without an adopted configuration"));
         }
-        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, sequence, adopted, revoked, default: None })
+        if adopted.as_ref().is_some_and(|(_, c)| !c.rotation.is_empty() && c.rotation.len() as u64 != rotation_index) {
+            return Err(bad("rotationIndex differs from the adopted configuration's chain"));
+        }
+        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None })
     }
 
     /// The canonical bytes of the state file.
@@ -295,6 +326,7 @@ impl State {
                 ("revoked".to_string(), Json::Arr(revoked)),
                 ("rootEpoch".to_string(), Json::Int(self.root_epoch)),
                 ("roots".to_string(), self.roots.to_json()),
+                ("rotationIndex".to_string(), Json::Int(self.rotation_index)),
                 ("schema".to_string(), Json::Str(SCHEMA_STATE.into())),
                 ("sequence".to_string(), Json::Int(self.sequence)),
             ]
@@ -306,8 +338,12 @@ impl State {
     /// Writes the state file: `revoked-store-full` above [`MAX_STATE_BYTES`] (a file the reader would refuse is
     /// never written), `store` on an I/O failure.
     fn write(&self) -> Result<(), Refused> {
+        self.write_within(MAX_STATE_BYTES)
+    }
+
+    fn write_within(&self, limit: usize) -> Result<(), Refused> {
         let bytes = self.encode();
-        if bytes.len() > MAX_STATE_BYTES {
+        if bytes.len() > limit {
             return Err(Refused::with("revoked-store-full", "the state file would exceed its bound"));
         }
         write_atomic(&self.path, &bytes).map_err(|e| Refused::with("store", format!("{}: {e}", self.path.display())))
@@ -321,14 +357,28 @@ impl State {
         Ok(())
     }
 
-    /// The beacon's baseline: the adopted configuration of this epoch, else the compiled default of this epoch.
+    /// The beacon's baseline: the adopted configuration of this epoch, else the compiled default of this epoch when
+    /// it is on the stored root set.
     pub fn baseline(&self) -> Option<&Config> {
-        self.adopted.as_ref().map(|(_, c)| c).or(self.default.as_ref())
+        self.adopted.as_ref().map(|(_, c)| c).or(self.default.as_ref().filter(|d| d.roots == self.roots))
     }
 
-    /// Keys the adopted configuration lists (the compiled default's before any adoption).
+    /// Why the compiled default is no beacon baseline, when there is one and nothing is adopted: its rotation does not
+    /// lead from the stored root set (a default missing earlier statements, an older release run after a rotation).
+    /// The node reports it; HTTPS, check-ins and import still work, and the default's keys stay listed.
+    pub fn baseline_note(&self) -> Option<&'static str> {
+        match (&self.adopted, &self.default) {
+            (None, Some(d)) if d.roots != self.roots => {
+                Some("the compiled default's rotation does not lead from the stored root set: no beacon baseline until a configuration is adopted")
+            }
+            _ => None,
+        }
+    }
+
+    /// Keys the adopted configuration lists (the compiled default's of this epoch before any adoption, whatever its
+    /// root set).
     pub fn listed_keys(&self) -> BTreeSet<[u8; 20]> {
-        self.baseline().map(Config::listed_keys).unwrap_or_default()
+        self.adopted.as_ref().map(|(_, c)| c).or(self.default.as_ref()).map(Config::listed_keys).unwrap_or_default()
     }
 
     /// Unlisted keys revoked under the current root epoch.
@@ -382,6 +432,10 @@ impl State {
         }
         let mut next = self.clone();
         next.roots = a.roots.clone();
+        if !a.config.rotation.is_empty() {
+            // The walk ends at the chain's last set, whatever statement it started from.
+            next.rotation_index = a.config.rotation.len() as u64;
+        }
         next.sequence = a.config.sequence;
         next.adopted = Some((doc.to_vec(), a.config.clone()));
         self.commit(next)?;
@@ -433,6 +487,10 @@ impl State {
     }
     pub fn roots(&self) -> &Roots {
         &self.roots
+    }
+    /// Rotation statements of this epoch's chain behind the stored root set.
+    pub fn rotation_index(&self) -> u64 {
+        self.rotation_index
     }
     pub fn sequence(&self) -> u64 {
         self.sequence

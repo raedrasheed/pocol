@@ -980,11 +980,13 @@ yet. These choices go beyond the text above:
      | Python | Body | Envelope |
      |---|---|---|
      | 3.11 | about 330 levels | about 990 levels |
-     | 3.12 and later | about 500 levels | no limit below 10,000 levels |
+     | 3.12 and later | about 500 levels | about 9,997 levels |
 
-   - Where the reference decides a document, the library gives the same code. Bodies nested between the reference's
-     limit and 1,000 levels are decided by the library alone. An envelope nested deeper than 1,000 levels is refused
-     with `envelope` by both.
+     Past its limit the reference raises a recursion error instead of refusing.
+   - Where the reference decides a document, the library gives the same code:
+     - Bodies nested between the reference's limit and 1,000 levels are decided by the library alone.
+     - An envelope nested deeper than 1,000 levels is refused with `envelope`. The reference refuses it the same way
+       on Python 3.12 and later, up to about 9,997 levels; elsewhere it fails with a recursion error.
    - For review: the bound could be made normative in §8.3 and in the reference checker, with a vector. That would
      change B1's merged files, so B2 leaves it to the owner.
    - 1,000 levels need about 0.4 MB of stack in a release build and about 1.5 MB in a debug build.
@@ -993,6 +995,7 @@ yet. These choices go beyond the text above:
 2. **The state file** is `observers-state.json` in the engine home. It is canonical JSON with schema
    `pocol-presence-state-v1` and holds:
    - the chain and genesis, the root epoch, the root set and the sequence;
+   - `rotationIndex`: how many statements of the epoch's rotation chain lie behind the stored set (item 4);
    - the adopted signed document (hex);
    - the revoked keys, each with its epoch and whether it was listed when revoked.
 
@@ -1004,13 +1007,15 @@ yet. These choices go beyond the text above:
      notice arrives again.
    - One process owns the file. Two states opened on one home overwrite each other's changes.
    - A fresh state, and a root epoch raised by a release, are written when the state is loaded. Going back to an older
-     binary therefore never brings back an older epoch's roots or adopted file. If that write fails, loading fails
-     with `store`.
+     binary therefore never brings back an older epoch's roots or adopted file.
+   - These rewrites at load add no revoked key. They may use 4 KiB beyond the file bound (a root set is at most about
+     350 bytes), so a recovery release still starts when the file is at its bound. If such a write fails, loading
+     fails with `store` (or `revoked-store-full`, beyond that slack).
    - The compiled anchors must be values the file can hold: chain id and root epoch at most 2^53 − 1, a root epoch of
      at least 1, and a valid root set. Anything else is refused with `compiled` before anything is written.
 
    What the reader refuses with `state`, leaving the file untouched and never resetting it:
-   - a file over 16 MiB, not canonical, inconsistent or for another network;
+   - a file over 16 MiB plus the 4 KiB load slack, not canonical, inconsistent or for another network;
    - a file whose adopted document no longer verifies under the stored root set.
 
    Removing a refused file is not a repair. The fresh state that follows has forgotten every revocation, so every
@@ -1025,8 +1030,9 @@ yet. These choices go beyond the text above:
      So a listed key stays revocable, through every channel, except in the two cases below.
    - **A release with a higher root epoch starts with an empty allowance.** Junk under a compromised epoch does not
      block the next epoch's configurations or notices, except at the file bound below.
-   - **Exception 1, the whole file.** The file stays under 16 MiB. That is about 40 separately compromised root
-     epochs, each filled to its bound, and each needing its own release. Past it the writer refuses every change that
+   - **Exception 1, the whole file.** The file stays under 16 MiB. That is some 40 to 50 separately compromised root
+     epochs, each filled to its bound, and each needing its own release (about 50 at realistic epoch numbers; an
+     entry is 76 to 93 bytes, depending on the digits of its epoch). Past it the writer refuses every change that
      grows the file with `revoked-store-full`, a listed revocation included, rather than write a file the reader would
      refuse. Nothing is weakened silently. A remedy needs an owner decision and is not part of B2.
    - **Exception 2, compiled defaults.** A compiled default is not adopted, so no room is reserved for it. While
@@ -1034,13 +1040,21 @@ yet. These choices go beyond the text above:
      keys. A listed notice is accepted up to 128 keys beyond the epoch's bound, and the reader allows the same. Only
      some 24 such releases in one epoch, without any adoption, could exhaust that slack.
    - No limit drops a revoked key or lets a configuration re-admit one.
-4. **"Listed" before any adoption** means the keys of the compiled default configuration of the current epoch, which
-   is also the beacon's baseline. A compiled default must verify under the compiled roots, and its rotation, if any,
-   must not lead away from them.
-   - A release of the same epoch after a rotation compiles the new roots and a default carrying the rotation. When
-     nothing is adopted, loading the state walks that rotation from the stored set (signatures checked, forward
-     only), stores the compiled set and writes it.
-   - The default serves as the baseline only while the stored set equals the compiled one. An adopted configuration
-     carries its own rotation, so the stored set is then left to it.
+4. **"Listed" before any adoption** means the keys of the compiled default configuration of the current epoch,
+   whatever its root set. A compiled default must verify under the compiled roots, and its rotation, if any, must not
+   lead away from them.
+   - **Following a rotation at load.** A release of the same epoch after a rotation compiles the new roots and a
+     default carrying the rotation. When nothing is adopted, loading the state walks that rotation from the stored set
+     (signatures checked), stores the compiled set and its position, and writes them.
+   - **Only forward.** §8.5 lets a chain return to an earlier set, so the stored set alone does not say where in the
+     chain a node is. The walk at load therefore starts only at or after the stored `rotationIndex`. An older release
+     run after the chain returned to a set never walks the stored set back onto a retired one.
+     - A fresh state takes the compiled default's chain length as its position.
+     - An adopted configuration with a rotation sets the position to its chain length.
+   - **Baseline.** The default is the beacon's baseline only while the stored set equals the compiled one. Otherwise
+     (a default missing earlier statements, an older release run after a rotation) it is not, and the state reports
+     it (`baseline_note`) instead of staying silent. HTTPS, check-ins and import still work, and the default's keys
+     stay listed, so they stay revocable when the unlisted allowance is full.
+   - An adopted configuration carries its own rotation, so the stored set is then left to it.
 5. **Beacon calldata gas** is 21,000 + 16 per non-zero byte + 4 per zero byte (Cancun), the exact gas of a call to
    the code-less beacon address.

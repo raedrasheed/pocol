@@ -6,17 +6,25 @@
 //! can outbid a full pool (revision 5 §2.2); it never exceeds --max-fee. Calldata
 //! comes from --data HEX or --data-file FILE (the same hex in a file: a 64 KiB beacon
 //! document is longer than one command-line argument may be). --nonce, --gas and --count take decimal or 0x
-//! hexadecimal and refuse anything else; an option given without a value is refused, never read as absent; a nonce
-//! range that would pass 2^64 − 2 (EIP-2681) is refused; every option is checked before a backup's passphrase is
-//! asked for.
+//! hexadecimal and refuse anything else; --value and --max-fee take decimal or 0x-hexadecimal wei. An option given
+//! without a value, with an empty value or more than once is refused, never read as absent or as one of its values;
+//! so are empty calldata, --count 0 and a nonce range that would pass 2^64 − 2 (EIP-2681). Every option is checked
+//! before a backup's passphrase is asked for.
 use pocol_lp4_execution::txsign::Tx;
 use revm::primitives::{Address,Bytes,U256};
 fn fail(e:&str)->!{eprintln!("error: {e}");std::process::exit(1)}
-/// The value after `k`, or None when `k` is absent; `k` as the last argument or followed by another option is refused
-/// (an unset shell variable must not become a default).
+/// The value after `k`, or None when `k` is absent. `k` given twice, as the last argument, or followed by an empty
+/// value or by another option is refused (an unset shell variable must not become a default, and a second value
+/// must not be ignored).
 fn arg(a:&[String],k:&str)->Option<String>{
     let i=a.iter().position(|x|x==k)?;
-    match a.get(i+1){Some(v) if !v.starts_with("--")=>Some(v.clone()),_=>fail(&format!("{k} needs a value"))}
+    if a.iter().filter(|x|*x==k).count()>1{fail(&format!("{k} is given more than once"))}
+    match a.get(i+1){Some(v) if !v.is_empty()&&!v.starts_with("--")=>Some(v.clone()),_=>fail(&format!("{k} needs a value"))}
+}
+/// An amount of wei in decimal or 0x hexadecimal; anything else is refused.
+fn wei(a:&[String],k:&str)->Option<U256>{
+    arg(a,k).map(|s|{let v=match s.strip_prefix("0x"){Some(h) if !h.is_empty()&&h.bytes().all(|c|c.is_ascii_hexdigit())=>U256::from_str_radix(h,16).ok(),Some(_)=>None,None if s.bytes().all(|c|c.is_ascii_digit())=>U256::from_str_radix(&s,10).ok(),None=>None};
+        v.unwrap_or_else(||fail(&format!("{k}: an amount of wei in decimal or 0x hexadecimal")))})
 }
 /// A decimal or 0x-hexadecimal u64 (eth_getTransactionCount answers in hex); anything else is refused, never
 /// replaced by a default.
@@ -32,21 +40,24 @@ fn main(){
     let chain_id:u64=arg(&a,"--chain-id").and_then(|v|v.parse().ok()).expect("--chain-id");
     // Every option is checked before a backup's passphrase is asked for.
     let to:Option<Address>=arg(&a,"--to").map(|s|s.parse().expect("--to address"));
-    let value:U256=arg(&a,"--value").map(|s|s.parse().expect("--value")).unwrap_or_default();
+    let value:U256=wei(&a,"--value").unwrap_or_default();
     let count=num(&a,"--count",1);
+    if count==0{fail("--count is at least 1")}
     let nonce=num(&a,"--nonce",0);
     let gas=num(&a,"--gas",21000);
     if nonce.checked_add(count).is_none(){fail("--nonce and --count: the last nonce would pass 2^64 - 2")}
     let data=match(arg(&a,"--data"),arg(&a,"--data-file")){
         (Some(_),Some(_))=>fail("--data and --data-file exclude each other"),
-        (Some(s),None)=>pocold::types::unhex(&s).expect("--data hex"),
+        (Some(s),None)=>{let d=pocold::types::unhex(&s).unwrap_or_else(|e|fail(&format!("--data: {e}")));if d.is_empty(){fail("--data is empty; leave it out for a transfer without calldata")}d}
         (None,Some(f))=>{
             let text=std::fs::read_to_string(&f).unwrap_or_else(|e|fail(&format!("--data-file {f}: {e}")));
-            pocold::types::unhex(text.trim()).unwrap_or_else(|e|fail(&format!("--data-file {f}: {e}")))
+            let d=pocold::types::unhex(text.trim()).unwrap_or_else(|e|fail(&format!("--data-file {f}: {e}")));
+            if d.is_empty(){fail(&format!("--data-file {f} holds no calldata"))}
+            d
         }
         (None,None)=>Vec::new(),
     };
-    let max_fee:U256=arg(&a,"--max-fee").map(|s|s.parse().unwrap_or_else(|_|fail("--max-fee: the maximum fee in wei"))).unwrap_or(U256::from(100_000_000_000u64));
+    let max_fee:U256=wei(&a,"--max-fee").unwrap_or(U256::from(100_000_000_000u64));
     let tip:U256=match arg(&a,"--tip"){
         None=>{let t=U256::from(1_000_000_000u64);if t>max_fee{fail("the default tip of 1 gwei is above --max-fee; pass a lower --tip")}t}
         Some(s)=>match s.parse::<u128>(){Ok(v) if s.bytes().all(|c|c.is_ascii_digit())=>U256::from(v),_=>fail("--tip: the priority fee in wei, a decimal integer")},

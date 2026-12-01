@@ -289,9 +289,15 @@ adopts no configuration on a fresh install.
   the presence store (`roots-mismatch`) with a default whose rotation leads away from the compiled roots.
 - **Verify it** against the anchors the release compiles: `verify` with `--root-epoch`, `--root` and `--threshold`
   of the release, and `--sequence 0`.
+- **Verify it again from every root set compiled earlier in the epoch** (`--root`/`--threshold` of each). Verified
+  from the release's own set, the rotation needs no walk, so a missing or under-signed statement passes there. From
+  an earlier set every statement is walked and its signatures checked.
 - **After a rotation,** the release compiles the new set and a default carrying the rotation. On a node that has
-  adopted nothing, loading the state walks that rotation from the stored set and stores the new set. A node that has
+  adopted nothing, loading the state walks that rotation from the stored set and stores the new set. It walks only
+  forward from the node's recorded position in the chain, so an older release never moves it back. A node that has
   adopted a configuration follows the rotation of the configurations it adopts.
+- **When the default does not lead from a node's stored set,** the node keeps its set, and the default is not its
+  beacon baseline: the node reports this. Its keys stay listed, and HTTPS, check-ins and import still work.
 - **For a root-epoch release** (below), the default carries the new `rootEpoch`, no rotation, and the new root set,
   and is signed by that set.
 
@@ -386,12 +392,14 @@ adopts no configuration on a fresh install.
      - Each node applies the rules against its own baseline: the configuration it adopted in this epoch, or else
        its release's compiled default. Clients that missed an update still hold an older one.
      - So run `verify` once for **every baseline still in circulation**: the compiled default of each supported
-       release of this epoch, with `--sequence 0`, and each published configuration that has not expired, with its
-       own sequence.
+       release of this epoch, with `--sequence 0`, and each configuration published in this epoch that clients may
+       still hold as adopted, **expired or not**, with its own sequence. An adopted configuration stays a node's
+       baseline after it expires.
      - A beacon configuration reaches only the clients whose baseline passes. The others need HTTPS, a check-in or
        a manual import, or a notice if the aim is to stop a key.
-     - The tool refuses a baseline that is not signed by the given roots for this network and epoch, and refuses
-       `--beacon-baseline` without `--sequence`, because the node skips a document at or below its stored sequence.
+     - The tool refuses a baseline that is not signed by the given roots for this network and epoch. It also needs
+       `--sequence` to be the baseline's own sequence or 0, the only values a node holding it can store, because the
+       node skips a document at or below its stored sequence.
    - It then applies all ten rules of VA-SPEC §8.7, and the beacon adopts the configuration only if it:
      - carries no new rotation and keeps the root set;
      - lists only keys the baseline lists under the same observer id;
@@ -412,8 +420,12 @@ adopts no configuration on a fresh install.
    the code-less beacon address uses: 21,000 + 16 per non-zero byte + 4 per zero byte).
 3. **Sign the transaction** on the publisher's device. Value is 0. The nonce comes from `eth_getTransactionCount` of
    the publisher address on the operator's own node. `pocol-sign` takes `--nonce`, `--gas` and `--count` in decimal or
-   `0x` hexadecimal, as that call answers, and refuses anything else, including an option given without a value (an
-   unset shell variable). Every option is checked before the passphrase is asked for.
+   `0x` hexadecimal, as that call answers, and refuses anything else. It also refuses:
+   - an option given without a value or with an empty one (an unset shell variable);
+   - an option given twice: an appended `--tip` is refused, not ignored;
+   - empty calldata and `--count 0`.
+
+   Every option is checked before the passphrase is asked for.
    ```sh
    pocol-sign --chain-id <MAINNET_CHAIN_ID> --backup publisher.pocol-backup \
      --to <BEACON_ADDRESS> --data-file calldata.hex --gas <INTRINSIC_GAS> \

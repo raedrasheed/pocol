@@ -387,6 +387,22 @@ fn pocol_sign_tip_and_data_file() {
         refused(&run(sign, &[no_gas, &[k]].concat(), ""), &format!("{k} needs a value"));
         refused(&run(sign, &[no_gas, &[k, "--max-fee", "1"]].concat(), ""), &format!("{k} needs a value"));
     }
+    // An empty value (a quoted unset variable), a repeated option, empty calldata and --count 0 are refused.
+    for (k, v) in [("--nonce", ""), ("--value", ""), ("--max-fee", ""), ("--data", ""), ("--tip", "")] {
+        refused(&run(sign, &[no_gas, &[k, v]].concat(), ""), &format!("{k} needs a value"));
+    }
+    for (k, v) in [("--value", "0x"), ("--value", "1e18"), ("--max-fee", "0x"), ("--max-fee", "-1")] {
+        refused(&run(sign, &[no_gas, &[k, v]].concat(), ""), &format!("{k}: an amount of wei"));
+    }
+    refused(&run(sign, &[no_gas, &["--data", "0x"]].concat(), ""), "--data is empty");
+    let empty = d.write("empty-calldata", b"0x\n");
+    refused(&run(sign, &[no_gas, &["--data-file", &empty]].concat(), ""), "holds no calldata");
+    refused(&run(sign, &[&base[..], &["--tip", "5", "--tip", "7"]].concat(), ""), "--tip is given more than once");
+    refused(&run(sign, &[no_gas, &["--nonce", "1", "--nonce", "2"]].concat(), ""), "--nonce is given more than once");
+    refused(&run(sign, &[no_gas, &["--count", "0"]].concat(), ""), "--count is at least 1");
+    // --value and --max-fee in hexadecimal sign the same transaction as in decimal.
+    let dec = ok(&run(sign, &[no_gas, &["--value", "4096", "--max-fee", "2000000000"]].concat(), ""));
+    assert_eq!(dec, ok(&run(sign, &[no_gas, &["--value", "0x1000", "--max-fee", "0x77359400"]].concat(), "")));
     // A nonce range that would wrap past 2^64 - 1 is refused; the last valid nonce (2^64 - 2) is signed.
     refused(&run(sign, &[no_gas, &["--nonce", "0xffffffffffffffff", "--count", "2"]].concat(), ""), "the last nonce would pass");
     refused(&run(sign, &[no_gas, &["--nonce", "0xfffffffffffffffe", "--count", "2"]].concat(), ""), "the last nonce would pass");
@@ -533,9 +549,13 @@ fn verify_checks_the_beacon_baseline_it_is_given() {
     };
     let run = |v: Vec<String>| tool(&v.iter().map(String::as_str).collect::<Vec<_>>(), "");
     assert!(ok(&run(args(&next, &base, Some("11")))).contains("passes the beacon's non-expansion rules"));
-    // The node skips a document at or below its stored sequence, so the tool needs that sequence.
-    refused(&run(args(&next, &base, None)), "--beacon-baseline needs --sequence");
-    refused(&run(args(&next, &base, Some("12"))), "refused: sequence-old");
+    // The node skips a document at or below its stored sequence, so the tool needs that sequence: the baseline's own
+    // (clients that adopted it) or 0 (clients that hold it as their compiled default), nothing else.
+    assert!(ok(&run(args(&next, &base, Some("0")))).contains("passes the beacon's non-expansion rules"));
+    for wrong in [None, Some("12"), Some("3")] {
+        refused(&run(args(&next, &base, wrong)), "--beacon-baseline needs --sequence 11");
+    }
+    refused(&run(args(&base, &base, Some("11"))), "refused: sequence-old");
     // Baselines of another network or epoch, or signed by keys outside the set, are refused, not trusted.
     let foreign = [
         ("chain", with_field(&body, "chainId", Json::Int(ctx["chainId"].as_u64().unwrap() + 1)), vec![a.1, b.1]),
@@ -582,7 +602,7 @@ fn combine_refuses_short_or_foreign_signature_sets() {
     };
     refused(&combine(&["rot.1.sig"], "rot.short"), "of the old set's threshold 2 signed");
     refused(&combine(&["rot.1.sig", "rot.x.sig"], "rot.outsider"), "neither the old nor the new root set");
-    // One key that leaves (root-c) and one that joins (root-d): the new set's threshold, not the old one's.
+    // One key that leaves (root-c) and one that joins (root-d): one old signature, below the old set's threshold.
     let new_keys: Vec<&str> = stmt.get("statement").unwrap().get("newRoots").unwrap().get("keys").unwrap().arr().unwrap().iter().map(|k| k.str().unwrap()).collect();
     let leaving = old.iter().find(|k| !new_keys.contains(&k.as_str())).unwrap();
     let joining = *new_keys.iter().find(|k| !old.contains(&k.to_string())).unwrap();
@@ -590,6 +610,11 @@ fn combine_refuses_short_or_foreign_signature_sets() {
     sign(&st_body, &signer(joining), &d.p("rot.d.sig"));
     refused(&combine(&["rot.c.sig", "rot.d.sig"], "rot.cd"), "1 of the old set's threshold 2 signed");
     assert!(!Path::new(&d.p("rot.cd")).exists());
+    // One key that stays and the one that leaves: the old set's threshold is met, the new set's is not.
+    let staying = old.iter().find(|k| new_keys.contains(&k.as_str())).unwrap();
+    sign(&st_body, &signer(staying), &d.p("rot.s.sig"));
+    refused(&combine(&["rot.s.sig", "rot.c.sig"], "rot.sc"), "1 of the new set's threshold 2 signed");
+    assert!(!Path::new(&d.p("rot.sc")).exists());
     // A notice combined with a root set that is not the one it names.
     let n = named(&doc, "revocations", "valid");
     let (nbody, nsigs) = json::parse_envelope(s(n, "document").as_bytes()).unwrap();

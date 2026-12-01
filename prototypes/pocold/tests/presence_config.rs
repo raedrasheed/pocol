@@ -599,12 +599,19 @@ fn crafted_state(f: &Fixture, home: &Home, epoch: u64, roots: &Roots, adopted: O
             ("revoked".to_string(), Json::Arr(list)),
             ("rootEpoch".to_string(), Json::Int(epoch)),
             ("roots".to_string(), roots.to_json()),
+            ("rotationIndex".to_string(), Json::Int(adopted.map_or(0, |(d, _)| rotation_len(d)))),
             ("schema".to_string(), Json::Str(store::SCHEMA_STATE.into())),
             ("sequence".to_string(), Json::Int(adopted.map_or(0, |(_, s)| s))),
         ]
         .into(),
     );
     std::fs::write(home.state(), cjson(&v).unwrap()).unwrap();
+}
+
+/// The number of rotation statements a signed configuration carries.
+fn rotation_len(doc: &[u8]) -> u64 {
+    let (body, _) = json::parse_envelope(doc).unwrap();
+    json::parse(&body).unwrap().get("rotation").and_then(Json::arr).map_or(0, |r| r.len() as u64)
 }
 
 fn junk_key(i: u64) -> [u8; 20] {
@@ -855,7 +862,7 @@ fn corrupt_hostile_or_foreign_state_files_are_refused_never_reset() {
         ("truncated", good[..good.len() / 2].to_vec()),
         ("whitespace", [&good[..], b"\n"].concat()),
         ("bom", [&b"\xef\xbb\xbf"[..], &good].concat()),
-        ("oversized", vec![b' '; MAX_STATE_BYTES + 1]),
+        ("oversized", vec![b' '; MAX_STATE_BYTES + store::LOAD_SLACK + 1]),
         ("no revoked set", text.replacen(r#""revoked":[{"epoch":1,"key":"0xeeeeeeeeeeeeeeeeeeeeeeee0000000000000001","listed":false}]"#, r#""revoked":[]"#, 1).into_bytes()),
     ];
     // The adopted document's root entry holds a signature by another key, or it carries one root's signature only:
@@ -1051,7 +1058,7 @@ fn a_same_epoch_release_after_a_rotation_moves_the_stored_roots_so_the_beacon_wo
     drop(State::load(&home.0, &f.compiled(1, None)).unwrap());
     let c1 = Compiled::new(f.chain(), f.genesis(), 1, r1.clone(), Some(&on_r1(5))).unwrap();
     let mut st = State::load(&home.0, &c1).unwrap();
-    assert_eq!(st.roots(), &r1, "the stored set follows the default's rotation");
+    assert_eq!((st.roots(), st.rotation_index(), st.baseline_note()), (&r1, 1, None), "the stored set follows the default's rotation");
     assert_eq!(State::load(&home.0, &f.compiled(1, None)).unwrap().roots(), &r1, "and it was written");
     let beacon = config::beacon_address();
     let v = st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_CONFIG, &on_r1(11)), f.now(), 0).unwrap();
@@ -1072,6 +1079,101 @@ fn a_same_epoch_release_after_a_rotation_moves_the_stored_roots_so_the_beacon_wo
     st3.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
     let st3 = State::load(&home3.0, &c1).unwrap();
     assert_eq!((st3.roots(), st3.sequence()), (&f.roots, 11));
+}
+
+#[test]
+fn an_older_release_run_after_a_rotation_back_never_walks_onto_the_retired_set() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let mut keys: Vec<_> = f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect();
+    keys.sort();
+    let r1 = Roots { keys, threshold: 2 };
+    // R0 -> R1, then back R1 -> R0 (VA-SPEC §8.5 allows a chain to return to a set).
+    let s1 = rotation(&f, 1, &f.roots, &r1, &[names[0], names[1]]);
+    let s2 = rotation(&f, 2, &r1, &f.roots, &[names[0], names[1]]);
+    let default_b = f.config_with(None, |b| {
+        set(b, "sequence", Json::Int(6));
+        set(b, "rotation", Json::Arr(vec![s1.clone(), s2.clone()]));
+    });
+    let default_a = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(5));
+        set(b, "roots", r1.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone()]));
+    });
+    let c_b = Compiled::new(f.chain(), f.genesis(), 1, f.roots.clone(), Some(&default_b)).unwrap();
+    let c_a = Compiled::new(f.chain(), f.genesis(), 1, r1.clone(), Some(&default_a)).unwrap();
+    // Installed from the later release B (back on R0, two statements behind it), then the older release A is run.
+    let home = Home::new("rotation-back");
+    let st = State::load(&home.0, &c_b).unwrap();
+    assert_eq!((st.roots(), st.rotation_index(), st.baseline_note()), (&f.roots, 2, None));
+    let st = State::load(&home.0, &c_a).unwrap();
+    assert_eq!((st.roots(), st.rotation_index()), (&f.roots, 2), "A's chain ends before the stored position");
+    assert!(st.baseline().is_none() && st.baseline_note().is_some());
+    assert_eq!(st.listed_keys(), f.observer_keys().into_iter().collect(), "A's default still lists the keys");
+    assert_eq!(State::load(&home.0, &c_b).unwrap().roots(), &f.roots);
+    // A node that never went past R0 (installed without a default) follows A's chain forward.
+    let home2 = Home::new("rotation-forward");
+    drop(State::load(&home2.0, &f.compiled(1, None)).unwrap());
+    let st2 = State::load(&home2.0, &c_a).unwrap();
+    assert_eq!((st2.roots(), st2.rotation_index(), st2.baseline_note()), (&r1, 1, None));
+}
+
+#[test]
+fn a_default_that_does_not_lead_from_the_stored_set_is_reported_and_its_keys_stay_revocable() {
+    let f = Fixture::new();
+    let names = f.signer_names();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let mut keys: Vec<_> = f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect();
+    keys.sort();
+    let r1 = Roots { keys, threshold: 2 };
+    // The statement carries one old signature only: the release check walks it from R1 (nothing to walk) and passes.
+    let weak = rotation(&f, 1, &f.roots, &r1, &[names[0]]);
+    let default = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(5));
+        set(b, "roots", r1.to_json());
+        set(b, "rotation", Json::Arr(vec![weak]));
+    });
+    let c1 = Compiled::new(f.chain(), f.genesis(), 1, r1.clone(), Some(&default)).unwrap();
+    let home = Home::new("default-off-chain");
+    let junk: Vec<_> = (0..REVOKED_UNLISTED_MAX as u64).map(|i| (junk_key(i), 1, false)).collect();
+    crafted_state(&f, &home, 1, &f.roots, None, &junk);
+    let mut st = State::load(&home.0, &c1).unwrap();
+    // Not silent: the stored set stays, the default is no beacon baseline, and that is reported.
+    assert_eq!(st.roots(), &f.roots);
+    assert!(st.baseline().is_none() && st.baseline_note().is_some());
+    let beacon = config::beacon_address();
+    let v = st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_CONFIG, &f.config(11)), f.now(), 0);
+    assert!(!matches!(v, Ok(BeaconVerdict::Config(_))), "{v:?}");
+    // The default's keys stay listed: revocable through every channel although the unlisted allowance is full.
+    let listed = f.observer_keys();
+    assert_eq!(st.listed_keys(), listed.iter().copied().collect());
+    assert!(st.accept_revocation(&f.notice(1, &f.roots, listed[0], &names), f.now(), 0).unwrap().listed);
+    let v = st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_REVOCATION, &f.notice(1, &f.roots, listed[1], &names)), f.now(), 0).unwrap();
+    assert!(matches!(v, BeaconVerdict::Revocation(ref r) if r.listed), "{v:?}");
+    assert_eq!(code(st.accept_revocation(&f.notice(1, &f.roots, junk_key(9999), &names), f.now(), 0)), "revoked-full");
+    // HTTPS still adopts a configuration signed by the stored set.
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+}
+
+#[test]
+fn a_stored_rotation_index_that_contradicts_the_adopted_chain_is_refused() {
+    let f = Fixture::new();
+    let home = Home::new("rotation-index");
+    let evil = f.keys.roots(&["attacker", "beacon-new", "root-d"], 2);
+    let doc = f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "sequence", Json::Int(50));
+        set(b, "roots", evil.to_json());
+        set(b, "rotation", Json::Arr(vec![rotation(&f, 1, &f.roots, &evil, &[f.signer_names()[0], f.signer_names()[1], "attacker", "beacon-new"])]));
+    });
+    crafted_state(&f, &home, 1, &evil, Some((&doc, 50)), &[]);
+    assert_eq!(State::load(&home.0, &f.compiled(1, None)).unwrap().rotation_index(), 1);
+    for bad in ["\"rotationIndex\":0", "\"rotationIndex\":17"] {
+        let text = String::from_utf8(std::fs::read(home.state()).unwrap()).unwrap().replace("\"rotationIndex\":1", bad);
+        std::fs::write(home.state(), text).unwrap();
+        assert_eq!(code(State::load(&home.0, &f.compiled(1, None))), "state", "{bad}");
+        crafted_state(&f, &home, 1, &evil, Some((&doc, 50)), &[]);
+    }
 }
 
 #[test]
@@ -1130,18 +1232,10 @@ fn the_beacon_adopts_at_the_per_epoch_bound_only_with_room_for_its_keys() {
     assert_eq!(std::fs::read(home2.state()).unwrap(), before);
 }
 
-#[test]
-fn at_the_whole_file_bound_every_growing_change_is_refused_and_nothing_is_written() {
-    let f = Fixture::new();
-    let home = Home::new("file-bound");
-    let names = f.signer_names();
-    let epoch = 60;
-    let adopted = f.config_with(None, |b| {
-        set(b, "rootEpoch", Json::Int(epoch));
-        set(b, "sequence", Json::Int(11));
-    });
-    // Rows of earlier epochs, each epoch filled to the reader's bound, until one more row would pass 16 MiB.
-    crafted_state(&f, &home, epoch, &f.roots, Some((&adopted, 11)), &[]);
+/// A state of `epoch` whose earlier epochs are each filled to the reader's bound, until one more row would pass
+/// 16 MiB; returns the file size.
+fn fill_to_the_file_bound(f: &Fixture, home: &Home, epoch: u64, roots: &Roots, adopted: Option<(&[u8], u64)>) -> usize {
+    crafted_state(f, home, epoch, roots, adopted, &[]);
     let mut size = std::fs::metadata(home.state()).unwrap().len() as usize;
     let mut junk = Vec::new();
     let row = |i: u64, e: u64| format!("{{\"epoch\":{e},\"key\":\"{}\",\"listed\":true}}", hex(&junk_key(i))).len();
@@ -1155,8 +1249,41 @@ fn at_the_whole_file_bound_every_growing_change_is_refused_and_nothing_is_writte
             junk.push((junk_key(junk.len() as u64), e, true));
         }
     }
-    crafted_state(&f, &home, epoch, &f.roots, Some((&adopted, 11)), &junk);
+    crafted_state(f, home, epoch, roots, adopted, &junk);
     assert_eq!(std::fs::metadata(home.state()).unwrap().len() as usize, size);
+    size
+}
+
+#[test]
+fn a_recovery_release_starts_at_the_whole_file_bound() {
+    let f = Fixture::new();
+    let home = Home::new("file-bound-raise");
+    fill_to_the_file_bound(&f, &home, 60, &f.roots, None);
+    // The recovery release compiles a larger root set: the rewrite at load may pass 16 MiB by a few hundred bytes.
+    let big = f.keys.roots(&["root-a", "root-b", "root-c", "root-d", "root-x", "root-e2-a", "root-e2-b"], 2);
+    let e61 = Compiled::new(f.chain(), f.genesis(), 61, big.clone(), None).unwrap();
+    let mut st = State::load(&home.0, &e61).unwrap();
+    let size = std::fs::metadata(home.state()).unwrap().len() as usize;
+    assert!(size > MAX_STATE_BYTES && size <= MAX_STATE_BYTES + store::LOAD_SLACK, "{size}");
+    assert_eq!((State::load(&home.0, &e61).unwrap().root_epoch(), st.roots()), (61, &big));
+    // Every change that grows the file is still refused, and nothing is written.
+    let before = std::fs::read(home.state()).unwrap();
+    let n = f.notice(61, &big, junk_key(1 << 50), &["root-a", "root-b"]);
+    assert_eq!(code(st.accept_revocation(&n, f.now(), 0)), "revoked-store-full");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+}
+
+#[test]
+fn at_the_whole_file_bound_every_growing_change_is_refused_and_nothing_is_written() {
+    let f = Fixture::new();
+    let home = Home::new("file-bound");
+    let names = f.signer_names();
+    let epoch = 60;
+    let adopted = f.config_with(None, |b| {
+        set(b, "rootEpoch", Json::Int(epoch));
+        set(b, "sequence", Json::Int(11));
+    });
+    fill_to_the_file_bound(&f, &home, epoch, &f.roots, Some((&adopted, 11)));
     let compiled = Compiled::new(f.chain(), f.genesis(), epoch, f.roots.clone(), None).unwrap();
     let mut st = State::load(&home.0, &compiled).unwrap();
     let before = std::fs::read(home.state()).unwrap();
