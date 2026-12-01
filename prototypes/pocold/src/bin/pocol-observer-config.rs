@@ -27,7 +27,8 @@ const USAGE: &str = "usage: pocol-observer-config COMMAND [OPTIONS]
                 [--root ADDR... --threshold N]       (revocation notices: the signing set; rotation statements:
                                                      the old set, as --old-root/--old-threshold)
   verify        --doc DOC --chain-id N --genesis-hash 0x.. --root-epoch E --root ADDR... --threshold N
-                [--sequence S] [--now UNIX] [--head-time UNIX] [--revoked ADDR...] [--beacon-baseline DOC]
+                [--sequence S] [--now UNIX] [--head-time UNIX] [--revoked ADDR...] [--kind config|revocation]
+                [--beacon-baseline DOC]              (the signed configuration clients hold: the beacon's rules)
   revoke-notice --chain-id N --genesis-hash 0x.. --root-epoch E --root ADDR... --threshold N --key ADDR --out BODY
   beacon        --doc DOC --out CALLDATA             the chain beacon transaction's address, calldata and gas";
 
@@ -51,7 +52,7 @@ fn main() {
             &a[1..],
             &[
                 "--doc", "--chain-id", "--genesis-hash", "--root-epoch", "--root", "--threshold", "--sequence", "--now",
-                "--head-time", "--revoked", "--beacon-baseline",
+                "--head-time", "--revoked", "--beacon-baseline", "--kind",
             ],
             &[],
         )
@@ -488,18 +489,25 @@ fn verify(o: &Opts) -> Result<(), String> {
     let roots = roots_from(o, "--root", "--threshold")?;
     let genesis = json::unhex_exact::<32>(o.one("--genesis-hash")?).ok_or("--genesis-hash: 0x and 64 lowercase hex digits")?;
     let revoked = o.all("--revoked").iter().map(|v| addr("--revoked", v)).collect::<Result<BTreeSet<_>, _>>()?;
+    let (chain_id, root_epoch) = (o.int("--chain-id")?, o.int("--root-epoch")?);
+    // The baseline is what clients hold: a configuration of this network and epoch, signed by the given root set.
     let baseline = match o.opt("--beacon-baseline")? {
         None => None,
         Some(p) => {
-            let (b, _) = json::parse_envelope(&read(p)?).map_err(|e| format!("--beacon-baseline: {e}"))?;
-            Some(config::parse_body(&b).map_err(|e| format!("--beacon-baseline: {e}"))?)
+            let raw = read(p)?;
+            let (b, _) = json::parse_envelope(&raw).map_err(|e| format!("--beacon-baseline: {e}"))?;
+            let seq = config::parse_body(&b).map_err(|e| format!("--beacon-baseline: {e}"))?.sequence;
+            let c = config::verify_stored(&raw, chain_id, &genesis, root_epoch, seq, &roots)
+                .map_err(|e| format!("--beacon-baseline is not a configuration of this network and epoch signed by these roots: {e}"))?;
+            println!("Beacon baseline: sequence {}, body hash {}", c.sequence, hex(&pocold::hashes::keccak256(&b)));
+            Some(c)
         }
     };
     let empty = BTreeSet::new();
     let ctx = Context {
-        chain_id: o.int("--chain-id")?,
+        chain_id,
         genesis_hash: genesis,
-        root_epoch: o.int("--root-epoch")?,
+        root_epoch,
         roots: &roots,
         stored_sequence: o.int_or("--sequence", 0)?,
         wall_clock: o.int_or("--now", now())?,
@@ -510,10 +518,21 @@ fn verify(o: &Opts) -> Result<(), String> {
         listed: &empty,
         unlisted_in_epoch: 0,
     };
-    let kind = match json::parse_envelope(&doc).ok().and_then(|(b, _)| json::parse(&b).ok()).and_then(|v| v.get("schema").cloned()) {
-        Some(Json::Str(s)) if s == config::SCHEMA_REVOCATION => KIND_REVOCATION,
-        _ => KIND_CONFIG,
+    // The kind: --kind; with a beacon baseline, a configuration (the beacon's kind byte 1); else the body's schema. A
+    // document of another schema is refused by the rules of the kind chosen.
+    let kind = match o.opt("--kind")? {
+        Some("config") => KIND_CONFIG,
+        Some("revocation") => KIND_REVOCATION,
+        Some(k) => return Err(format!("--kind {k:?}: config or revocation")),
+        None if baseline.is_some() => KIND_CONFIG,
+        None => match json::parse_envelope(&doc).ok().and_then(|(b, _)| json::parse(&b).ok()).and_then(|v| v.get("schema").cloned()) {
+            Some(Json::Str(s)) if s == config::SCHEMA_REVOCATION => KIND_REVOCATION,
+            _ => KIND_CONFIG,
+        },
     };
+    if kind == KIND_REVOCATION && baseline.is_some() {
+        return Err("--beacon-baseline applies to configurations only".into());
+    }
     println!("Document SHA-256: {}", sha256_hex(&doc));
     if kind == KIND_REVOCATION {
         let r = config::verify_revocation(&doc, &ctx).map_err(|e| format!("refused: {e}"))?;
@@ -586,6 +605,12 @@ fn beacon(o: &Opts) -> Result<(), String> {
     let to = config::beacon_address();
     config::decode_beacon(&to, &data).map_err(|e| format!("not a valid beacon transaction: {e}"))?;
     print_summary(&body);
+    if let Body::Config(c) = &body {
+        let ips = c.ip_literal_endpoints();
+        if !ips.is_empty() {
+            println!("WARNING: this transaction puts the IP-literal endpoints {} on the public chain for good.", ips.join(", "));
+        }
+    }
     println!("Beacon address (--to): {}", hex(&to));
     println!("Calldata: {} bytes (kind {kind}, document {} bytes, document SHA-256 {})", data.len(), doc.len(), sha256_hex(&doc));
     println!("Intrinsic gas (--gas): {}", config::intrinsic_gas(&data));

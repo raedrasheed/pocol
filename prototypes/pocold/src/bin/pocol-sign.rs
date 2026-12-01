@@ -5,20 +5,30 @@
 //! --tip WEI sets the priority fee (default 1 gwei), so an emergency beacon notice
 //! can outbid a full pool (revision 5 §2.2); it never exceeds --max-fee. Calldata
 //! comes from --data HEX or --data-file FILE (the same hex in a file: a 64 KiB beacon
-//! document is longer than one command-line argument may be).
+//! document is longer than one command-line argument may be). --nonce, --gas and --count take decimal or 0x
+//! hexadecimal and refuse anything else; every option is checked before a backup's passphrase is asked for.
 use pocol_lp4_execution::txsign::Tx;
 use revm::primitives::{Address,Bytes,U256};
 fn arg(a:&[String],k:&str)->Option<String>{a.iter().position(|x|x==k).and_then(|i|a.get(i+1)).cloned()}
 fn fail(e:&str)->!{eprintln!("error: {e}");std::process::exit(1)}
+/// A decimal or 0x-hexadecimal u64 (eth_getTransactionCount answers in hex); anything else is refused, never
+/// replaced by a default.
+fn num(a:&[String],k:&str,default:u64)->u64{
+    match arg(a,k){
+        None=>default,
+        Some(s)=>{let v=match s.strip_prefix("0x"){Some(h) if !h.is_empty()&&h.len()<=16=>u64::from_str_radix(h,16).ok(),Some(_)=>None,None if s.bytes().all(|c|c.is_ascii_digit())=>s.parse().ok(),None=>None};
+            v.unwrap_or_else(||fail(&format!("{k}: a decimal or 0x-hexadecimal integer")))}
+    }
+}
 fn main(){
     let a:Vec<String>=std::env::args().collect();
     let chain_id:u64=arg(&a,"--chain-id").and_then(|v|v.parse().ok()).expect("--chain-id");
-    let key=match pocold::keyfile::signer(&a){Ok(key)=>key,Err(e)=>fail(&e)};
+    // Every option is checked before a backup's passphrase is asked for.
     let to:Option<Address>=arg(&a,"--to").map(|s|s.parse().expect("--to address"));
     let value:U256=arg(&a,"--value").map(|s|s.parse().expect("--value")).unwrap_or_default();
-    let count:u64=arg(&a,"--count").and_then(|v|v.parse().ok()).unwrap_or(1);
-    let nonce:u64=arg(&a,"--nonce").and_then(|v|v.parse().ok()).unwrap_or(0);
-    let gas:u64=arg(&a,"--gas").and_then(|v|v.parse().ok()).unwrap_or(21000);
+    let count=num(&a,"--count",1);
+    let nonce=num(&a,"--nonce",0);
+    let gas=num(&a,"--gas",21000);
     let data=match(arg(&a,"--data"),arg(&a,"--data-file")){
         (Some(_),Some(_))=>fail("--data and --data-file exclude each other"),
         (Some(s),None)=>pocold::types::unhex(&s).expect("--data hex"),
@@ -30,10 +40,11 @@ fn main(){
     };
     let max_fee:U256=arg(&a,"--max-fee").map(|s|s.parse().unwrap()).unwrap_or(U256::from(100_000_000_000u64));
     let tip:U256=match arg(&a,"--tip"){
-        None=>U256::from(1_000_000_000u64),
+        None=>{let t=U256::from(1_000_000_000u64);if t>max_fee{fail("the default tip of 1 gwei is above --max-fee; pass a lower --tip")}t}
         Some(s)=>match s.parse::<u128>(){Ok(v) if s.bytes().all(|c|c.is_ascii_digit())=>U256::from(v),_=>fail("--tip: the priority fee in wei, a decimal integer")},
     };
     if tip>max_fee{fail("--tip is above --max-fee: the priority fee can never exceed the maximum fee")}
+    let key=match pocold::keyfile::signer(&a){Ok(key)=>key,Err(e)=>fail(&e)};
     if a.iter().any(|x|x=="--address"){println!("{:#x}",key.address());return}
     for i in 0..count{
         let tx=Tx{chain_id,nonce:nonce+i,max_priority:tip,max_fee,gas,to,value,data:Bytes::from(data.clone())};

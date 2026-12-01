@@ -8,7 +8,7 @@ use pocold::node::presence::config::{
     Channel, Config, Context, Endpoint, Roots, MAX_SEQUENCE_JUMP, REVOKED_UNLISTED_MAX,
 };
 use pocold::node::presence::json::{self, cjson, hex, Json};
-use pocold::node::presence::store::{self, Compiled, State, MAX_LISTED_KEYS, MAX_REVOKED, MAX_STATE_BYTES, STATE_FILE};
+use pocold::node::presence::store::{self, Compiled, State, EPOCH_REVOKED_MAX, MAX_LISTED_KEYS, MAX_STATE_BYTES, STATE_FILE};
 use pocold::node::presence::Refused;
 use revm::primitives::B256;
 use serde_json::Value;
@@ -337,6 +337,30 @@ impl Fixture {
     }
 }
 
+/// Adds an observer entry `id` with the single key `key` (a copy of the first entry otherwise).
+fn add_observer(b: &mut Json, id: &str, key: [u8; 20]) {
+    if let Json::Obj(m) = b {
+        if let Some(Json::Arr(obs)) = m.get_mut("observers") {
+            let mut o = obs[0].clone();
+            set(&mut o, "id", Json::Str(id.into()));
+            set(&mut o, "keys", Json::Arr(vec![Json::Str(hex(&key))]));
+            set(&mut o, "endpoints", Json::Arr(vec![Json::Str(format!("{id}.example.test:7470"))]));
+            obs.push(o);
+        }
+    }
+}
+
+/// Replaces the keys of every observer entry with fresh ones (one each), for a configuration listing other keys.
+fn fresh_keys(b: &mut Json, base: u64) {
+    if let Json::Obj(m) = b {
+        if let Some(Json::Arr(obs)) = m.get_mut("observers") {
+            for (i, o) in obs.iter_mut().enumerate() {
+                set(o, "keys", Json::Arr(vec![Json::Str(hex(&junk_key(base + i as u64)))]));
+            }
+        }
+    }
+}
+
 struct Home(PathBuf);
 impl Home {
     fn new(tag: &str) -> Home {
@@ -370,7 +394,7 @@ fn adoption_is_durable_monotone_and_survives_restarts() {
     let compiled = f.compiled(1, None);
     let mut st = State::load(&home.0, &compiled).unwrap();
     assert_eq!((st.sequence(), st.root_epoch(), st.adopted().is_none()), (0, 1, true));
-    assert!(!home.state().exists(), "a fresh state is written only at its first change");
+    assert_eq!(std::fs::read(home.state()).unwrap(), st.encode(), "a fresh state is written at once (its epoch never goes back)");
     let now = f.now();
     let a = st.accept_config(&f.config(11), Channel::Https, now, 0).unwrap();
     assert_eq!(a.config.sequence, 11);
@@ -675,39 +699,127 @@ fn before_any_adoption_the_compiled_default_lists_the_keys_and_is_the_beacon_bas
     assert_eq!(st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_CONFIG, &f.config(11)), f.now(), 0).unwrap(), BeaconVerdict::Skip("sequence"));
 }
 
+/// Rows of `n` revoked keys under `epoch` (`listed` or not), numbered from `from`.
+fn rows(from: u64, n: usize, epoch: u64, listed: bool) -> Vec<([u8; 20], u64, bool)> {
+    (from..from + n as u64).map(|i| (junk_key(i), epoch, listed)).collect()
+}
+
 #[test]
-fn the_whole_revoked_set_is_bounded_without_dropping_keys_or_blocking_listed_notices() {
+fn stolen_roots_fill_only_their_own_epoch_and_listed_keys_stay_revocable() {
     let f = Fixture::new();
-    let home = Home::new("total-bound");
-    // 32 epochs of 1,024 unlisted keys: the store's whole bound. The state is at epoch 32 with the base roots.
-    let epoch = 32;
-    let doc = f.config_with(None, |b| {
-        set(b, "rootEpoch", Json::Int(epoch));
-        set(b, "sequence", Json::Int(11));
-    });
-    let rows: Vec<_> = (0..MAX_REVOKED as u64).map(|i| (junk_key(i), 1 + i / REVOKED_UNLISTED_MAX as u64, false)).collect();
-    crafted_state(&f, &home, epoch, &f.roots, Some((&doc, 11)), &rows);
-    assert!(std::fs::metadata(home.state()).unwrap().len() < MAX_STATE_BYTES as u64);
-    let compiled = Compiled::new(f.chain(), f.genesis(), epoch, f.roots.clone(), None).unwrap();
-    let mut st = State::load(&home.0, &compiled).unwrap();
-    assert_eq!(st.revoked().len(), MAX_REVOKED);
+    let home = Home::new("epoch-bound");
     let names = f.signer_names();
-    // Under epoch 32 its own allowance is full too; but even an epoch with room refuses new unlisted keys here.
-    assert_eq!(code(st.accept_revocation(&f.notice(epoch, &f.roots, junk_key(1 << 40), &names), f.now(), 0)), "revoked-full");
-    // No configuration is adopted at the bound (it could list fresh keys to revoke): refused, not silently trimmed.
-    let next = f.config_with(None, |b| {
-        set(b, "rootEpoch", Json::Int(epoch));
+    let listed = f.observer_keys();
+    let r = listed.len();
+    // Stolen epoch-1 roots revoked 1,000 unlisted keys and, by adopting configurations of fresh keys and revoking
+    // them, enough listed ones to leave exactly the room for the adopted configuration's own keys.
+    let mut junk = rows(0, 1000, 1, false);
+    junk.extend(rows(10_000, EPOCH_REVOKED_MAX - 1000 - r, 1, true));
+    crafted_state(&f, &home, 1, &f.roots, Some((&f.config(11), 11)), &junk);
+    let e1 = f.compiled(1, None);
+    let mut st = State::load(&home.0, &e1).unwrap();
+    assert_eq!((st.revoked_in_epoch(), st.unlisted_in_epoch()), (EPOCH_REVOKED_MAX - r, 1000));
+    let before = std::fs::read(home.state()).unwrap();
+    // An unlisted notice is refused (the rest is kept for the listed keys), though the unlisted allowance has room.
+    let unlisted = f.notice(1, &f.roots, junk_key(1 << 40), &names);
+    assert_eq!(code(st.accept_revocation(&unlisted, f.now(), 0)), "revoked-full");
+    let beacon = config::beacon_address();
+    assert_eq!(code(st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_REVOCATION, &unlisted), f.now(), 0)), "revoked-full");
+    // A configuration listing one more key does not fit: refused, not trimmed; one listing the same keys does.
+    let wider = f.config_with(None, |b| {
         set(b, "sequence", Json::Int(12));
+        add_observer(b, "obs-9", junk_key(1 << 41));
     });
-    assert_eq!(code(st.accept_config(&next, Channel::Https, f.now(), 0)), "revoked-store-full");
-    // Listed keys are still revoked, beyond the bound, and the file still loads.
-    for k in f.observer_keys() {
-        assert!(st.accept_revocation(&f.notice(epoch, &f.roots, k, &names), f.now(), 0).unwrap().listed);
+    assert_eq!(code(st.accept_config(&wider, Channel::Https, f.now(), 0)), "revoked-store-full");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before, "refusals write nothing");
+    st.accept_config(&f.config(12), Channel::Https, f.now(), 0).unwrap();
+    // Every listed key is still revocable, through import and through the beacon, and the state reloads.
+    for (i, k) in listed.iter().enumerate() {
+        let n = f.notice(1, &f.roots, *k, &names);
+        let v = if i % 2 == 0 {
+            st.accept_revocation(&n, f.now(), 0).map(|r| r.listed)
+        } else {
+            st.accept_beacon(&beacon, &config::beacon_calldata(config::KIND_REVOCATION, &n), f.now(), 0).map(|v| matches!(v, BeaconVerdict::Revocation(r) if r.listed))
+        };
+        assert_eq!(v, Ok(true), "listed key {i}");
     }
-    let st = State::load(&home.0, &compiled).unwrap();
-    assert!(st.revoked().len() > MAX_REVOKED && st.revoked().len() <= MAX_REVOKED + MAX_LISTED_KEYS);
-    assert!(f.observer_keys().iter().all(|k| st.is_revoked(k)));
-    assert!(std::fs::metadata(home.state()).unwrap().len() < MAX_STATE_BYTES as u64);
+    let st = State::load(&home.0, &e1).unwrap();
+    assert_eq!(st.revoked_in_epoch(), EPOCH_REVOKED_MAX);
+    assert!(listed.iter().all(|k| st.is_revoked(k)));
+    // The owner's recovery release (root epoch 2, new roots): its allowance is empty, its configurations are adopted,
+    // and its notices accepted. Junk of epoch 1 never blocks epoch 2, and no epoch-1 key comes back.
+    let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
+    let e2 = Compiled::new(f.chain(), f.genesis(), 2, roots2.clone(), None).unwrap();
+    let mut st2 = State::load(&home.0, &e2).unwrap();
+    assert_eq!((st2.root_epoch(), st2.revoked_in_epoch(), st2.revoked().len()), (2, 0, EPOCH_REVOKED_MAX));
+    let honest = f.config_with(Some(&["root-e2-a", "root-e2-b"]), |b| {
+        set(b, "rootEpoch", Json::Int(2));
+        set(b, "sequence", Json::Int(1));
+        set(b, "roots", roots2.to_json());
+        fresh_keys(b, 1 << 42);
+    });
+    st2.accept_config(&honest, Channel::Https, f.now(), 0).unwrap();
+    st2.accept_revocation(&f.notice(2, &roots2, junk_key(1 << 43), &["root-e2-a", "root-e2-b"]), f.now(), 0).unwrap();
+    // Going back to the epoch-1 binary keeps epoch 2: the raise was written at once.
+    let back = State::load(&home.0, &e1).unwrap();
+    assert_eq!((back.root_epoch(), back.roots(), back.sequence()), (2, &roots2, 1));
+    assert!(listed.iter().all(|k| back.is_revoked(k)));
+    // The file of an epoch at its bound stays far below the whole-file bound.
+    assert!((std::fs::metadata(home.state()).unwrap().len() as usize) < MAX_STATE_BYTES / 32);
+}
+
+#[test]
+fn an_epoch_raise_is_written_before_any_change() {
+    let f = Fixture::new();
+    let home = Home::new("raise");
+    let e1 = f.compiled(1, None);
+    let mut st = State::load(&home.0, &e1).unwrap();
+    st.accept_config(&f.config(11), Channel::Https, f.now(), 0).unwrap();
+    // The recovery binary starts and stops without receiving anything.
+    let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
+    let e2 = Compiled::new(f.chain(), f.genesis(), 2, roots2.clone(), None).unwrap();
+    drop(State::load(&home.0, &e2).unwrap());
+    // The old binary does not get the compromised epoch's roots or adopted file back.
+    let mut old = State::load(&home.0, &e1).unwrap();
+    assert_eq!((old.root_epoch(), old.roots(), old.adopted().is_none()), (2, &roots2, true));
+    assert_eq!(code(old.accept_config(&f.config(12), Channel::Https, f.now(), 0)), "epoch");
+}
+
+#[test]
+fn the_written_state_always_loads_at_the_per_epoch_bound() {
+    let f = Fixture::new();
+    let home = Home::new("slack");
+    let names = f.signer_names();
+    // Epoch 1 at its bound with nothing adopted, then another release of epoch 1 whose default lists other keys.
+    let d1 = f.config(5);
+    let d2 = f.config_with(None, |b| {
+        set(b, "sequence", Json::Int(6));
+        fresh_keys(b, 1 << 44);
+    });
+    crafted_state(&f, &home, 1, &f.roots, None, &rows(0, EPOCH_REVOKED_MAX - 1, 1, true));
+    let mut st = State::load(&home.0, &f.compiled(1, Some(&d1))).unwrap();
+    for k in f.observer_keys() {
+        st.accept_revocation(&f.notice(1, &f.roots, k, &names), f.now(), 0).unwrap();
+    }
+    let c2 = f.compiled(1, Some(&d2));
+    let mut st = State::load(&home.0, &c2).unwrap();
+    let new_keys: Vec<_> = st.listed_keys().into_iter().collect();
+    for k in &new_keys {
+        st.accept_revocation(&f.notice(1, &f.roots, *k, &names), f.now(), 0).unwrap();
+    }
+    let st = State::load(&home.0, &c2).unwrap();
+    assert!(st.revoked_in_epoch() > EPOCH_REVOKED_MAX && st.revoked_in_epoch() <= EPOCH_REVOKED_MAX + MAX_LISTED_KEYS);
+    assert!(new_keys.iter().all(|k| st.is_revoked(k)));
+    // At the reader's bound the writer refuses rather than write a file the reader would refuse.
+    let full = rows(0, EPOCH_REVOKED_MAX + MAX_LISTED_KEYS, 1, true);
+    crafted_state(&f, &home, 1, &f.roots, None, &full);
+    let mut st = State::load(&home.0, &c2).unwrap();
+    let before = std::fs::read(home.state()).unwrap();
+    assert_eq!(code(st.accept_revocation(&f.notice(1, &f.roots, new_keys[0], &names), f.now(), 0)), "revoked-store-full");
+    assert_eq!(std::fs::read(home.state()).unwrap(), before);
+    let over = rows(0, EPOCH_REVOKED_MAX + MAX_LISTED_KEYS + 1, 1, true);
+    crafted_state(&f, &home, 1, &f.roots, None, &over);
+    assert_eq!(code(State::load(&home.0, &c2)), "state");
 }
 
 #[test]
@@ -728,11 +840,29 @@ fn corrupt_hostile_or_foreign_state_files_are_refused_never_reset() {
         ("oversized", vec![b' '; MAX_STATE_BYTES + 1]),
         ("no revoked set", text.replacen(r#""revoked":[{"epoch":1,"key":"0xeeeeeeeeeeeeeeeeeeeeeeee0000000000000001","listed":false}]"#, r#""revoked":[]"#, 1).into_bytes()),
     ];
-    // A flipped hex digit in the adopted document: its signatures no longer verify.
-    let i = text.find("\"adopted\":\"0x").unwrap() + 40;
-    let mut flip = good.clone();
-    flip[i] = if flip[i] == b'0' { b'1' } else { b'0' };
-    cases.push(("tampered document", flip));
+    // The adopted document's root entry holds a signature by another key, or it carries one root's signature only:
+    // the stored state is refused because the document no longer verifies under the stored roots.
+    let body = cjson(&{
+        let mut b = f.base.clone();
+        set(&mut b, "sequence", Json::Int(11));
+        b
+    })
+    .unwrap();
+    let d = config::digest(config::TAG_CONFIG, &body);
+    let mut sigs: Vec<_> = f.signer_names().iter().map(|n| f.keys.sign(n, &d)).collect();
+    sigs.sort();
+    let forged = json::envelope_bytes(&body, &[(sigs[0].0, f.keys.sign("attacker", &d).1), sigs[1]]);
+    let single = json::envelope_bytes(&body, &sigs[..1]);
+    for (what, doc, want) in [("forged signature", forged, "sig-invalid"), ("one signature", single, "threshold")] {
+        let adopted = format!("\"adopted\":\"{}\"", hex(&doc));
+        let start = text.find("\"adopted\":\"").unwrap();
+        let end = start + text[start..].find("\",").unwrap() + 1;
+        let bytes = format!("{}{}{}", &text[..start], adopted, &text[end..]).into_bytes();
+        std::fs::write(home.state(), &bytes).unwrap();
+        let e = State::load(&home.0, &compiled).unwrap_err();
+        assert_eq!(e.code, "state", "{what}");
+        assert!(e.detail.contains(want), "{what}: {}", e.detail);
+    }
     // A lower stored sequence than the adopted document's.
     cases.push(("sequence", text.replace("\"sequence\":11", "\"sequence\":10").into_bytes()));
     cases.push(("schema", text.replace(store::SCHEMA_STATE, "pocol-presence-state-v2").into_bytes()));
@@ -780,6 +910,105 @@ fn compiled_defaults_must_verify_under_the_compiled_roots() {
     assert_eq!(Compiled::new(f.chain(), f.genesis(), 1, f.roots.clone(), Some(&foreign)).unwrap_err().code, "sig-entries");
     assert_eq!(Compiled::new(f.chain(), f.genesis(), 2, f.roots.clone(), Some(&f.config(5))).unwrap_err().code, "epoch");
     assert_eq!(Compiled::new(f.chain(), [9; 32], 1, f.roots.clone(), Some(&f.config(5))).unwrap_err().code, "genesis");
+    // A default whose rotation leads from the compiled roots to another set would leave the store and the baseline
+    // on different root sets.
+    let names = f.signer_names();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let mut keys: Vec<_> = f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect();
+    keys.sort();
+    let new = Roots { keys, threshold: 2 };
+    let stmt = rotation(&f, 1, &f.roots, &new, &[names[0], names[1]]);
+    let rotated = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(5));
+        set(b, "roots", new.to_json());
+        set(b, "rotation", Json::Arr(vec![stmt]));
+    });
+    assert_eq!(Compiled::new(f.chain(), f.genesis(), 1, f.roots.clone(), Some(&rotated)).unwrap_err().code, "roots-mismatch");
+    assert!(Compiled::new(f.chain(), f.genesis(), 1, new, Some(&rotated)).is_ok());
+}
+
+#[test]
+fn a_two_step_rotation_is_walked_again_from_the_stored_middle_set_after_a_restart() {
+    let f = Fixture::new();
+    let home = Home::new("two-step");
+    let e1 = f.compiled(1, None);
+    let names = f.signer_names();
+    let unused = f.roots.keys.iter().find(|k| !names.iter().any(|n| f.keys.addr(n) == **k)).copied().unwrap();
+    let sorted = |v: Vec<[u8; 20]>| {
+        let mut v = v;
+        v.sort();
+        v
+    };
+    // R0 -> R1 (the unused root replaced by root-x) -> R2 (names[1] replaced by root-d).
+    let r1 = Roots { keys: sorted(f.roots.keys.iter().copied().filter(|k| *k != unused).chain([f.keys.addr("root-x")]).collect()), threshold: 2 };
+    let r2 = Roots { keys: sorted(r1.keys.iter().copied().filter(|k| *k != f.keys.addr(names[1])).chain([f.keys.addr("root-d")]).collect()), threshold: 2 };
+    let s1 = rotation(&f, 1, &f.roots, &r1, &[names[0], names[1]]);
+    let s2 = rotation(&f, 2, &r1, &r2, &[names[0], "root-x", "root-d"]);
+    let first = f.config_with(Some(&[names[0], "root-x"]), |b| {
+        set(b, "sequence", Json::Int(11));
+        set(b, "roots", r1.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone()]));
+    });
+    let mut st = State::load(&home.0, &e1).unwrap();
+    st.accept_config(&first, Channel::Https, f.now(), 0).unwrap();
+    let mut st = State::load(&home.0, &e1).unwrap();
+    assert_eq!(st.roots(), &r1);
+    // The second file carries both statements; the walk starts after statement 1 (the stored set is its newRoots).
+    let second = f.config_with(Some(&["root-x", "root-d"]), |b| {
+        set(b, "sequence", Json::Int(12));
+        set(b, "roots", r2.to_json());
+        set(b, "rotation", Json::Arr(vec![s1.clone(), s2.clone()]));
+    });
+    st.accept_config(&second, Channel::Https, f.now(), 0).unwrap();
+    assert_eq!(State::load(&home.0, &e1).unwrap().roots(), &r2);
+    // A client that never saw the first file walks both statements from the compiled set.
+    let home2 = Home::new("two-step-fresh");
+    let mut fresh = State::load(&home2.0, &e1).unwrap();
+    fresh.accept_config(&second, Channel::Https, f.now(), 0).unwrap();
+    assert_eq!(fresh.roots(), &r2);
+    // The retired roots sign nothing any more, and the beacon cannot carry a rotation.
+    let by_old = f.config_with(Some(&[names[0], names[1]]), |b| set(b, "sequence", Json::Int(13)));
+    assert_eq!(code(st.accept_config(&by_old, Channel::Https, f.now(), 0)), "roots-mismatch");
+}
+
+#[test]
+fn a_release_recovers_from_roots_rotated_to_an_attackers_keys() {
+    let f = Fixture::new();
+    let home = Home::new("stolen-rotation");
+    // Two stolen roots rotated the stored set to keys the attacker holds, and pushed a configuration of its own.
+    let evil = f.keys.roots(&["attacker", "beacon-new", "root-d"], 2);
+    let doc = f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "sequence", Json::Int(50));
+        set(b, "roots", evil.to_json());
+        set(b, "rotation", Json::Arr(vec![rotation(&f, 1, &f.roots, &evil, &[f.signer_names()[0], f.signer_names()[1], "attacker", "beacon-new"])]));
+    });
+    crafted_state(&f, &home, 1, &evil, Some((&doc, 50)), &[]);
+    let mut st = State::load(&home.0, &f.compiled(1, None)).unwrap();
+    assert_eq!(st.roots(), &evil, "within epoch 1 nothing undoes it");
+    let more = f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "sequence", Json::Int(51));
+        set(b, "roots", evil.to_json());
+    });
+    st.accept_config(&more, Channel::Https, f.now(), 0).unwrap();
+    assert_eq!(st.sequence(), 51);
+    // The release with root epoch 2 replaces the roots and drops the attacker's configuration.
+    let roots2 = f.keys.roots(&["root-e2-a", "root-e2-b", "root-e2-c"], 2);
+    let e2 = Compiled::new(f.chain(), f.genesis(), 2, roots2.clone(), None).unwrap();
+    let mut st2 = State::load(&home.0, &e2).unwrap();
+    assert_eq!((st2.roots(), st2.adopted().is_none(), st2.sequence()), (&roots2, true, 0));
+    let by_attacker = f.config_with(Some(&["attacker", "beacon-new"]), |b| {
+        set(b, "rootEpoch", Json::Int(2));
+        set(b, "sequence", Json::Int(1));
+        set(b, "roots", evil.to_json());
+    });
+    assert_eq!(code(st2.accept_config(&by_attacker, Channel::Https, f.now(), 0)), "roots-mismatch");
+    assert_eq!(code(st2.accept_revocation(&f.notice(2, &evil, f.observer_keys()[0], &["attacker", "beacon-new"]), f.now(), 0)), "root-set");
+    let honest = f.config_with(Some(&["root-e2-b", "root-e2-c"]), |b| {
+        set(b, "rootEpoch", Json::Int(2));
+        set(b, "sequence", Json::Int(1));
+        set(b, "roots", roots2.to_json());
+    });
+    st2.accept_config(&honest, Channel::Https, f.now(), 0).unwrap();
 }
 
 #[test]

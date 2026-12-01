@@ -5,17 +5,23 @@
 //! - **Anti-rollback.** A configuration is adopted only with a higher sequence than the stored one, and only after
 //!   the new state is durable; `now = max(wall clock, synced head time)`. A release with a higher compiled root epoch
 //!   replaces the roots and resets the sequence to 0 (an attacker who pushed the sequence to its maximum cannot
-//!   freeze clients) and keeps the revoked set; a binary with a lower compiled epoch keeps the stored state.
+//!   freeze clients) and keeps the revoked set. That raise is written at once, so going back to an older binary
+//!   never brings back the old epoch's roots or adopted file; a binary with a lower compiled epoch keeps the stored
+//!   state.
 //! - **Revocation is permanent.** A verified notice adds its key with the epoch it was revoked under; nothing removes
 //!   it. Unlisted keys are bounded per root epoch ([`REVOKED_UNLISTED_MAX`]). A notice for a key the adopted
-//!   configuration (or, before any adoption, the compiled default) lists is always accepted.
-//! - **Bounded, never silently weakened.** The whole set is also bounded ([`MAX_REVOKED`]), a limit that only
-//!   repeated root compromise can reach. At that limit, unlisted notices are refused with `revoked-full` and new
-//!   configurations with `revoked-store-full`, while notices for the keys the adopted configuration lists are still
-//!   accepted (at most [`MAX_LISTED_KEYS`] more). No limit ever drops a revoked key or lets a configuration re-admit one.
+//!   configuration (or, before any adoption, the compiled default) lists is accepted.
+//! - **Bounded per root epoch, never silently weakened.** The keys revoked under one root epoch are bounded too
+//!   ([`EPOCH_REVOKED_MAX`]), a limit that only stolen roots can reach (by adopting configurations that list fresh
+//!   keys and revoking them). Room is reserved for every key the baseline lists: a configuration is adopted only if
+//!   all its unrevoked keys still fit (`revoked-store-full`), and an unlisted notice only if it leaves that room
+//!   (`revoked-full`). So a listed key always stays revocable, and a release with a higher root epoch starts with an
+//!   empty allowance: junk under a compromised epoch never blocks the next one. No limit drops a revoked key or lets
+//!   a configuration re-admit one. The file as a whole is bounded by [`MAX_STATE_BYTES`] (about 40 root epochs filled
+//!   to their bound); the writer never writes a file the reader would refuse.
 //! - **Fail-safe reader.** A state file that is oversized, not canonical, inconsistent, for another network, or whose
-//!   adopted document no longer verifies is refused with code `state`, never reset or repaired: presence stays off
-//!   until the owner restores or removes it.
+//!   adopted document no longer verifies under the stored root set is refused with code `state`, never reset or
+//!   repaired: presence stays off until the owner restores or removes it.
 use super::config::{
     self, beacon_verdict, verify_config, verify_revocation, Accepted, BeaconVerdict, Channel, Config, Context,
     Revocation, Roots, REVOKED_UNLISTED_MAX,
@@ -31,11 +37,13 @@ pub const STATE_FILE: &str = "observers-state.json";
 pub const SCHEMA_STATE: &str = "pocol-presence-state-v1";
 /// At most 64 observers of at most 2 keys.
 pub const MAX_LISTED_KEYS: usize = 2 * config::MAX_OBSERVERS;
-/// The whole revoked set: 32 root epochs' worth of unlisted keys. Listed keys beyond it are still accepted, at most
-/// [`MAX_LISTED_KEYS`] more, because no configuration is adopted once the set has reached it.
-pub const MAX_REVOKED: usize = 32 * REVOKED_UNLISTED_MAX;
-/// One revoked entry is at most 93 bytes in the file; the adopted document at most 2 + 2 × 65,536 hex characters.
-pub const MAX_STATE_BYTES: usize = 4 << 20;
+/// Keys revoked under one root epoch, listed and unlisted (the unlisted ones are also bounded by
+/// [`REVOKED_UNLISTED_MAX`]). The reader accepts [`MAX_LISTED_KEYS`] more per epoch: the keys of a compiled default
+/// that changed without an adoption (another release of the same epoch).
+pub const EPOCH_REVOKED_MAX: usize = 4 * REVOKED_UNLISTED_MAX;
+/// One revoked entry is at most 93 bytes in the file, so an epoch filled to its bound takes under 0.4 MB; the adopted
+/// document at most 2 + 2 × 65,536 hex characters.
+pub const MAX_STATE_BYTES: usize = 16 << 20;
 const STATE_KEYS: [&str; 8] = ["adopted", "chainId", "genesisHash", "revoked", "rootEpoch", "roots", "schema", "sequence"];
 
 /// What a release compiles in: the network, its root epoch and root set, and the signed default configuration.
@@ -72,7 +80,11 @@ impl Compiled {
                     listed: &empty,
                     unlisted_in_epoch: 0,
                 };
-                Some(verify_config(doc, &ctx)?.config)
+                let a = verify_config(doc, &ctx)?;
+                if a.roots != roots {
+                    return Err(Refused::with("roots-mismatch", "the default's rotation leads away from the compiled root set"));
+                }
+                Some(a.config)
             }
         };
         Ok(Compiled { chain_id, genesis_hash, root_epoch, roots, default })
@@ -103,12 +115,17 @@ pub struct State {
 }
 
 impl State {
-    /// The state in `home`: a missing file is a fresh state from the compiled anchors (written at the first change);
-    /// any other unreadable, oversized or inconsistent file is refused with code `state`.
+    /// The state in `home`. A missing file is a fresh state from the compiled anchors; any other unreadable, oversized
+    /// or inconsistent file is refused with code `state`. A fresh state and a raised root epoch are written before
+    /// they are returned (`store` if that write fails), so the stored epoch never goes back.
     pub fn load(home: &Path, compiled: &Compiled) -> Result<State, Refused> {
         let path = home.join(STATE_FILE);
         let raw = match std::fs::File::open(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::fresh(path, compiled)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let s = State::fresh(path, compiled);
+                s.write()?;
+                return Ok(s);
+            }
             Err(e) => return Err(Refused::with("state", format!("cannot open {}: {e}", path.display()))),
             Ok(f) => {
                 let mut raw = Vec::new();
@@ -131,6 +148,7 @@ impl State {
             s.roots = compiled.roots.clone();
             s.sequence = 0;
             s.adopted = None;
+            s.write()?;
         }
         s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
         Ok(s)
@@ -165,10 +183,7 @@ impl State {
         }
         let mut revoked = BTreeMap::new();
         let list = v.get("revoked").and_then(Json::arr).ok_or_else(|| bad("revoked"))?;
-        if list.len() > MAX_REVOKED + MAX_LISTED_KEYS {
-            return Err(bad("too many revoked keys"));
-        }
-        let mut unlisted: BTreeMap<u64, usize> = BTreeMap::new();
+        let (mut unlisted, mut per_epoch): (BTreeMap<u64, usize>, BTreeMap<u64, usize>) = Default::default();
         let mut last = None;
         for e in list {
             let (key, epoch, listed) = match (
@@ -190,6 +205,11 @@ impl State {
                 if *n > REVOKED_UNLISTED_MAX {
                     return Err(bad("unlisted revoked keys over the per-epoch bound"));
                 }
+            }
+            let n = per_epoch.entry(epoch).or_default();
+            *n += 1;
+            if *n > EPOCH_REVOKED_MAX + MAX_LISTED_KEYS {
+                return Err(bad("revoked keys over the per-epoch bound"));
             }
             revoked.insert(key, RevokedKey { epoch, listed });
         }
@@ -241,9 +261,20 @@ impl State {
         cjson(&v).expect("the state is canonical")
     }
 
-    /// Writes `next` durably, then makes it the state; on a write failure nothing changes.
+    /// Writes the state file: `revoked-store-full` above [`MAX_STATE_BYTES`] (a file the reader would refuse is
+    /// never written), `store` on an I/O failure.
+    fn write(&self) -> Result<(), Refused> {
+        let bytes = self.encode();
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(Refused::with("revoked-store-full", "the state file would exceed its bound"));
+        }
+        write_atomic(&self.path, &bytes).map_err(|e| Refused::with("store", format!("{}: {e}", self.path.display())))
+    }
+
+    /// Writes `next` durably, then makes it the state; when the write fails the state in memory is unchanged, and so
+    /// is the file unless the rename had already happened.
     fn commit(&mut self, next: State) -> Result<(), Refused> {
-        write_atomic(&self.path, &next.encode()).map_err(|e| Refused::with("store", format!("{}: {e}", self.path.display())))?;
+        next.write()?;
         *self = next;
         Ok(())
     }
@@ -261,6 +292,16 @@ impl State {
     /// Unlisted keys revoked under the current root epoch.
     pub fn unlisted_in_epoch(&self) -> usize {
         self.revoked.values().filter(|r| !r.listed && r.epoch == self.root_epoch).count()
+    }
+
+    /// Keys revoked under the current root epoch, listed and unlisted.
+    pub fn revoked_in_epoch(&self) -> usize {
+        self.revoked.values().filter(|r| r.epoch == self.root_epoch).count()
+    }
+
+    /// Room kept for revoking the keys of `listed` that are not revoked yet.
+    fn reserve(&self, listed: &BTreeSet<[u8; 20]>) -> usize {
+        listed.iter().filter(|k| !self.revoked.contains_key(*k)).count()
     }
 
     fn context<'a>(&'a self, listed: &'a BTreeSet<[u8; 20]>, channel: Channel, wall: u64, head: u64) -> Context<'a> {
@@ -288,8 +329,12 @@ impl State {
     }
 
     fn adopt(&mut self, doc: &[u8], a: Accepted) -> Result<Accepted, Refused> {
-        if self.revoked.len() >= MAX_REVOKED {
-            return Err(Refused::with("revoked-store-full", "the revoked set is at its bound; no configuration is adopted"));
+        // Room to revoke every key it lists, under this epoch's bound.
+        if self.revoked_in_epoch() + self.reserve(&a.config.listed_keys()) > EPOCH_REVOKED_MAX {
+            return Err(Refused::with(
+                "revoked-store-full",
+                "the revoked keys of this root epoch leave no room to revoke every key this configuration lists",
+            ));
         }
         let mut next = self.clone();
         next.roots = a.roots.clone();
@@ -311,8 +356,12 @@ impl State {
         if r.already_revoked {
             return Ok(r);
         }
-        if !r.listed && self.revoked.len() >= MAX_REVOKED {
-            return Err(Refused::with("revoked-full", "the revoked set is at its bound; only listed keys are accepted"));
+        let count = self.revoked_in_epoch();
+        if !r.listed && count + 1 + self.reserve(&self.listed_keys()) > EPOCH_REVOKED_MAX {
+            return Err(Refused::with("revoked-full", "the rest of this root epoch's bound is kept for the listed keys"));
+        }
+        if r.listed && count >= EPOCH_REVOKED_MAX + MAX_LISTED_KEYS {
+            return Err(Refused::with("revoked-store-full", "this root epoch's revoked keys are at their bound"));
         }
         let mut next = self.clone();
         next.revoked.insert(r.key, RevokedKey { epoch: self.root_epoch, listed: r.listed });
@@ -382,18 +431,27 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     d.chunks(2).map(|p| Some(v(p[0])? << 4 | v(p[1])?)).collect()
 }
 
-/// Temporary file in the same directory, fsync, rename over `path`, directory fsync (Unix).
+/// Temporary file in the same directory, fsync, rename over `path`, then a best-effort directory fsync (Unix). An
+/// error before the rename leaves `path` unchanged and removes the temporary file; once the rename has happened the
+/// new file is the state, so a failing directory fsync is not reported as a failed write (it only weakens durability
+/// across a power loss, as in the node's other stores).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
     let tmp = path.with_extension("json.tmp");
-    {
+    let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
     if cfg!(unix) {
-        std::fs::File::open(dir)?.sync_all()?;
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
     Ok(())
 }

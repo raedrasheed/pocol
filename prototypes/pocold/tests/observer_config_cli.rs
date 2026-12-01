@@ -44,7 +44,10 @@ impl Drop for Dir {
 fn run(bin: &str, args: &[&str], stdin: &str) -> Output {
     use std::io::Write;
     let mut child = Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A command refused before its prompt may exit before reading stdin: a broken pipe is not a test failure.
+    if let Err(e) = child.stdin.take().unwrap().write_all(stdin.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 fn tool(args: &[&str], stdin: &str) -> Output {
@@ -371,4 +374,171 @@ fn pocol_sign_tip_and_data_file() {
     assert_eq!(a, b);
     assert_eq!(tx_fields(&b)[7], data);
     refused(&run(sign, &[&base[..], &["--data", "0x00", "--data-file", &file]].concat(), ""), "exclude each other");
+    // The nonce eth_getTransactionCount reports (hex) is taken as it is; anything unparseable is refused, never 0.
+    assert_eq!(tx_fields(&ok(&run(sign, &[&base[..], &["--nonce", "0x3"]].concat(), "")))[1], vec![3]);
+    assert_eq!(tx_fields(&ok(&run(sign, &[&base[..], &["--nonce", "3"]].concat(), "")))[1], vec![3]);
+    let no_gas = &base[..base.len() - 2];
+    for (k, v) in [("--nonce", "three"), ("--nonce", "0x"), ("--gas", "46,552"), ("--count", "-1")] {
+        refused(&run(sign, &[no_gas, &[k, v]].concat(), ""), &format!("{k}: a decimal or 0x-hexadecimal integer"));
+    }
+    refused(&run(sign, &[&base[..], &["--max-fee", "500000000"]].concat(), ""), "the default tip of 1 gwei is above --max-fee");
+}
+
+/// The signed envelope of `body` under `tag` by the test keys `secrets`.
+fn signed(body: &[u8], tag: &str, secrets: &[[u8; 32]]) -> Vec<u8> {
+    use pocol_lp4_execution::txsign::Key;
+    let d = config::digest(tag, body);
+    let mut sigs: Vec<([u8; 20], [u8; 65])> = secrets
+        .iter()
+        .map(|sec| {
+            let k = Key::from_secret(sec).unwrap();
+            (pocold::types::raw_addr(k.address()), k.sign_hash(&revm::primitives::B256::from(d)))
+        })
+        .collect();
+    sigs.sort();
+    json::envelope_bytes(body, &sigs)
+}
+
+fn secret_of(doc: &Value, addr: &str) -> [u8; 32] {
+    let k = doc["keys"].as_array().unwrap().iter().find(|k| s(k, "address") == addr).unwrap();
+    json::unhex_exact(s(k, "secret")).unwrap()
+}
+
+/// `verify` arguments for a vector context.
+fn verify_args(ctx: &Value, doc_path: &str) -> Vec<String> {
+    let mut a: Vec<String> = vec!["verify".into(), "--doc".into(), doc_path.into()];
+    for (k, v) in [
+        ("--chain-id", ctx["chainId"].to_string()),
+        ("--genesis-hash", s(ctx, "genesisHash").into()),
+        ("--root-epoch", ctx["rootEpoch"].to_string()),
+        ("--threshold", ctx["roots"]["threshold"].to_string()),
+        ("--sequence", ctx["storedSequence"].to_string()),
+        ("--now", ctx["wallClock"].to_string()),
+        ("--head-time", ctx["headTime"].to_string()),
+    ] {
+        a.push(k.into());
+        a.push(v);
+    }
+    for r in ctx["roots"]["keys"].as_array().unwrap() {
+        a.extend(["--root".to_string(), r.as_str().unwrap().to_string()]);
+    }
+    for r in ctx["revoked"].as_array().unwrap() {
+        a.extend(["--revoked".to_string(), r.as_str().unwrap().to_string()]);
+    }
+    a
+}
+
+#[test]
+fn verify_follows_the_vectors_for_notices_and_beacon_configurations() {
+    let doc = vectors();
+    let d = Dir::new("verify-vectors");
+    let mut checked = (0, 0);
+    // Revocation notices (the vectors that need the store's unlisted count are the store's to check).
+    for e in doc["revocations"].as_array().unwrap() {
+        if e["context"].get("listedKeys").is_some() {
+            continue;
+        }
+        let p = d.write(&format!("{}.notice", s(e, "name")), s(e, "document").as_bytes());
+        let mut args = verify_args(&e["context"], &p);
+        args.extend(["--kind".to_string(), "revocation".to_string()]);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = tool(&argv, "");
+        match e["expect"].get("error") {
+            None => assert!(ok(&o).contains(&format!("OK: revocation notice for {}", s(&e["expect"], "key"))), "{}", s(e, "name")),
+            Some(code) => refused(&o, &format!("refused: {}", code.as_str().unwrap())),
+        }
+        checked.0 += 1;
+    }
+    // Beacon configurations against their baseline, signed as clients hold it (the pre-filter is the reader's).
+    let beacon = hex(&config::beacon_address());
+    for e in doc["beacon"]["vectors"].as_array().unwrap() {
+        let (Some(cd), Some(base)) = (e.get("calldata").and_then(Value::as_str), e["context"].get("adopted").filter(|a| !a.is_null())) else { continue };
+        let t = cd.strip_prefix("0x").unwrap();
+        let data: Vec<u8> = (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap()).collect();
+        // Skips and decoding refusals belong to the reader (decode_beacon, the pre-filter), not to `verify`.
+        let decoding = matches!(e["expect"].get("error").and_then(Value::as_str), Some("beacon-to" | "beacon-prefix" | "beacon-kind"));
+        let skip = e["expect"].get("skip").is_some() || decoding;
+        if skip || s(e, "to") != beacon || !data.starts_with(config::BEACON_PREFIX) || data.get(config::BEACON_PREFIX.len()) != Some(&config::KIND_CONFIG) {
+            continue;
+        }
+        let ctx = &e["context"];
+        let body = cjson(&json::parse(serde_json::to_string(base).unwrap().as_bytes()).unwrap()).unwrap();
+        let roots: Vec<&str> = ctx["roots"]["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+        let secrets: Vec<[u8; 32]> = roots.iter().take(ctx["roots"]["threshold"].as_u64().unwrap() as usize).map(|r| secret_of(&doc, r)).collect();
+        let bp = d.write(&format!("{}.baseline", s(e, "name")), &signed(&body, config::TAG_CONFIG, &secrets));
+        let dp = d.write(&format!("{}.doc", s(e, "name")), &data[config::BEACON_PREFIX.len() + 1..]);
+        let mut args = verify_args(ctx, &dp);
+        args.extend(["--beacon-baseline".to_string(), bp.clone()]);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = tool(&argv, "");
+        match e["expect"].get("error") {
+            None => assert!(ok(&o).contains("passes the beacon's non-expansion rules"), "{}", s(e, "name")),
+            Some(code) => refused(&o, &format!("refused: {}", code.as_str().unwrap())),
+        }
+        checked.1 += 1;
+        // A baseline that is not signed by the given roots is refused, not trusted.
+        let unsigned = d.write(&format!("{}.unsigned", s(e, "name")), &json::envelope_bytes(&body, &[]));
+        let mut bad = args.clone();
+        *bad.last_mut().unwrap() = unsigned;
+        let argv: Vec<&str> = bad.iter().map(String::as_str).collect();
+        refused(&tool(&argv, ""), "--beacon-baseline is not a configuration");
+    }
+    assert!(checked.0 >= 10 && checked.1 >= 15, "{checked:?}");
+}
+
+#[test]
+fn combine_refuses_short_or_foreign_signature_sets() {
+    let doc = vectors();
+    let d = Dir::new("combine-refusals");
+    let bk = backups(&d, &doc);
+    let sign = |body: &str, root: &str, out: &str| {
+        let (_, backup) = bk.values().find(|(n, _)| n == root).unwrap();
+        ok(&tool(&["sign", "--body", body, "--backup", backup, "--out", out], &format!("{PASS}\n")));
+    };
+    // A rotation statement: one old root alone, and an outsider, are refused.
+    let e = named(&doc, "configs", "valid-rotation-walked");
+    let (body, _) = json::parse_envelope(s(e, "document").as_bytes()).unwrap();
+    let v = json::parse(&body).unwrap();
+    let stmt = &v.get("rotation").unwrap().arr().unwrap()[0];
+    let st_body = d.write("rot.body", &cjson(stmt.get("statement").unwrap()).unwrap());
+    let old: Vec<String> = e["context"]["roots"]["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().into()).collect();
+    let signer = |addr: &str| bk[addr].0.clone();
+    let first = signer(stmt.get("signatures").unwrap().arr().unwrap()[0].get("root").unwrap().str().unwrap());
+    sign(&st_body, &first, &d.p("rot.1.sig"));
+    sign(&st_body, "attacker", &d.p("rot.x.sig"));
+    let combine = |sigs: &[&str], out: &str| {
+        let mut a = vec!["combine".to_string(), "--body".into(), st_body.clone(), "--out".into(), d.p(out), "--old-threshold".into(), "2".into()];
+        for r in &old {
+            a.extend(["--old-root".to_string(), r.clone()]);
+        }
+        for sp in sigs {
+            a.extend(["--sig".to_string(), d.p(sp)]);
+        }
+        let argv: Vec<String> = a;
+        tool(&argv.iter().map(String::as_str).collect::<Vec<_>>(), "")
+    };
+    refused(&combine(&["rot.1.sig"], "rot.short"), "of the old set's threshold 2 signed");
+    refused(&combine(&["rot.1.sig", "rot.x.sig"], "rot.outsider"), "neither the old nor the new root set");
+    // A notice combined with a root set that is not the one it names.
+    let n = named(&doc, "revocations", "valid");
+    let (nbody, nsigs) = json::parse_envelope(s(n, "document").as_bytes()).unwrap();
+    let nb = d.write("n.body", &nbody);
+    sign(&nb, &signer(&hex(&nsigs[0].0)), &d.p("n.1.sig"));
+    sign(&nb, &signer(&hex(&nsigs[1].0)), &d.p("n.2.sig"));
+    let o = tool(&["combine", "--body", &nb, "--sig", &d.p("n.1.sig"), "--sig", &d.p("n.2.sig"), "--out", &d.p("n.doc"), "--root", &old[0], "--root", &old[1], "--threshold", "2"], "");
+    refused(&o, "do not hash to the notice's rootSetHash");
+    assert!(!Path::new(&d.p("n.doc")).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn outputs_never_follow_a_symlink() {
+    let d = Dir::new("symlink");
+    let target = d.p("target-that-must-not-appear");
+    let link = d.p("link.body");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let o = tool(&["revoke-notice", "--chain-id", "1001", "--genesis-hash", &hex(&[1; 32]), "--root-epoch", "1",
+        "--root", &hex(&[1; 20]), "--root", &hex(&[2; 20]), "--threshold", "2", "--key", &hex(&[3; 20]), "--out", &link], "");
+    refused(&o, "an existing file is never replaced");
+    assert!(!Path::new(&target).exists());
 }

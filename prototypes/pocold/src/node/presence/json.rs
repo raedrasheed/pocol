@@ -2,11 +2,11 @@
 //! `parse_canonical`, `envelope_bytes` and `parse_envelope` of `tests/presence_vectors.py`.
 //!
 //! The parser accepts the JSON grammar (RFC 8259), so that every refusal carries the code the reference checker gives
-//! it, and refuses: non-ASCII bytes, duplicate keys (after unescaping), numbers with a sign, fraction or exponent,
-//! integers above 2^53 − 1, `null`, and nesting deeper than [`MAX_DEPTH`]. Each of these is a value that the canonical
-//! form cannot hold, so refusing it while parsing gives the same code as the reference checker's later refusal (its
-//! callers map both to one code). Strings are kept unescaped; a lone surrogate escape becomes U+FFFD, which no check
-//! accepts either (every accepted string is printable ASCII).
+//! it. It refuses non-ASCII bytes, duplicate keys (after unescaping), numbers with a sign, fraction or exponent,
+//! integers above 2^53 − 1 and `null`: values the canonical form cannot hold, so refusing them while parsing gives the
+//! code the reference checker gives them later (its callers map both to one code). It also refuses nesting deeper than
+//! [`MAX_DEPTH`], where the reference checker itself fails. Strings are kept unescaped; a lone surrogate escape becomes
+//! U+FFFD, which no check accepts either (every accepted string is printable ASCII).
 use super::Refused;
 use std::collections::BTreeMap;
 
@@ -14,10 +14,12 @@ use std::collections::BTreeMap;
 pub const MAX_JSON_INT: u64 = (1 << 53) - 1;
 /// A configuration or revocation document, on every path (check-in, HTTPS, import, beacon).
 pub const MAX_DOCUMENT: usize = 65_536;
-/// Nesting bound of the parser. The deepest valid document (a rotation statement's root keys inside the body) nests
-/// 5 levels and the envelope 3, so 32 never refuses a valid document and keeps the recursion small. The reference
-/// checker has no such bound (Python stops at its recursion limit); no vector nests that deep.
-pub const MAX_DEPTH: usize = 32;
+/// Nesting bound of the parser. A valid body nests 6 levels where it is constrained (a rotation statement's root keys),
+/// but the signature list of a rotation statement that the walk does not reach is not constrained (§8.5 step 6), so
+/// any bound is observable. The reference checker (Python's `json`) stops with a recursion error a little below 1,000
+/// levels, so with this bound the parser refuses only documents the reference cannot decide either, and agrees with
+/// it on every other input. 1,000 levels need about 0.2 MB of stack (`deep_documents_fit_a_small_stack`).
+pub const MAX_DEPTH: usize = 1000;
 
 /// A parsed value. Objects keep their keys sorted by byte value, which is the canonical order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -463,8 +465,23 @@ mod tests {
         assert!(parse(&deep).is_ok());
         let deeper = [b"[".repeat(MAX_DEPTH + 1), b"]".repeat(MAX_DEPTH + 1)].concat();
         assert_eq!(parse(&deeper), Err("nesting depth"));
-        // 64 KiB of brackets: refused at the bound, without deep recursion.
+        // 64 KiB of brackets: refused at the bound, without deeper recursion.
         assert_eq!(parse(&b"["[..].repeat(MAX_DOCUMENT)), Err("nesting depth"));
+    }
+
+    /// Parsing, re-serializing, comparing, cloning and dropping a value at the nesting bound stay within a 512 KiB
+    /// thread stack (a presence worker may run on a small one).
+    #[test]
+    fn deep_documents_fit_a_small_stack() {
+        let t = std::thread::Builder::new().stack_size(512 << 10).spawn(|| {
+            let raw = [b"{\"a\":".repeat(MAX_DEPTH - 1), b"[]".to_vec(), b"}".repeat(MAX_DEPTH - 1)].concat();
+            let v = parse(&raw).unwrap();
+            assert_eq!(cjson(&v).unwrap(), raw);
+            assert_eq!(v.clone(), v);
+            let over = [b"[".repeat(MAX_DEPTH + 1), b"]".repeat(MAX_DEPTH + 1)].concat();
+            assert_eq!(parse(&over), Err("nesting depth"));
+        });
+        t.unwrap().join().unwrap();
     }
 
     #[test]

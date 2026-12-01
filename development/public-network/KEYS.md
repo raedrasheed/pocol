@@ -219,7 +219,7 @@ Its safety rules:
 - It refuses IP-literal endpoints unless `--allow-ip-literal-endpoints` is passed. Any signed configuration can be
   copied onto the public chain beacon, where an IP address stays public for good; use hostnames.
 - Signed bodies are ASCII only. Arabic and other user-facing texts (consent, disclosure, display names) belong to the
-  apps' translated disclosure (D5, owner decision D8), never to the signed file.
+  apps' translated disclosure (PR D5; owner decision 2026-11-29 D8), never to the signed file.
 
 ### Root-key ceremony (revision 4 §6.4, steps 1–5)
 
@@ -275,7 +275,8 @@ Its safety rules:
   ```
   Publish to every configuration URL with the printed document SHA-256.
 - **Renew every 90 days.** Each renewal is a new body with a higher `sequence`, `issuedAt` close to the session and
-  `notAfter` 180 days later, signed the same way.
+  `notAfter` 180 days later, signed the same way. Raise `geoip.minRelease` at each renewal: revision 5 §2.6 makes it
+  replace the old monthly DB-IP pin.
 
 ### Rotation, test, revocation and recovery of root keys (steps 7–10)
 
@@ -284,7 +285,8 @@ Its safety rules:
 - **Rotate,** when a holder or a place changes, and yearly.
   1. Create the new root as in steps 1–4.
   2. Write the rotation statement body (schema `pocol-observer-rotation-v1`; `index` counts from 1 since the epoch's
-     compiled set; `oldRootSetHash` is the current set's hash, which `digest` prints for a configuration body).
+     compiled set; `oldRootSetHash` is the current set's hash, which `digest` prints for a configuration body). Convert
+     it with `pocol-observer-config canonical`, as for a configuration.
   3. Two old roots and two new roots sign it; a root in both sets counts for both.
   4. Combine with the old set named:
      ```sh
@@ -311,7 +313,7 @@ Its safety rules:
   pocol-observer-config sign --body revoke-<id>-active.body --backup root-N.pocol-backup --out rsig-N  # two roots
   pocol-observer-config combine --body revoke-<id>-active.body --sig rsig-1 --sig rsig-2 \
     --root <ROOT_1> --root <ROOT_2> --root <ROOT_3> --threshold 2 --out revoke-<id>-active.notice
-  pocol-observer-config verify --doc revoke-<id>-active.notice ...   # the same anchors as above
+  pocol-observer-config verify --kind revocation --doc revoke-<id>-active.notice ...   # the same anchors as above
   ```
   A notice names the hash of the root set that signs it. It is accepted only while that set is the adopted one. The
   tool refuses a notice for a root key, since a root leaves by rotation.
@@ -330,8 +332,10 @@ Its safety rules:
 - **Renewal.** At every root rotation and every root-epoch release, re-sign a notice for every enrolled key under
   the new set. Keep the superseded notices, stored apart in the same way, until every configuration signed under the
   old set or epoch has expired (at most 200 days).
-- **Emergency.** Publish the notice through the beacon (below), and also through the configuration URLs and
-  check-ins once B3, B5 and B6 serve them. No signing session is needed.
+- **Emergency.** Publish the current notice **and** every superseded notice for that key that is still within its
+  window (revision 5 §2.4: "in an emergency both are published"). A client that has not yet adopted the latest root
+  rotation accepts only the notice signed by the set it holds. Publish them through the beacon (below), and also
+  through the configuration URLs and check-ins once B3, B5 and B6 serve them. No signing session is needed.
 - **Never re-admitted.** A revoked key is never accepted again. A replacement observer uses a new key, enrolled with a
   new configuration through check-ins, HTTPS or manual import, never through the beacon.
 
@@ -348,9 +352,20 @@ Its safety rules:
 
 **The procedure.** This applies once B3 is released. Until then no node reads the beacon, and nothing is published.
 1. **Verify the document** against the published anchors with `pocol-observer-config verify`.
-   - For a configuration, also pass `--beacon-baseline <the configuration clients currently hold>`. The beacon adopts
-     only revocations and configurations that keep the root set and add no key, endpoint, URL, aggregator, federated
-     draw or trusted tier, and lower no `activeFrom` or `geoip.minRelease`.
+   - For a notice, pass `--kind revocation`.
+   - For a configuration, also pass `--beacon-baseline <the signed configuration clients currently hold>`. The tool
+     refuses a baseline that is not signed by the given roots for this network and epoch. It then applies all ten
+     rules of VA-SPEC §8.7, and the beacon adopts the configuration only if it:
+     - carries no new rotation and keeps the root set;
+     - lists only keys the baseline lists under the same observer id;
+     - keeps revoked every entry the baseline marks revoked;
+     - lowers no `activeFrom`;
+     - adds no endpoint;
+     - turns no entry from federated to trusted;
+     - keeps each entry's operator and label;
+     - does not switch `federatedInDraw` on;
+     - adds no configuration URL or aggregator;
+     - does not lower `geoip.minRelease`.
    - A configuration that fails these rules is published only through HTTPS, check-ins or manual import.
 2. **Build the calldata:**
    ```sh
@@ -358,15 +373,20 @@ Its safety rules:
    ```
    It prints the beacon address (`--to`), the calldata size and the intrinsic gas (`--gas`, which is what a call to
    the code-less beacon address uses: 21,000 + 16 per non-zero byte + 4 per zero byte).
-3. **Sign the transaction** on the publisher's device. Value is 0; the nonce comes from `eth_getTransactionCount` of
-   the publisher address on the operator's own node.
+3. **Sign the transaction** on the publisher's device. Value is 0. The nonce comes from `eth_getTransactionCount` of
+   the publisher address on the operator's own node. `pocol-sign` takes `--nonce`, `--gas` and `--count` in decimal or
+   `0x` hexadecimal, as that call answers, and refuses anything else. Every option is checked before the passphrase is
+   asked for.
    ```sh
    pocol-sign --chain-id <MAINNET_CHAIN_ID> --backup publisher.pocol-backup \
      --to <BEACON_ADDRESS> --data-file calldata.hex --gas <INTRINSIC_GAS> \
      --nonce <NONCE> --max-fee <WEI_PER_GAS> --tip <WEI_PER_GAS>
    ```
    - The tip defaults to 1 gwei. For an emergency notice in a full pool, raise it: the node's pool evicts its
-     lowest-priority transaction for a new one of strictly higher priority.
+     lowest-priority transaction for a new one of strictly higher priority (the exact rules are in `node.rs`,
+     `admit_tx`).
+   - The publisher's balance must cover the gas limit at `--max-fee` (the pool's overdraft rule). Keep a margin above
+     the 0.1 PCOL estimate for emergency fees and the largest documents.
    - The tip can never exceed `--max-fee`.
    - `--data-file` takes the hex from a file, because a 64 KiB document is longer than one command-line argument may
      be.
