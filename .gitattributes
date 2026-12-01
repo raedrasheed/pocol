@@ -13,3 +13,9 @@
 # checkout; text=auto leaves the PNG icons and screenshots binary. deploy/release/assemble_release.py also refuses
 # an extension package with a CR in a text member.
 /prototypes/pocol-extension/** text=auto eol=lf
+# The presence golden vectors are regenerated and compared byte for byte (VA-SPEC §8.16): LF on every checkout.
+/prototypes/pocold/tests/data/presence-vectors.json -text
+# The approved Stage 4 architecture documents are kept byte for byte with their SHA256SUMS.txt (VA-SPEC §8): never
+# convert their line endings on checkout.
+/development/decisions/STAGE4-*.md -text
+/development/decisions/SHA256SUMS.txt -text
