@@ -2,23 +2,41 @@
 //! devnet account key (never a funded key), a key file (--key-file FILE) or a
 //! passphrase-encrypted key backup (--backup FILE, passphrase read from stdin,
 //! never an argument). Prints one 0x-hex envelope per line.
+//! --tip WEI sets the priority fee (default 1 gwei), so an emergency beacon notice
+//! can outbid a full pool (revision 5 §2.2); it never exceeds --max-fee. Calldata
+//! comes from --data HEX or --data-file FILE (the same hex in a file: a 64 KiB beacon
+//! document is longer than one command-line argument may be).
 use pocol_lp4_execution::txsign::Tx;
 use revm::primitives::{Address,Bytes,U256};
 fn arg(a:&[String],k:&str)->Option<String>{a.iter().position(|x|x==k).and_then(|i|a.get(i+1)).cloned()}
+fn fail(e:&str)->!{eprintln!("error: {e}");std::process::exit(1)}
 fn main(){
     let a:Vec<String>=std::env::args().collect();
     let chain_id:u64=arg(&a,"--chain-id").and_then(|v|v.parse().ok()).expect("--chain-id");
-    let key=match pocold::keyfile::signer(&a){Ok(key)=>key,Err(e)=>{eprintln!("error: {e}");std::process::exit(1)}};
+    let key=match pocold::keyfile::signer(&a){Ok(key)=>key,Err(e)=>fail(&e)};
     let to:Option<Address>=arg(&a,"--to").map(|s|s.parse().expect("--to address"));
     let value:U256=arg(&a,"--value").map(|s|s.parse().expect("--value")).unwrap_or_default();
     let count:u64=arg(&a,"--count").and_then(|v|v.parse().ok()).unwrap_or(1);
     let nonce:u64=arg(&a,"--nonce").and_then(|v|v.parse().ok()).unwrap_or(0);
     let gas:u64=arg(&a,"--gas").and_then(|v|v.parse().ok()).unwrap_or(21000);
-    let data=arg(&a,"--data").map(|s|pocold::types::unhex(&s).expect("--data hex")).unwrap_or_default();
+    let data=match(arg(&a,"--data"),arg(&a,"--data-file")){
+        (Some(_),Some(_))=>fail("--data and --data-file exclude each other"),
+        (Some(s),None)=>pocold::types::unhex(&s).expect("--data hex"),
+        (None,Some(f))=>{
+            let text=std::fs::read_to_string(&f).unwrap_or_else(|e|fail(&format!("--data-file {f}: {e}")));
+            pocold::types::unhex(text.trim()).unwrap_or_else(|e|fail(&format!("--data-file {f}: {e}")))
+        }
+        (None,None)=>Vec::new(),
+    };
     let max_fee:U256=arg(&a,"--max-fee").map(|s|s.parse().unwrap()).unwrap_or(U256::from(100_000_000_000u64));
+    let tip:U256=match arg(&a,"--tip"){
+        None=>U256::from(1_000_000_000u64),
+        Some(s)=>match s.parse::<u128>(){Ok(v) if s.bytes().all(|c|c.is_ascii_digit())=>U256::from(v),_=>fail("--tip: the priority fee in wei, a decimal integer")},
+    };
+    if tip>max_fee{fail("--tip is above --max-fee: the priority fee can never exceed the maximum fee")}
     if a.iter().any(|x|x=="--address"){println!("{:#x}",key.address());return}
     for i in 0..count{
-        let tx=Tx{chain_id,nonce:nonce+i,max_priority:U256::from(1_000_000_000u64),max_fee,gas,to,value,data:Bytes::from(data.clone())};
+        let tx=Tx{chain_id,nonce:nonce+i,max_priority:tip,max_fee,gas,to,value,data:Bytes::from(data.clone())};
         println!("{}",pocold::types::hex(&tx.sign_1559(&key)));
     }
 }

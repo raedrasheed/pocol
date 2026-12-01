@@ -176,3 +176,212 @@ The work directory contains real test secrets under `secrets/`; **never upload i
 Only `public-evidence/` is eligible for review/artifacts. Tests check generation,
 permissions, symlink/hardlink rejection, conflicting options, genesis validation,
 signed transfers, enrollment, duplicate rejection, site publication/fetch and restart.
+
+## Observer configuration root keys (Stage 4 presence, PR B2)
+
+**Status: procedure and tools only.** No production root key, observer key, publisher key or revocation notice
+exists yet, and nothing below may be run against Mainnet before the owner's decision record for gate G0 (the
+ceremony) and the release that compiles the root set (G3). Nothing in a node reads a configuration or the beacon yet
+(B3, B5 and B6 do that later). Sources: revision 4 §6.4 and revision 5 §2 in `development/decisions/`, and VA-SPEC
+§8.4–§8.9, which win over this summary where they differ.
+
+The root keys sign `observers.pocol.json` (the observers clients may check in with), rotation statements and
+revocation notices. They are not miner, reward, account, release or publisher keys and are never used for anything
+else.
+
+- **2 of 3.** Three root keys, any two of which sign. One lost or stolen key never stops the owner and never lets an
+  attacker sign.
+- **Plaintext only in RAM.** A root exists only as 98-byte passphrase-encrypted backups (PBKDF2-HMAC-SHA256 with
+  600,000 iterations, AES-256-GCM). Its plaintext appears only in RAM on an offline device, and only while signing.
+- **Validity and renewal** (revision 5 §2.5). A configuration is valid for 180 days (the compiled bound is 200) and is
+  renewed every 90 days, about four two-root sessions a year. The yearly root rotation is folded into one of them.
+  Monitoring alerts from 30 days before expiry, daily until renewed. A missed renewal stops every client's check-ins
+  when the file expires.
+
+### Tools
+
+| Tool | Where it comes from | Use |
+|---|---|---|
+| `pocol-key generate`, `pocol-key export` | the double-built release artifacts, checked against the published SHA-256 sums | creates a root key and its backups |
+| `pocol-sign --address --backup` | same | opens a backup in memory and prints its address (`--chain-id` is required but unused) |
+| `pocol-observer-config` | built by the owner from the reviewed tag on a trusted machine, with `cargo +1.99.1 build --locked --release --bins --manifest-path prototypes/pocold/Cargo.toml`; its SHA-256 is recorded in the decision record and checked on the offline device | `canonical`, `digest`, `sign`, `combine`, `verify`, `revoke-notice`, `beacon` |
+
+`pocol-observer-config` is never in the miner packages (`package.py` and `double_build.py` list the shipped binaries,
+and a test checks that it is absent). Its verification is the node's own code (`pocold::node::presence`), checked
+against every B1 golden vector.
+
+Its safety rules:
+- It hashes the exact canonical body bytes under the domain its schema names, and never accepts a digest.
+- It takes keys only from `--backup`; `--account`, `--key-file` and every unknown option are refused.
+- It shows the summary, the body SHA-256 and the digest before it asks for the passphrase.
+- It refuses to sign a configuration with a key that is not among the configuration's roots.
+- It never replaces an existing output file.
+- It refuses IP-literal endpoints unless `--allow-ip-literal-endpoints` is passed. Any signed configuration can be
+  copied onto the public chain beacon, where an IP address stays public for good; use hostnames.
+- Signed bodies are ASCII only. Arabic and other user-facing texts (consent, disclosure, display names) belong to the
+  apps' translated disclosure (D5, owner decision D8), never to the signed file.
+
+### Root-key ceremony (revision 4 §6.4, steps 1–5)
+
+1. **Prepare.**
+   - Use a dedicated offline device: never a server, and never a machine with a repo checkout. A Linux live USB
+     system is simplest.
+   - Keep networking physically off and, preferably, the internal disk disconnected.
+   - Boot without swap (`swapoff -a`), and check that `swapon --show` prints nothing.
+   - Carry over `pocol-key`, `pocol-sign` and `pocol-observer-config`, and check each SHA-256.
+2. **Generate**, for root N in 1–3, in a RAM-only directory:
+   ```sh
+   mkdir -m 700 /dev/shm/r
+   pocol-key generate --out /dev/shm/r/root-N.pocol-key   # write down the printed address
+   ```
+   Never let the plaintext reach a USB stick or an SSD.
+3. **Back up.**
+   - Write the backup straight to the first removable medium:
+     ```sh
+     pocol-key export --key-file /dev/shm/r/root-N.pocol-key --out /media/<stick-1>/root-N.pocol-backup
+     ```
+     The passphrase is dedicated, at least six random diceware words.
+   - Copy it to a second medium.
+   - On each copy, run `pocol-sign --chain-id 1 --address --backup <copy>` and compare the address with step 2.
+   - Only then `rm -r /dev/shm/r` and power off.
+4. **Store** in three places, P1 to P3:
+   - Root N's two backup copies go to place N.
+   - Its passphrase is written twice on paper and kept in the *other* two places.
+   - Losing any one place leaves two usable roots, and stealing one place yields no complete root.
+   - A paper copy of a backup can be its 196 hexadecimal characters, restorable with `xxd -r -p`; test that restore
+     once.
+5. **Publish.**
+   - Record the three addresses in a dated owner-decision record and compile them into the release.
+   - Publish them on pocol.net next to the release fingerprint, and compare them on several devices.
+
+### Signing a configuration (step 6) and renewing it (step 6a)
+
+- **Online, prepare the body.** Edit JSON, then convert it to its exact canonical bytes and review the printed
+  summary:
+  ```sh
+  pocol-observer-config canonical --in observers-draft.json --out observers.body
+  ```
+- **Offline, two holders sign.** Each runs the following, checks the summary, the body SHA-256 and the digest against
+  the online copy, then types the passphrase:
+  ```sh
+  pocol-observer-config sign --body observers.body --backup root-N.pocol-backup --out sig-N
+  ```
+- **Online, combine and verify against the published anchors.**
+  ```sh
+  pocol-observer-config combine --body observers.body --sig sig-1 --sig sig-2 --out observers.pocol.json
+  pocol-observer-config verify --doc observers.pocol.json --chain-id <MAINNET_CHAIN_ID> \
+    --genesis-hash <GENESIS_HASH> --root-epoch <EPOCH> --root <ROOT_1> --root <ROOT_2> --root <ROOT_3> \
+    --threshold 2 --sequence <CURRENTLY_PUBLISHED_SEQUENCE>
+  ```
+  Publish to every configuration URL with the printed document SHA-256.
+- **Renew every 90 days.** Each renewal is a new body with a higher `sequence`, `issuedAt` close to the session and
+  `notAfter` 180 days later, signed the same way.
+
+### Rotation, test, revocation and recovery of root keys (steps 7–10)
+
+- **Test, every 6 months.** On the offline device, run `pocol-sign --chain-id 1 --address --backup <copy>` for every
+  copy, and compare each result with the published address.
+- **Rotate,** when a holder or a place changes, and yearly.
+  1. Create the new root as in steps 1–4.
+  2. Write the rotation statement body (schema `pocol-observer-rotation-v1`; `index` counts from 1 since the epoch's
+     compiled set; `oldRootSetHash` is the current set's hash, which `digest` prints for a configuration body).
+  3. Two old roots and two new roots sign it; a root in both sets counts for both.
+  4. Combine with the old set named:
+     ```sh
+     pocol-observer-config combine --body rotation.body --sig ... --out rotation.json \
+       --old-root <OLD_1> --old-root <OLD_2> --old-root <OLD_3> --old-threshold 2
+     ```
+  5. Append `rotation.json` to the configuration's `rotation` list and set `roots` to the new set. The configuration
+     itself is then signed by the new set.
+  6. Re-sign every observer key's revocation notice under the new set (below).
+- **One root lost or exposed.** Rotate it out with the other two, and publish a dated notice.
+- **Two roots compromised or lost.** Ship a client release with a higher root epoch and a new root set. A higher
+  compiled epoch replaces the stored roots and resets the stored sequence to 0, so an attacker who pushed the
+  sequence to its maximum cannot freeze clients. The revoked set is kept. That release rests on the release signing
+  key and, for Android, the APK signing key.
+
+### Observer keys and sealed revocation notices (revision 5 §2.4)
+
+- **At enrollment,** in the same two-root session that signs the configuration listing the key, sign a revocation
+  notice for the active key and one for the standby key:
+  ```sh
+  pocol-observer-config revoke-notice --chain-id <MAINNET_CHAIN_ID> --genesis-hash <GENESIS_HASH> \
+    --root-epoch <EPOCH> --root <ROOT_1> --root <ROOT_2> --root <ROOT_3> --threshold 2 \
+    --key <OBSERVER_KEY> --out revoke-<id>-active.body
+  pocol-observer-config sign --body revoke-<id>-active.body --backup root-N.pocol-backup --out rsig-N  # two roots
+  pocol-observer-config combine --body revoke-<id>-active.body --sig rsig-1 --sig rsig-2 \
+    --root <ROOT_1> --root <ROOT_2> --root <ROOT_3> --threshold 2 --out revoke-<id>-active.notice
+  pocol-observer-config verify --doc revoke-<id>-active.notice ...   # the same anchors as above
+  ```
+  A notice names the hash of the root set that signs it. It is accepted only while that set is the adopted one. The
+  tool refuses a notice for a root key, since a root leaves by rotation.
+- **Sealed storage.**
+  - The active key's notice and the standby key's notice are kept in **different** places, so one theft cannot
+    revoke both.
+  - Each notice is a file on a removable medium inside a tamper-evident sealed envelope, with a paper printout of
+    its hexadecimal form.
+  - The SHA-256 of each notice is written in the owner decision record, so a copy can be checked before it is
+    published.
+  - A notice is not secret in the cryptographic sense: it can only remove trust. But whoever publishes it ends that
+    observer's service (in model A, all presence) until a new key is enrolled. Copies are therefore limited to the
+    owner by default, and each additional holder is a decision of the owner.
+  - The 98-byte backup format holds only a 32-byte key, so it cannot hold a notice. Encrypting notices would need
+    another format, and none is added here.
+- **Renewal.** At every root rotation and every root-epoch release, re-sign a notice for every enrolled key under
+  the new set. Keep the superseded notices, stored apart in the same way, until every configuration signed under the
+  old set or epoch has expired (at most 200 days).
+- **Emergency.** Publish the notice through the beacon (below), and also through the configuration URLs and
+  check-ins once B3, B5 and B6 serve them. No signing session is needed.
+- **Never re-admitted.** A revoked key is never accepted again. A replacement observer uses a new key, enrolled with a
+  new configuration through check-ins, HTTPS or manual import, never through the beacon.
+
+### Publisher account and beacon publication runbook (revision 5 §2.2–§2.3)
+
+**The publisher account.**
+- It is a dedicated key, generated and backed up like any other key with `pocol-key generate` and `pocol-key
+  export`. It is never a root, observer, miner or reward key.
+- It is funded once with about 0.1 PCOL. A document of 3–6 KB costs about 0.0001 PCOL at a base fee near the floor.
+  The faucet cannot send calldata, so it cannot be used.
+- Its key grants nothing: authority comes only from the root signatures. Anyone holding a validly signed document
+  may publish it from any account, so the owner never has to be online in an emergency.
+- Losing the publisher key costs only its balance.
+
+**The procedure.** This applies once B3 is released. Until then no node reads the beacon, and nothing is published.
+1. **Verify the document** against the published anchors with `pocol-observer-config verify`.
+   - For a configuration, also pass `--beacon-baseline <the configuration clients currently hold>`. The beacon adopts
+     only revocations and configurations that keep the root set and add no key, endpoint, URL, aggregator, federated
+     draw or trusted tier, and lower no `activeFrom` or `geoip.minRelease`.
+   - A configuration that fails these rules is published only through HTTPS, check-ins or manual import.
+2. **Build the calldata:**
+   ```sh
+   pocol-observer-config beacon --doc <DOC> --out calldata.hex
+   ```
+   It prints the beacon address (`--to`), the calldata size and the intrinsic gas (`--gas`, which is what a call to
+   the code-less beacon address uses: 21,000 + 16 per non-zero byte + 4 per zero byte).
+3. **Sign the transaction** on the publisher's device. Value is 0; the nonce comes from `eth_getTransactionCount` of
+   the publisher address on the operator's own node.
+   ```sh
+   pocol-sign --chain-id <MAINNET_CHAIN_ID> --backup publisher.pocol-backup \
+     --to <BEACON_ADDRESS> --data-file calldata.hex --gas <INTRINSIC_GAS> \
+     --nonce <NONCE> --max-fee <WEI_PER_GAS> --tip <WEI_PER_GAS>
+   ```
+   - The tip defaults to 1 gwei. For an emergency notice in a full pool, raise it: the node's pool evicts its
+     lowest-priority transaction for a new one of strictly higher priority.
+   - The tip can never exceed `--max-fee`.
+   - `--data-file` takes the hex from a file, because a 64 KiB document is longer than one command-line argument may
+     be.
+4. **Submit** the printed envelope with `eth_sendRawTransaction` to the operator's own node (loopback RPC).
+5. **Confirm** it with `eth_getTransactionReceipt`.
+   - Waiting K_SAFE = 6 blocks (about 60 s) is optional, because adoption is monotone and a reorg needs no undo.
+   - A stuck transaction is replaced with the same nonce, raising both `--max-fee` and `--tip` by at least 10 %
+     (the pool's replacement rule).
+6. **Record** the transaction hash, block and document SHA-256 in the operations log, and publish the same document
+   on pocol.net and the explorer.
+
+**Drills before release (gate G1, on a devnet only).**
+- A pre-signed notice is published from sealed storage, after which every client and the aggregator stop using the
+  key.
+- A beacon configuration removes an entry, after which every client and the aggregator stop using that key.
+- A notice is published into a full pool with `--tip`.
+- A notice is published in a side branch.
+- A node restarts.

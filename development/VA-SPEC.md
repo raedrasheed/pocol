@@ -964,3 +964,32 @@ Revision 4 called its formats drafts. B1 fixes these details, each consistent wi
     two-fault vectors `envelope-whitespace-and-body-escape`, `policy-before-entry-fields`,
     `endpoint-before-next-entry-fields` and `new-endpoint-before-new-key`.
 23. The sNonce memory of `notAfter` + the compiled maximum `freshSec`.
+
+### 8.18 The B2 implementation and its choices (for review)
+`pocold::node::presence` (`json.rs`, `config.rs`, `store.rs`) implements §8.3–§8.7 and §8.9. Its acceptance
+functions port the reference checker check by check and reproduce every `expect` of the configuration, revocation,
+beacon, endpoint, URL and answer-filter vectors (`tests/presence_config.rs`). The owner tool `pocol-observer-config`
+and `pocol-sign --tip` are described in `development/public-network/KEYS.md`. Nothing calls the library from the node
+yet. These choices go beyond the text above:
+1. **Parser bound.** The strict parser refuses nesting deeper than 32. The deepest valid document nests 5, and the
+   reference checker has no bound. Values the canonical form cannot hold are refused while parsing, with the code
+   the reference checker gives them later: `null`, signs, fractions, exponents and integers above 2^53 − 1.
+2. **The state file** is `observers-state.json` in the engine home. It is canonical JSON with schema
+   `pocol-presence-state-v1` and holds:
+   - the chain and genesis, the root epoch, the root set and the sequence;
+   - the adopted signed document (hex);
+   - the revoked keys, each with its epoch and whether it was listed when revoked.
+   It is replaced atomically (temporary file, fsync, rename, directory fsync) before a change takes effect, and a
+   failed write changes nothing. A file that is oversized (over 4 MiB), not canonical, inconsistent or for another
+   network is refused with `state` and left untouched, never reset. So is one whose adopted document no longer
+   verifies under the stored root set.
+3. **A whole-set bound** on the revoked set: 32 × 1,024 keys, which only repeated root compromise can reach. At the
+   bound:
+   - a notice for an unlisted key is refused with `revoked-full`;
+   - a configuration is refused with `revoked-store-full`, because it could list fresh keys to revoke;
+   - a notice for a key the adopted configuration lists is still accepted, at most 128 keys beyond the bound.
+   No key is ever dropped, and presence keeps its adopted configuration until that configuration expires.
+4. **"Listed" before any adoption** means the keys of the compiled default configuration of the current epoch, which
+   is also the beacon's baseline. A compiled default must verify under the compiled roots.
+5. **Beacon calldata gas** is 21,000 + 16 per non-zero byte + 4 per zero byte (Cancun), the exact gas of a call to
+   the code-less beacon address.
