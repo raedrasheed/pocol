@@ -240,6 +240,10 @@ impl Beacon {
     pub fn set_last_sync(&mut self, t: u64) {
         self.last_sync = self.last_sync.max(t.min(json::MAX_JSON_INT));
     }
+    /// Replaces the sync time (a successful round, or a sync time found in the future after a clock correction).
+    pub fn reset_last_sync(&mut self, t: u64) {
+        self.last_sync = t.min(json::MAX_JSON_INT);
+    }
     pub fn set_held(&mut self, held: bool) {
         self.held = held;
     }
@@ -565,6 +569,15 @@ impl State {
         // The default of this epoch lists the keys; it is the beacon's baseline only on the stored root set.
         s.default = compiled.default.clone().filter(|d| d.root_epoch == s.root_epoch);
         s.older_release = compiled.root_epoch < s.root_epoch;
+        // A held beacon configuration of another root epoch or root set can never be adopted (the beacon carries no
+        // rotation): it goes, so it cannot displace a current one.
+        let stale = s.beacon.pending().is_some_and(|p| {
+            !json::parse_envelope(p).ok().and_then(|(b, _)| config::parse_body(&b).ok()).is_some_and(|c| c.root_epoch == s.root_epoch && c.roots == s.roots)
+        });
+        if stale {
+            s.beacon.pending.clear();
+            dirty = true;
+        }
         s.recovered = !candidates.is_empty();
         if dirty {
             // A recovery writes through its own temporary file, so the unfinished write stays intact until the merged
@@ -638,8 +651,9 @@ impl State {
             let mut b = if lower(&c.beacon) < lower(&self.beacon) { c.beacon.clone() } else { self.beacon.clone() };
             b.held = self.beacon.held || c.beacon.held;
             b.last_sync = self.beacon.last_sync.min(c.beacon.last_sync);
-            // The held configuration of higher sequence (both verified when held, and verified again when released).
-            let seq = |x: &Beacon| x.pending().and_then(|p| config::parse_body(&json::parse_envelope(p).ok()?.0).ok().map(|c| c.sequence));
+            // The held configuration of the higher (root epoch, sequence); both were verified when held, one of another
+            // epoch or root set is dropped at the end of the load, and the one kept is verified again when released.
+            let seq = |x: &Beacon| x.pending().and_then(|p| config::parse_body(&json::parse_envelope(p).ok()?.0).ok().map(|c| (c.root_epoch, c.sequence)));
             for o in [&self.beacon, &c.beacon] {
                 if seq(o) > seq(&b) {
                     b.pending = o.pending.clone();
@@ -973,6 +987,20 @@ impl State {
     }
 
     fn adopt(&mut self, doc: &[u8], a: Accepted) -> Result<Accepted, Refused> {
+        self.adoptable(&a)?;
+        let mut next = self.clone();
+        next.roots = a.roots.clone();
+        // The chain ends at the adopted set, so its length is that set's position (never lowered).
+        next.rotation_index = self.rotation_index.max(a.config.rotation.len() as u64);
+        next.sequence = a.config.sequence;
+        next.adopted = Some((doc.to_vec(), a.config.clone()));
+        self.commit(next)?;
+        Ok(a)
+    }
+
+    /// The store's rules for adopting a verified configuration (no effect): the known chain (`rotation-behind`), the
+    /// forward position (`rotation-back`) and room to revoke every key it lists (`revoked-store-full`).
+    fn adoptable(&self, a: &Accepted) -> Result<(), Refused> {
         // Forward only along the epoch's chain: a configuration that moves the root set must walk from at or after the
         // position this node has reached. §8.5 alone would let a chain cut short before a return to an earlier set
         // (signed by the set retired since) move the node back onto it.
@@ -1014,14 +1042,7 @@ impl State {
                 "the revoked keys of this root epoch leave no room to revoke every key this configuration lists",
             ));
         }
-        let mut next = self.clone();
-        next.roots = a.roots.clone();
-        // The chain ends at the adopted set, so its length is that set's position (never lowered).
-        next.rotation_index = self.rotation_index.max(a.config.rotation.len() as u64);
-        next.sequence = a.config.sequence;
-        next.adopted = Some((doc.to_vec(), a.config.clone()));
-        self.commit(next)?;
-        Ok(a)
+        Ok(())
     }
 
     /// Verifies a revocation notice and adds its key to the revoked set durably (VA-SPEC §8.6). A notice for a key
@@ -1065,9 +1086,12 @@ impl State {
     }
 
     /// [`State::accept_beacon`] for the reader (B3). While configurations are held (VA-SPEC §8.18 item 6), a beacon
-    /// configuration is verified in full (so junk is refused at once and costs nothing later) but not adopted: the
-    /// highest-sequence one that verifies is kept in the beacon section (in memory; written with the next write) and
-    /// answered `Skip("held")`; [`State::release_held`] adopts it once the hold ends. Notices are never held.
+    /// configuration is verified in full, the store's adoption rules included (so junk and configurations that could
+    /// not be adopted are refused at once, with the codes the walk classifies), but not adopted: the highest-sequence
+    /// one that would be adopted is kept in the beacon section (in memory; written with the next write) and answered
+    /// `Skip("held")`. A kept one that no longer verifies under the current state (another root set or epoch, an
+    /// adoption meanwhile) is replaced whatever its sequence. [`State::release_held`] adopts it once the hold ends.
+    /// Notices are never held.
     pub fn accept_beacon_gated(&mut self, to: &[u8], calldata: &[u8], wall: u64, head: u64) -> Result<BeaconVerdict, Refused> {
         if !self.beacon.held || !matches!(config::decode_beacon(to, calldata), Ok((config::KIND_CONFIG, _))) {
             return self.accept_beacon(to, calldata, wall, head);
@@ -1075,8 +1099,9 @@ impl State {
         let listed = self.listed_keys();
         match beacon_verdict(to, calldata, &self.context(&listed, Channel::Beacon, wall, head))? {
             BeaconVerdict::Config(a) => {
+                self.adoptable(&a)?;
                 let (_, doc) = config::decode_beacon(to, calldata)?;
-                let kept = self.beacon.pending().and_then(|p| config::parse_body(&json::parse_envelope(p).ok()?.0).ok().map(|c| c.sequence));
+                let kept = self.pending_still_adoptable(wall, head);
                 if kept.is_none_or(|k| a.config.sequence > k) {
                     self.beacon.pending = doc.to_vec();
                 }
@@ -1086,12 +1111,27 @@ impl State {
         }
     }
 
-    /// Ends the hold (B6: a successful HTTPS or check-in round): the held beacon configuration, if any, is verified
-    /// again under the current state and adopted, or refused. The hold is cleared in memory either way.
+    /// The sequence of the held configuration if it would still be adopted under the current state.
+    fn pending_still_adoptable(&self, wall: u64, head: u64) -> Option<u64> {
+        let p = self.beacon.pending()?;
+        let listed = self.listed_keys();
+        let call = config::beacon_calldata(config::KIND_CONFIG, p);
+        match beacon_verdict(&config::beacon_address(), &call, &self.context(&listed, Channel::Beacon, wall, head)) {
+            Ok(BeaconVerdict::Config(a)) if self.adoptable(&a).is_ok() => Some(a.config.sequence),
+            _ => None,
+        }
+    }
+
+    /// Adopts the held beacon configuration, if any, after verifying it again under the current state (B6: once a
+    /// successful HTTPS or check-in round ends the hold, which the caller clears). It stays held when the attempt
+    /// fails locally (`store`, `compiled`), so a failed write loses nothing; any other verdict ends it.
     pub fn release_held(&mut self, wall: u64, head: u64) -> Option<Result<BeaconVerdict, Refused>> {
-        self.beacon.held = false;
-        let doc = self.beacon.take_pending()?;
-        Some(self.accept_beacon(&config::beacon_address(), &config::beacon_calldata(config::KIND_CONFIG, &doc), wall, head))
+        let doc = self.beacon.pending()?.to_vec();
+        let r = self.accept_beacon(&config::beacon_address(), &config::beacon_calldata(config::KIND_CONFIG, &doc), wall, head);
+        if !matches!(&r, Err(e) if matches!(e.code, "store" | "compiled")) {
+            self.beacon.pending.clear();
+        }
+        Some(r)
     }
 
     /// Whether a beacon document names a root epoch above the stored one (it may verify after a root-epoch release).

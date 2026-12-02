@@ -104,8 +104,9 @@ pub struct Block {
 /// A read the worker asks the consensus thread for.
 pub enum Ask {
     /// Canonical blocks from `from` (at most `max`, READ_BLOCKS and READ_BYTES); with `parent`, only if the canonical
-    /// block at `from - 1` has that hash.
-    Read { from: u64, parent: Option<[u8; 32]>, max: u64 },
+    /// block at `from - 1` has that hash; with `confirm`, only if the canonical block at that height has that hash
+    /// (the re-check pass's anchor: the walk's cursor).
+    Read { from: u64, parent: Option<[u8; 32]>, max: u64, confirm: Option<(u64, [u8; 32])> },
     /// The canonical hashes at these heights (at most BEACON_ANCHORS_MAX + 1).
     Hashes(Vec<u64>),
 }
@@ -237,9 +238,26 @@ pub fn serve(n: &Node, q: Request) {
 fn answer(n: &Node, ask: &Ask) -> Reply {
     let head = head_of(n);
     match ask {
-        Ask::Hashes(hs) => Reply::Hashes(head, hs.iter().take(BEACON_ANCHORS_MAX + 1).map(|h| n.canon_hash(*h).ok().flatten()).collect()),
-        Ask::Read { from, parent, max } => {
+        Ask::Hashes(hs) => {
+            // A read error is a failure (retried), never "not canonical": that would rewind the walk for nothing.
+            let mut out = Vec::new();
+            for h in hs.iter().take(BEACON_ANCHORS_MAX + 1) {
+                match n.canon_hash(*h) {
+                    Ok(x) => out.push(x),
+                    Err(e) => return Reply::Failed(e),
+                }
+            }
+            Reply::Hashes(head, out)
+        }
+        Ask::Read { from, parent, max, confirm } => {
             let from = *from;
+            if let Some((h, x)) = confirm {
+                match n.canon_hash(*h) {
+                    Ok(Some(c)) if c == *x => {}
+                    Ok(_) => return Reply::NotLinked(head),
+                    Err(e) => return Reply::Failed(e),
+                }
+            }
             if let Some(p) = parent {
                 if from == 0 || from - 1 > head.height {
                     return Reply::NotLinked(head);
@@ -387,6 +405,13 @@ struct Counters {
     refused: BTreeMap<&'static str, u64>,
 }
 
+enum Waited {
+    Reply,
+    Dropped,
+    TimedOut,
+    Stopped,
+}
+
 /// An in-progress re-check of the list and floor under one state generation.
 struct Pass {
     generation: [u8; 32],
@@ -410,6 +435,13 @@ struct Worker {
     pass: Option<Pass>,
     counters: Counters,
     published: Option<([u8; 32], usize)>,
+    /// The reply channel of a read that timed out: no new read is sent until it is answered or dropped (one read
+    /// outstanding at a time).
+    outstanding: Option<Receiver<Reply>>,
+    /// A re-check pass and the walk take turns while both have work.
+    turn: bool,
+    /// A successful round asked to end the hold; kept until the held configuration's verdict is final.
+    release_due: bool,
 }
 
 impl Worker {
@@ -440,6 +472,9 @@ impl Worker {
             pass: None,
             counters: Counters::default(),
             published: None,
+            outstanding: None,
+            turn: false,
+            release_due: false,
         };
         w.check_offline(now);
         w.publish();
@@ -476,19 +511,11 @@ impl Worker {
             if w.shared.round_ok.swap(false, Ordering::SeqCst) {
                 // A successful round counts as online: the hold re-arms only after another `configFetchSec` without
                 // a synced head. The held configuration is verified again and adopted, or refused.
-                let now = now_s();
-                w.st.beacon_mut().set_last_sync(now);
-                let head = w.head.map_or(0, |h| h.ts);
-                match w.st.release_held(now, head) {
-                    Some(Ok(BeaconVerdict::Config(_))) => w.counters.adopted += 1,
-                    Some(Ok(BeaconVerdict::Skip(code))) => *w.counters.skipped.entry(code).or_default() += 1,
-                    Some(Err(r)) => {
-                        *w.counters.refused.entry(r.code).or_default() += 1;
-                        w.last_error = Some(r.to_string());
-                    }
-                    _ => {}
-                }
-                w.save(true);
+                w.st.beacon_mut().reset_last_sync(now_s());
+                w.release_due = true;
+            }
+            if w.release_due && w.retry_at.is_none() {
+                w.release();
             }
             if w.retry_at.is_none() {
                 w.step();
@@ -499,15 +526,37 @@ impl Worker {
         w.publish();
     }
 
+    /// Ends the hold: the held configuration is verified again and adopted or refused; a local failure (the state
+    /// could not be written) keeps it held and is retried.
+    fn release(&mut self) {
+        let (now, head) = (now_s(), self.head.map_or(0, |h| h.ts));
+        match self.st.release_held(now, head) {
+            Some(Err(r)) if matches!(r.code, "store" | "compiled") => return self.retry(r.to_string()),
+            Some(Ok(BeaconVerdict::Config(_))) => self.counters.adopted += 1,
+            Some(Ok(BeaconVerdict::Skip(code))) => *self.counters.skipped.entry(code).or_default() += 1,
+            Some(Ok(BeaconVerdict::Revocation(_))) => {}
+            Some(Err(r)) => *self.counters.refused.entry(r.code).or_default() += 1,
+            None => {}
+        }
+        self.st.beacon_mut().set_held(false);
+        self.release_due = false;
+        self.save(true);
+    }
+
     fn fetch_sec(&self) -> u64 {
         self.st.baseline().map_or(DEFAULT_FETCH_SEC, |c| c.policy.config_fetch_sec)
     }
 
     /// After an offline period longer than `configFetchSec` (or with no sync on record), beacon configurations are
     /// held until a successful HTTPS or check-in round.
+    /// A sync time in the future (a clock that was ahead and was corrected) is not trusted: it re-arms the hold too.
     fn check_offline(&mut self, now: u64) {
         let last = self.st.beacon().last_sync();
-        if !self.st.beacon().held() && (last == 0 || now.saturating_sub(last) > self.fetch_sec()) {
+        let future = last > now.saturating_add(FRESH_HEAD_SECS);
+        if future {
+            self.st.beacon_mut().reset_last_sync(now);
+        }
+        if !self.st.beacon().held() && (last == 0 || future || now.saturating_sub(last) > self.fetch_sec()) {
             self.st.beacon_mut().set_held(true);
             self.save(true);
         }
@@ -515,20 +564,21 @@ impl Worker {
 
     fn on_msg(&mut self, m: Msg) {
         let Msg::Head { head, span } = m else { return };
+        // Before any block of this head gets a verdict: an offline period since the last sync holds configurations.
+        self.check_offline(now_s());
         self.head = Some(head);
         self.at_head = self.st.beacon().cursor() == Some((head.height, head.hash));
-        if self.at_head || self.retry_at.is_some() || self.rescan_due() {
+        if self.at_head || self.retry_at.is_some() {
             return;
         }
         let Some((fork, base, blocks)) = span else { return };
         // A reorg whose fork point the walk has processed: back to it, then the newly canonical blocks follow.
         if self.st.beacon().cursor().is_some_and(|(h, _)| h > fork) && self.st.beacon().anchors().contains(&(fork, base)) {
             self.counters.rewinds += 1;
-            self.st.beacon_mut().rewind_to(Some((fork, base)));
+            self.rewind_state(Some((fork, base)));
             self.since_save += 1;
         }
-        if self.st.beacon().cursor() == Some((fork, base)) {
-            self.process(&blocks);
+        if self.st.beacon().cursor() == Some((fork, base)) && self.process(&blocks) {
             self.reached(head);
         }
     }
@@ -550,16 +600,21 @@ impl Worker {
     fn step(&mut self) {
         let now = now_s();
         self.check_offline(now);
-        if self.rescan_due() {
+        // A re-check pass never holds up the walk (new notices apply while it runs; adoption is monotone, so the order
+        // of verdicts does not matter): the two take turns while both have work.
+        if self.rescan_due() && (self.at_head || self.turn) {
+            self.turn = false;
             self.rescan_step();
+            self.save(false);
             return;
         }
+        self.turn = true;
         if self.at_head {
             return;
         }
         let cursor = self.st.beacon().cursor();
         let (from, parent) = cursor.map_or((self.start, None), |(h, x)| (h + 1, Some(x)));
-        match self.ask(Ask::Read { from, parent, max: READ_BLOCKS }) {
+        match self.ask(Ask::Read { from, parent, max: READ_BLOCKS, confirm: None }) {
             Some(Reply::Blocks(head, bs)) => {
                 self.head = Some(head);
                 if bs.is_empty() && from <= head.height {
@@ -606,11 +661,6 @@ impl Worker {
                     self.counters.blocks += 1;
                     self.since_save += 1;
                 }
-            }
-            if self.rescan_due() {
-                // An adoption or a new root set: what was skipped is checked again before the walk goes on.
-                self.at_head = false;
-                return false;
             }
         }
         true
@@ -679,7 +729,7 @@ impl Worker {
                 if to.is_none() {
                     self.counters.rewound_to_start += 1;
                 }
-                self.st.beacon_mut().rewind_to(to);
+                self.rewind_state(to);
                 self.at_head = false;
                 self.since_save += 1;
                 self.save(true);
@@ -690,19 +740,41 @@ impl Worker {
         }
     }
 
+    /// Rewinds the beacon section and keeps a running re-check pass covering the heights the walk will process again.
+    fn rewind_state(&mut self, to: Option<(u64, [u8; 32])>) {
+        self.st.beacon_mut().rewind_to(to);
+        match (to, &mut self.pass) {
+            (None, p) => *p = None,
+            (Some((h, _)), Some(p)) => {
+                p.next = p.next.min(h + 1);
+                p.floor_at = p.floor_at.map(|a| a.min(h + 1));
+            }
+            _ => {}
+        }
+    }
+
     fn rescan_due(&self) -> bool {
         self.st.beacon().rescan_mark() != self.st.generation()
     }
 
-    /// One unit of a re-check pass: one listed block, or one slice of the floor's range; then the mark.
+    /// One unit of a re-check pass: one listed block, or one slice of the floor's range up to the current cursor; then
+    /// the mark. Every read confirms that the walk's cursor is canonical at that moment, so an entry or a floor range
+    /// is passed only when its blocks are those of the cursor's chain: when the cursor is not canonical (a reorg), the
+    /// pass changes nothing and the walk rewinds first. Nothing is dropped on a transient view of the chain.
     fn rescan_step(&mut self) {
         let generation = self.st.generation();
         if self.pass.as_ref().is_none_or(|p| p.generation != generation) {
             self.pass = Some(Pass { generation, next: 0, floor_at: None, overflow: 0 });
         }
+        let Some(cursor) = self.st.beacon().cursor() else {
+            // Nothing processed: nothing listed and no floor (both are at or below the cursor).
+            self.st.beacon_mut().set_mark(generation);
+            self.pass = None;
+            return;
+        };
         let next = self.pass.as_ref().map_or(0, |p| p.next);
         if let Some(&(h, hash)) = self.st.beacon().rescan().iter().find(|(x, _)| *x >= next) {
-            match self.ask(Ask::Read { from: h, parent: None, max: 1 }) {
+            match self.ask(Ask::Read { from: h, parent: None, max: 1, confirm: Some(cursor) }) {
                 Some(Reply::Blocks(head, bs)) => {
                     self.head = Some(head);
                     match bs.first() {
@@ -714,12 +786,18 @@ impl Worker {
                                 }
                             }
                         },
-                        // No longer canonical (or above the head): the walk covers the canonical chain itself.
-                        _ => self.st.beacon_mut().rescan_done(h),
+                        // With the cursor canonical, every block below it on its chain is canonical and was walked:
+                        // an entry that is not one of them (a state file from elsewhere) holds nothing to re-check.
+                        Some(_) => self.st.beacon_mut().rescan_done(h),
+                        None => return self.retry("the chain reader returned no block below the cursor".into()),
                     }
                     if let Some(p) = &mut self.pass {
                         p.next = h + 1;
                     }
+                }
+                Some(Reply::NotLinked(head)) => {
+                    self.head = Some(head);
+                    self.at_head = false;
                 }
                 Some(Reply::Failed(e)) => self.retry(e),
                 Some(_) => self.retry("unexpected answer".into()),
@@ -728,14 +806,17 @@ impl Worker {
             return;
         }
         let floor = self.st.beacon().rescan_floor();
-        let top = self.st.beacon().cursor().map_or(0, |(h, _)| h);
         if floor != 0 {
+            let top = cursor.0;
             let at = self.pass.as_ref().and_then(|p| p.floor_at).unwrap_or(floor);
             if at <= top {
-                match self.ask(Ask::Read { from: at, parent: None, max: (top - at + 1).min(READ_BLOCKS) }) {
+                match self.ask(Ask::Read { from: at, parent: None, max: (top - at + 1).min(READ_BLOCKS), confirm: Some(cursor) }) {
                     Some(Reply::Blocks(head, bs)) => {
                         self.head = Some(head);
-                        let mut end = top + 1;
+                        if bs.first().is_none_or(|b| b.height != at) {
+                            return self.retry("the chain reader returned no block below the cursor".into());
+                        }
+                        let mut end = at;
                         for b in bs.iter().filter(|b| b.height <= top) {
                             match self.verdicts(b) {
                                 Err(e) => return self.retry(e),
@@ -755,12 +836,13 @@ impl Worker {
                                 return;
                             }
                         }
-                        if bs.is_empty() {
-                            end = top + 1;
-                        }
                         if let Some(p) = &mut self.pass {
                             p.floor_at = Some(end);
                         }
+                    }
+                    Some(Reply::NotLinked(head)) => {
+                        self.head = Some(head);
+                        self.at_head = false;
                     }
                     Some(Reply::Failed(e)) => self.retry(e),
                     Some(_) => self.retry("unexpected answer".into()),
@@ -768,6 +850,7 @@ impl Worker {
                 }
                 return;
             }
+            // The floor's range is covered up to the current cursor (blocks the walk passed meanwhile included).
             let overflow = self.pass.as_ref().map_or(0, |p| p.overflow);
             self.st.beacon_mut().floor_done(overflow);
         }
@@ -778,6 +861,21 @@ impl Worker {
 
     /// Asks the consensus thread; None (and a retry later) when it cannot be asked or does not answer in time.
     fn ask(&mut self, ask: Ask) -> Option<Reply> {
+        if let Some(old) = self.outstanding.take() {
+            // The answer to a read that timed out is waited for (and discarded) before a new read is sent.
+            match self.wait(&old) {
+                Waited::Reply | Waited::Dropped => {}
+                Waited::TimedOut => {
+                    self.outstanding = Some(old);
+                    self.retry("the chain reader did not answer".into());
+                    return None;
+                }
+                Waited::Stopped => {
+                    self.gone = true;
+                    return None;
+                }
+            }
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let mut ev = Event::Beacon(Request { ask, reply: tx });
         let mut tries = 0;
@@ -804,15 +902,34 @@ impl Worker {
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(r) => return Some(r),
-                Err(RecvTimeoutError::Timeout) if Instant::now() < by && !self.shared.stop.load(Ordering::SeqCst) => {}
-                Err(RecvTimeoutError::Timeout) if Instant::now() < by => {
+                Err(RecvTimeoutError::Timeout) if self.shared.stop.load(Ordering::SeqCst) => {
                     self.gone = true;
                     return None;
                 }
-                Err(_) => {
+                Err(RecvTimeoutError::Timeout) if Instant::now() < by => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    self.outstanding = Some(rx);
                     self.retry("the chain reader did not answer".into());
                     return None;
                 }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.retry("the chain reader dropped the read".into());
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Waits up to REPLY_WAIT for the answer to an earlier read.
+    fn wait(&self, rx: &Receiver<Reply>) -> Waited {
+        let by = Instant::now() + REPLY_WAIT;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(_) => return Waited::Reply,
+                Err(RecvTimeoutError::Disconnected) => return Waited::Dropped,
+                Err(RecvTimeoutError::Timeout) if self.shared.stop.load(Ordering::SeqCst) => return Waited::Stopped,
+                Err(RecvTimeoutError::Timeout) if Instant::now() < by => {}
+                Err(RecvTimeoutError::Timeout) => return Waited::TimedOut,
             }
         }
     }
@@ -839,7 +956,9 @@ impl Worker {
     }
 
     fn publish(&mut self) {
-        self.shared.at_head.store(self.at_head, Ordering::SeqCst);
+        // The synced gate's "walk reached the head": no re-check (which may hold revocations) still due.
+        let synced = self.at_head && !self.rescan_due();
+        self.shared.at_head.store(synced, Ordering::SeqCst);
         let key = (self.st.generation(), self.st.revoked().len());
         if self.published != Some(key) {
             self.published = Some(key);
@@ -861,6 +980,7 @@ impl Worker {
             "cursor": b.cursor().map(|(h, x)| json!({"height": h, "hash": hex(&x)})),
             "head": self.head.map(|h| h.height),
             "atHead": self.at_head,
+            "synced": synced,
             "held": b.held(),
             "heldConfig": b.pending().is_some(),
             "lastSync": b.last_sync(),

@@ -527,8 +527,22 @@ fn held_configurations_wait_for_a_round_while_notices_apply_and_the_beacon_never
     import(&mut node, &[a.with(&[(config::KIND_CONFIG, forged.into_bytes())])]);
     let s = settle(&mut node);
     assert_eq!(s["counters"]["refused"]["sig-invalid"], 1, "{s}");
-    // A successful round: the held configuration is verified and adopted from the re-check list.
+    // A successful round whose release cannot be written keeps the configuration held, and retries.
+    std::fs::create_dir_all(dirs.home().join(store::TMP_FILE)).unwrap();
     node.beacon().unwrap().round_succeeded();
+    let by = Instant::now() + Duration::from_secs(30);
+    loop {
+        node.handle_queued();
+        let s = status(&node);
+        if s["lastError"].as_str().is_some_and(|e| e.starts_with("store")) {
+            assert_eq!((s["held"].as_bool(), s["heldConfig"].as_bool(), s["sequence"].as_u64()), (Some(true), Some(true), Some(0)), "{s}");
+            break;
+        }
+        assert!(Instant::now() < by, "{s}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::remove_dir_all(dirs.home().join(store::TMP_FILE)).unwrap();
+    // The retry: the held configuration is verified again and adopted.
     let s = settle_until(&mut node, |s| s["held"] == false && s["sequence"] == 12);
     assert_eq!((node.beacon().unwrap().view().unwrap().sequence, s["heldConfig"].as_bool(), s["held"].as_bool()), (12, Some(false), Some(false)), "{s}");
     // Expanding configurations are refused on the walk and never re-checked.
@@ -860,12 +874,19 @@ fn the_presence_state_stays_within_its_a13_term_and_a_full_block_verifies_quickl
         }
     }
     let full = text.replace("\"revoked\":[]", &format!("\"revoked\":[{}]", rows.join(",")));
+    // The main file with a cursor and two unfinished writes without one: the load merges them (lower cursor) and
+    // writes the merged state, its worst path.
     std::fs::write(dirs.state(), &full).unwrap();
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    st.beacon_mut().advance(5, [5; 32]);
+    st.save_beacon().unwrap();
+    drop(st);
     std::fs::write(dirs.home().join(store::TMP_FILE), &full).unwrap();
     std::fs::write(dirs.home().join(store::MERGE_FILE), &full).unwrap();
     let before = CUR.with(Cell::get);
     PEAK.with(|p| p.set(before));
     let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    assert_eq!(st.beacon().cursor(), None, "the load merged the unfinished writes");
     st.beacon_mut().advance(1, [1; 32]);
     st.save_beacon().unwrap();
     let peak = (PEAK.with(Cell::get) - before) as usize;
@@ -899,4 +920,98 @@ fn the_presence_state_stays_within_its_a13_term_and_a_full_block_verifies_quickl
     let took = t.elapsed();
     println!("BEACON-COST {}", serde_json::json!({"documents": calls.len(), "calldataBytes": bytes, "ms": took.as_secs_f64() * 1000.0}));
     assert!(st.revoked().is_empty());
+}
+
+/// Review finding (hold bypass): a node that stays up but sees no head for longer than `configFetchSec` holds the
+/// configuration carried by the first block after the gap, also when that block arrives on the hook's fast path.
+#[test]
+fn a_configuration_after_an_idle_period_longer_than_config_fetch_sec_is_held_on_the_fast_path() {
+    let (spec, c) = spec();
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("idle");
+    let roots = d.roots(&ROOTS);
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
+    // Not held, last synced just under configFetchSec (86,400 s, the default's policy) ago.
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    st.beacon_mut().set_held(false);
+    st.beacon_mut().reset_last_sync(pocold::node::now_s() - DAY + 8);
+    st.save_beacon().unwrap();
+    drop(st);
+    let mut node = open(&c, &dirs, Some(compiled), 1);
+    // One processed block, so the next one follows the cursor and arrives on the hook's fast path while the worker
+    // waits at the head (no step, no timer).
+    let mut a = Branch::new(&c, 0);
+    import(&mut node, &[a.extend(vec![])]);
+    let s = settle(&mut node);
+    assert_eq!((s["held"].as_bool(), s["cursor"]["height"].as_u64()), (Some(false), Some(1)), "{s}");
+    std::thread::sleep(Duration::from_secs(10));
+    let cfg = d.config(12, &SIGNERS, |b| {
+        if let Json::Obj(m) = b {
+            if let Some(Json::Obj(p)) = m.get_mut("policy") {
+                p.insert("intervalSec".into(), Json::Int(900));
+            }
+        }
+    });
+    import(&mut node, &[a.with(&[(config::KIND_CONFIG, cfg)])]);
+    let s = settle(&mut node);
+    assert_eq!((s["held"].as_bool(), s["heldConfig"].as_bool(), s["sequence"].as_u64()), (Some(true), Some(true), Some(0)), "held, not adopted: {s}");
+}
+
+/// Review finding (stale held configuration): a held configuration of an older root epoch is dropped by the
+/// root-epoch release, so it never displaces a current one; the current one is held and adopted at release.
+#[test]
+fn a_held_configuration_of_an_old_epoch_never_blocks_a_current_one() {
+    let (spec, _) = spec();
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("stale-held");
+    let roots = d.roots(&ROOTS);
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    assert!(st.beacon().held());
+    let to = beacon::address();
+    let high = config::beacon_calldata(config::KIND_CONFIG, &d.config(5000, &SIGNERS, |_| {}));
+    assert_eq!(st.accept_beacon_gated(to, &high, d.now, 0).unwrap(), config::BeaconVerdict::Skip("held"));
+    assert!(st.beacon().pending().is_some());
+    st.save_beacon().unwrap();
+    drop(st);
+    let e2 = d.roots(&["root-e2-a", "root-e2-b", "root-e2-c"]);
+    let rel = Compiled::new(CHAIN, spec.genesis_hash(), 2, e2.clone(), None).unwrap();
+    let mut st = State::load(&dirs.home(), &rel).unwrap();
+    assert!(st.beacon().pending().is_none(), "a held configuration of an older epoch is dropped");
+    let e2cfg = |seq: u64| {
+        d.config(seq, &["root-e2-a", "root-e2-b"], |b| {
+            set(b, "rootEpoch", Json::Int(2));
+            set(b, "roots", e2.to_json());
+        })
+    };
+    // A baseline of epoch 2 (over HTTPS), then a held beacon configuration adopted when the hold ends.
+    st.accept_config(&e2cfg(2), config::Channel::Https, d.now, 0).unwrap();
+    assert_eq!(st.accept_beacon_gated(to, &config::beacon_calldata(config::KIND_CONFIG, &e2cfg(3)), d.now, 0).unwrap(), config::BeaconVerdict::Skip("held"));
+    assert!(matches!(st.release_held(d.now, 0), Some(Ok(config::BeaconVerdict::Config(_)))));
+    assert_eq!((st.sequence(), st.beacon().pending().is_none()), (3, true));
+}
+
+/// Review finding (untested recovery merge): an unfinished write with a higher cursor and a new revocation is merged
+/// with the lower cursor (the walk repeats the blocks between) and the revocation kept.
+#[test]
+fn a_recovered_unfinished_write_keeps_its_revocations_and_the_lower_cursor() {
+    let (spec, _) = spec();
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("merge");
+    let roots = d.roots(&ROOTS);
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    st.beacon_mut().advance(10, [10; 32]);
+    st.save_beacon().unwrap();
+    let older = std::fs::read(dirs.state()).unwrap();
+    st.beacon_mut().advance(20, [20; 32]);
+    st.accept_revocation(&d.notice(1, &roots, junk_key(77), &SIGNERS), d.now, 0).unwrap();
+    let newer = std::fs::read(dirs.state()).unwrap();
+    drop(st);
+    std::fs::write(dirs.state(), &older).unwrap();
+    std::fs::write(dirs.home().join(store::TMP_FILE), &newer).unwrap();
+    let st = State::load(&dirs.home(), &compiled).unwrap();
+    assert!(st.is_revoked(&junk_key(77)), "the unfinished write's revocation is kept");
+    assert_eq!(st.beacon().cursor(), Some((10, [10; 32])), "the lower cursor: the walk repeats blocks 11 to 20");
+    assert!(!dirs.home().join(store::TMP_FILE).exists());
 }
