@@ -1001,7 +1001,9 @@ yet. These choices go beyond the text above:
    - the chain and genesis, the root epoch, the root set and the sequence;
    - `rotationIndex`: how many statements of the epoch's rotation chain lie behind the stored set (item 4);
    - the adopted signed document (hex);
-   - the revoked keys, each with its epoch and whether it was listed when revoked.
+   - the revoked keys, each with its epoch and whether it was listed when revoked;
+   - since B3, the beacon reader's section (`beacon`, §8.19 item 2): its cursor and processed points, the re-check
+     list and floor, the hold, the held configuration and the last sync time.
 
    How it is written (owner decision 2026-12-01, existing dependencies only):
    - A new temporary file (`observers-state.json.tmp`; created exclusively, mode 0600 on Unix, write-through on
@@ -1132,7 +1134,7 @@ yet. These choices go beyond the text above:
 5. **Beacon calldata gas** is 21,000 + 16 per non-zero byte + 4 per zero byte (Cancun), the exact gas of a call to
    the code-less beacon address.
 6. **Isolation, and requirements for B3 and B6** (owner decision 2026-12-01, R4; recorded here, not implemented in
-   B2).
+   B2; B3 implements the cursor, the re-scan and the hold, §8.19).
    - **Isolation.** Every presence failure (a refused document, a refused, lost or unwritable state file, an
      unconfirmed write) is a code returned to the presence code alone. It turns presence off or shows a note, and
      never stops or slows mining, consensus, transactions, wallets or normal chain synchronization. B3, B5 and B6
@@ -1153,3 +1155,100 @@ yet. These choices go beyond the text above:
    APFS, NTFS, or f2fs on Android. It must not be on FAT or exFAT, which can lose both names in a crash, nor on a
    network filesystem (NFS, SMB), where directory syncs may be no-ops. The node does not check this; `KEYS.md`
    gives the recovery procedures.
+
+### 8.19 The B3 implementation and its choices (for review)
+`pocold::node::beacon` implements the reader of §8.7 (revision 5 §2.3) on B2's state. It runs only when a release sets
+`Limits::beacon` (its compiled presence anchors, the start height and the engine home). No release does yet (gate G3),
+so merging B3 changes nothing on Mainnet or on any running node. Tests: `tests/presence_beacon.rs` (real blocks of an
+in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verdict vectors are not repeated.
+1. **Threads and isolation** (§8.1).
+   - A worker thread, `beacon` (4 MiB stack), alone owns the state file. Parsing, canonical-JSON checks and signature
+     recovery run there.
+   - The consensus thread does two bounded, panic-guarded things that never block:
+     - **The hook**, after each new head (`Node::import_with`): for the newly canonical blocks above the fork point
+       (at most 16, each still resident, and 256 KiB of calldata in all), it copies the calldata of transactions to
+       the beacon address with the prefix, a kind byte and a document of 1 to 65,536 bytes into a queue of 4
+       messages. It walks the raw transaction's leading fields only (no signature recovery). A full queue drops the
+       message and flags the worker. Anything larger goes through the reads.
+     - **Reads**, served as events (`Event::Beacon`) like RPC reads: at most 16 canonical blocks and 1 MiB of
+       calldata per read, reduced to those copies, or the canonical hashes of at most 65 heights. One read is
+       outstanding at a time.
+   - Failures change only the `beacon` block of `pocol_status`:
+     - a state refused at load turns presence off with its code;
+     - a write that fails pauses the walk before the block it could not record, and the walk retries every 5 s;
+     - a panic turns presence off.
+
+     Block import, sync, mining, templates, transactions, wallets and other RPC continue.
+2. **The cursor** (§8.18 item 6). It is stored in the state file's `beacon` section: the processed points, ascending,
+   with the cursor last; older points are thinned to about two per power of two of distance, at most 64 in all.
+   - A block becomes the cursor only after every candidate in it has its verdict.
+   - An adoption or a revocation is written with the cursor of the block before its own.
+   - The cursor alone is written every 1,000 blocks, hourly at the head, after a rewind, and when the worker stops.
+   - A state that goes back after a power loss takes the cursor back with it, and the walk repeats verdicts that are
+     idempotent (an applied notice is `skip:revoked`, an adopted configuration `skip:sequence`).
+   - In a recovery the section of the unfinished write with the lower cursor is kept (§8.18 item 2). It is held if
+     either write was, keeps the earlier sync time, and keeps the held configuration of higher sequence.
+3. **Reorgs and catch-up.**
+   - Every read names the hash it must follow.
+   - When the cursor is no longer canonical (a reorg, a crash that shortened the chain, rebuilt chain data), the walk
+     rewinds to the highest processed point that still is, else to the start height. A live reorg's fork point comes
+     with the hook's message.
+   - At startup the walk goes from the cursor (or the start height) to the head.
+   - Adoption is monotone, so a document adopted on a branch later abandoned stays adopted (revision 5 §2.3).
+4. **Re-checks** (§8.18 item 6, "re-scan").
+   - These candidates may verify after a change of the state:
+     - `skip:roots`;
+     - a configuration skipped (`skip:epoch`) or a notice refused (`epoch`) for a higher root epoch;
+     - `root-set`;
+     - `revoked-full` and `revoked-store-full`.
+   - Their block goes on a list of at most 512 (height and hash). Beyond the list, a floor height covers the rest.
+   - Whenever the state's generation changes, the list, then every block from the floor to the cursor, is verified
+     again before the walk goes on. The generation covers the root epoch, the root set and its position, the
+     sequence, and the compiled default.
+   - A block that is no longer canonical leaves the list (the walk covers the canonical chain). Nothing is dropped
+     for space.
+   - Cost: one read per entry, and the floor pass reads every block from the floor to the cursor.
+     **Residual:** anyone can fill the list with self-signed junk (one beacon transaction in each of 512 blocks).
+     After that, every generation change (adoptions, rotations and releases: a few a year) reads the chain again from
+     the floor.
+5. **Held configurations** (§8.18 item 6, "B3 and B6 ordering").
+   - Configurations are held when no sync is on record (a first installation, a lost state), or when more than the
+     baseline's `configFetchSec` (86,400 s without a baseline) has passed since the walk last reached a head less
+     than 180 s old. This is checked at start and before each step.
+   - The hold ends only on a successful HTTPS or check-in round (`Link::round_succeeded`, which B6 calls). Such a
+     round also counts as being online.
+   - While held, a beacon configuration is verified in full, so junk is refused at once, but it is not adopted. The
+     highest-sequence configuration that verifies is kept in the state (`pending`). It is verified again and adopted,
+     or refused, when the hold ends.
+   - Notices always apply at once.
+   - Until B6, nothing calls `round_succeeded`, so beacon configurations stay held on every node.
+6. **The start height** (`Settings::start_height`, at least 1). Release rule (`KEYS.md`):
+   - It is at or below the first block that could carry a document signed by the compiled roots and not reflected in
+     the compiled default.
+   - Keys revoked on the chain before it are marked revoked in the default.
+   - A stored cursor always wins: a later release never moves it forward.
+   - A fresh or reset state walks again from the start height, which re-delivers the notices published since.
+7. **For B5 and B6.**
+   - `Link::view` publishes the root epoch, the root set, the sequence, the adopted configuration and the revoked set
+     after every change. `pocol_presenceVerify` will check observer keys against it.
+   - `Link::at_head` is the "walk has reached the head" condition of the synced gate (§8.7).
+   - `Link::round_succeeded` ends the hold.
+   - The worker is the state file's only owner: B6's channels will submit documents through it.
+8. **Bounds and A13** (`resources.rs`; counted only with `Limits::beacon`).
+   - The thread inventory gains one thread.
+   - The memory model gains these terms:
+     - the hook's queue;
+     - one read reply, plus the block being read;
+     - the worker's stack;
+     - the presence state, at 256 MiB.
+   - A state file at the 16 MiB bound, loaded with two unfinished writes beside it and then written, peaked at about
+     218 MiB of heap (`tests/presence_beacon.rs` prints and checks the figure).
+   - The beacon section has a reserve of 196 KiB inside the file bound. A write that grows the rest of the file past
+     16 MiB less that reserve is refused (`revoked-store-full`), so the reader's progress can always be written.
+9. **State file.** The `beacon` key was added under `pocol-presence-state-v1`. A file without it is refused (`state`);
+   none exists anywhere, since B2 ran in no node and no release.
+10. **Measurements** (this repository's CI-class Linux container, release build).
+   - 250 documents that pass the pre-filter but carry a forged signature verify in about 12 ms. That is a full
+     block's worth of calldata (185 KB), the worst an attacker without root keys can produce.
+   - A value-0 beacon transaction leaves no account at the beacon address and uses exactly its intrinsic gas.
+

@@ -84,8 +84,229 @@ pub const MAX_STATE_BYTES: usize = 16 << 20;
 /// Extra room for the rewrites at load, which only change the root set, the epoch, `rotationIndex` and the sequence and
 /// drop nothing but the adopted document: a root set is at most about 350 bytes.
 pub const LOAD_SLACK: usize = 4096;
-const STATE_KEYS: [&str; 9] =
-    ["adopted", "chainId", "genesisHash", "revoked", "rootEpoch", "roots", "rotationIndex", "schema", "sequence"];
+const STATE_KEYS: [&str; 10] =
+    ["adopted", "beacon", "chainId", "genesisHash", "revoked", "rootEpoch", "roots", "rotationIndex", "schema", "sequence"];
+const BEACON_KEYS: [&str; 7] = ["anchors", "held", "lastSync", "pending", "rescan", "rescanFloor", "rescanMark"];
+/// Processed points the beacon reader keeps (the cursor and older points thinned to about two per power of two of
+/// distance), so it can rewind to a canonical one after a reorg or a crash that shortened the chain.
+pub const BEACON_ANCHORS_MAX: usize = 64;
+/// Blocks kept for re-checking (candidates that may verify after the stored roots, epoch, baseline, listed keys or
+/// the hold change); beyond it, [`Beacon::rescan_floor`] covers the rest.
+pub const BEACON_RESCAN_MAX: usize = 512;
+/// Room kept in [`MAX_STATE_BYTES`] for the beacon section, whatever the revoked set holds, so the reader's progress
+/// can always be written: (64 + 512) points of at most 106 bytes, one held configuration (hex, 2 + 2 × 65,536
+/// characters), plus the other keys.
+pub const BEACON_RESERVE: usize = 196 << 10;
+const _: () = assert!((BEACON_ANCHORS_MAX + BEACON_RESCAN_MAX) * 106 + 2 * json::MAX_DOCUMENT + 512 <= BEACON_RESERVE);
+
+/// The beacon reader's progress (PR B3, VA-SPEC §8.19), kept in the state file with the security state, so a state
+/// that goes back after a power loss takes the cursor back with it and the chain delivers the same documents again.
+/// Its methods keep the invariants the reader checks: points ascending, every re-check entry and the floor at or below
+/// the cursor, and the bounds above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beacon {
+    anchors: Vec<(u64, [u8; 32])>,
+    rescan: Vec<(u64, [u8; 32])>,
+    rescan_floor: u64,
+    rescan_mark: [u8; 32],
+    last_sync: u64,
+    held: bool,
+    /// While held: the highest-sequence beacon configuration that verified (signatures, sequence, non-expansion)
+    /// but was not adopted; adopted (after a fresh verification) when the hold ends. Empty: none.
+    pending: Vec<u8>,
+}
+
+impl Default for Beacon {
+    /// Nothing processed, and beacon configurations held: a node with no history waits for a successful HTTPS or
+    /// check-in round before it takes one from the beacon (VA-SPEC §8.18 item 6).
+    fn default() -> Self {
+        Beacon { anchors: Vec::new(), rescan: Vec::new(), rescan_floor: 0, rescan_mark: [0; 32], last_sync: 0, held: true, pending: Vec::new() }
+    }
+}
+
+impl Beacon {
+    /// The last processed canonical block (every canonical block from the start height up to it was processed); None
+    /// before the first.
+    pub fn cursor(&self) -> Option<(u64, [u8; 32])> {
+        self.anchors.last().copied()
+    }
+    /// Processed points, ascending; the last is the cursor.
+    pub fn anchors(&self) -> &[(u64, [u8; 32])] {
+        &self.anchors
+    }
+    /// Blocks to re-check, ascending.
+    pub fn rescan(&self) -> &[(u64, [u8; 32])] {
+        &self.rescan
+    }
+    /// The lowest height whose block did not fit the re-check list (0: none).
+    pub fn rescan_floor(&self) -> u64 {
+        self.rescan_floor
+    }
+    /// The state generation under which the re-check list and floor were last fully re-checked.
+    pub fn rescan_mark(&self) -> [u8; 32] {
+        self.rescan_mark
+    }
+    /// `max(wall clock, head time)` when the walk last reached a fresh head (0: never).
+    pub fn last_sync(&self) -> u64 {
+        self.last_sync
+    }
+    /// Whether beacon configurations wait for a successful HTTPS or check-in round.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// The block (`height`, `hash`) is processed: it becomes the cursor. Older points are thinned so that a point at
+    /// distance d stays only on a multiple of the largest power of two at most d / 2 (the 16 most recent always stay),
+    /// then the oldest go beyond [`BEACON_ANCHORS_MAX`].
+    pub fn advance(&mut self, height: u64, hash: [u8; 32]) {
+        if self.cursor().is_some_and(|(h, _)| height <= h) {
+            return;
+        }
+        self.anchors.push((height, hash));
+        self.anchors.retain(|(h, _)| {
+            let d = height - h;
+            d < 16 || h % (1u64 << (63 - (d / 2).leading_zeros())) == 0
+        });
+        let over = self.anchors.len().saturating_sub(BEACON_ANCHORS_MAX);
+        self.anchors.drain(..over);
+    }
+
+    /// Back to the processed point (`height`, `hash`) after a reorg (None: back to the start height). Points, re-check
+    /// entries and a floor above it go; the walk processes those heights again.
+    pub fn rewind_to(&mut self, to: Option<(u64, [u8; 32])>) {
+        match to {
+            None => {
+                self.anchors.clear();
+                self.rescan.clear();
+                self.rescan_floor = 0;
+            }
+            Some((h, hash)) => {
+                self.anchors.retain(|(x, _)| *x < h);
+                self.anchors.push((h, hash));
+                self.rescan.retain(|(x, _)| *x <= h);
+                if self.rescan_floor > h {
+                    self.rescan_floor = 0;
+                }
+            }
+        }
+    }
+
+    /// The cursor's block holds a candidate that may verify after a change of the state: it is re-checked then. A full
+    /// list sets the floor instead (when none covers the block yet), so nothing is dropped.
+    pub fn note_rescan(&mut self) {
+        let Some((h, hash)) = self.cursor() else { return };
+        if self.rescan_floor != 0 && self.rescan_floor <= h {
+            return;
+        }
+        if !self.note_rescan_at(h, hash) {
+            self.rescan_floor = h;
+        }
+    }
+
+    /// Adds the processed block (`height`, `hash`), at or below the cursor, to the re-check list; false when the list
+    /// is full (the caller then keeps a floor at or below it).
+    pub fn note_rescan_at(&mut self, height: u64, hash: [u8; 32]) -> bool {
+        if self.cursor().is_none_or(|(h, _)| height > h) {
+            return true;
+        }
+        match self.rescan.binary_search_by_key(&height, |(h, _)| *h) {
+            Ok(i) => {
+                self.rescan[i].1 = hash;
+                true
+            }
+            Err(_) if self.rescan.len() >= BEACON_RESCAN_MAX => false,
+            Err(i) => {
+                self.rescan.insert(i, (height, hash));
+                true
+            }
+        }
+    }
+
+    /// The re-check of the block at `height` found nothing left to wait for (or it is no longer canonical).
+    pub fn rescan_done(&mut self, height: u64) {
+        self.rescan.retain(|(x, _)| *x != height);
+    }
+
+    /// A floor pass re-checked every block from the floor to the cursor: what still waits is in the list again, and
+    /// `overflow` is the lowest height that did not fit it (0: none).
+    pub fn floor_done(&mut self, overflow: u64) {
+        self.rescan_floor = overflow;
+    }
+
+    /// Every entry and the floor were re-checked under the state generation `mark`.
+    pub fn set_mark(&mut self, mark: [u8; 32]) {
+        self.rescan_mark = mark;
+    }
+    pub fn set_last_sync(&mut self, t: u64) {
+        self.last_sync = self.last_sync.max(t.min(json::MAX_JSON_INT));
+    }
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+    }
+    /// The held configuration (the signed document), if any.
+    pub fn pending(&self) -> Option<&[u8]> {
+        (!self.pending.is_empty()).then_some(self.pending.as_slice())
+    }
+    /// Takes the held configuration out (to verify and adopt it once the hold ends).
+    pub fn take_pending(&mut self) -> Option<Vec<u8>> {
+        (!self.pending.is_empty()).then(|| std::mem::take(&mut self.pending))
+    }
+
+    fn to_json(&self) -> Json {
+        let points = |v: &[(u64, [u8; 32])]| {
+            Json::Arr(
+                v.iter()
+                    .map(|(h, x)| Json::Obj([("hash".to_string(), Json::Str(hex(x))), ("height".to_string(), Json::Int(*h))].into()))
+                    .collect(),
+            )
+        };
+        Json::Obj(
+            [
+                ("anchors".to_string(), points(&self.anchors)),
+                ("held".to_string(), Json::Bool(self.held)),
+                ("lastSync".to_string(), Json::Int(self.last_sync)),
+                ("pending".to_string(), Json::Str(if self.pending.is_empty() { String::new() } else { hex(&self.pending) })),
+                ("rescan".to_string(), points(&self.rescan)),
+                ("rescanFloor".to_string(), Json::Int(self.rescan_floor)),
+                ("rescanMark".to_string(), Json::Str(hex(&self.rescan_mark))),
+            ]
+            .into(),
+        )
+    }
+
+    fn from_json(v: &Json) -> Option<Beacon> {
+        if !v.has_exactly(&BEACON_KEYS) {
+            return None;
+        }
+        let points = |k: &str, max: usize| -> Option<Vec<(u64, [u8; 32])>> {
+            let a = v.get(k)?.arr()?;
+            if a.len() > max {
+                return None;
+            }
+            let out: Option<Vec<_>> = a
+                .iter()
+                .map(|p| p.has_exactly(&["hash", "height"]).then(|| Some((p.get("height")?.int()?, hex_of::<32>(p.get("hash")?)?)))?)
+                .collect();
+            let out = out?;
+            out.windows(2).all(|w| w[0].0 < w[1].0).then_some(out)
+        };
+        let b = Beacon {
+            anchors: points("anchors", BEACON_ANCHORS_MAX)?,
+            rescan: points("rescan", BEACON_RESCAN_MAX)?,
+            rescan_floor: v.get("rescanFloor")?.int()?,
+            rescan_mark: hex_of::<32>(v.get("rescanMark")?)?,
+            last_sync: v.get("lastSync")?.int()?,
+            held: v.get("held")?.bool()?,
+            pending: match v.get("pending")?.str()? {
+                "" => Vec::new(),
+                x => unhex(x)?,
+            },
+        };
+        let top = b.cursor().map_or(0, |(h, _)| h);
+        let below = b.rescan.last().is_none_or(|(h, _)| *h <= top) && b.rescan_floor <= top;
+        (below && cjson(&b.to_json()).is_ok_and(|x| x.len() <= BEACON_RESERVE)).then_some(b)
+    }
+}
 
 /// What a release compiles in: the network, its root epoch and root set, and the signed default configuration.
 #[derive(Clone, Debug)]
@@ -183,6 +404,9 @@ pub struct State {
     /// The adopted signed document and its body (always of `root_epoch`).
     adopted: Option<(Vec<u8>, Config)>,
     revoked: BTreeMap<[u8; 20], RevokedKey>,
+    /// The beacon reader's progress (B3), written with every change and on its own (never ahead of the effects it
+    /// covers: a revocation or adoption is written with the cursor of the block before its own).
+    beacon: Beacon,
     /// The compiled default, kept only when it belongs to `root_epoch`.
     default: Option<Config>,
     /// The running release compiles a lower root epoch than the stored one (a binary run after a root-epoch release).
@@ -407,6 +631,26 @@ impl State {
                 changed = true;
             }
         }
+        // The beacon section of the write whose cursor is lower (its re-check entries with it): the walk then goes
+        // over the other's blocks again, which only repeats verdicts. Held if either was; the earlier sync time.
+        let beacon = {
+            let lower = |b: &Beacon| b.cursor().map(|(h, _)| h);
+            let mut b = if lower(&c.beacon) < lower(&self.beacon) { c.beacon.clone() } else { self.beacon.clone() };
+            b.held = self.beacon.held || c.beacon.held;
+            b.last_sync = self.beacon.last_sync.min(c.beacon.last_sync);
+            // The held configuration of higher sequence (both verified when held, and verified again when released).
+            let seq = |x: &Beacon| x.pending().and_then(|p| config::parse_body(&json::parse_envelope(p).ok()?.0).ok().map(|c| c.sequence));
+            for o in [&self.beacon, &c.beacon] {
+                if seq(o) > seq(&b) {
+                    b.pending = o.pending.clone();
+                }
+            }
+            b
+        };
+        if beacon != self.beacon {
+            self.beacon = beacon;
+            changed = true;
+        }
         if c.root_epoch < self.root_epoch || c.sequence < self.sequence {
             // An older write: its revocations count, its authority does not.
             return Ok((changed, false));
@@ -461,6 +705,7 @@ impl State {
             sequence: 0,
             adopted: None,
             revoked: BTreeMap::new(),
+            beacon: Beacon::default(),
             default: c.default.clone(),
             older_release: false,
             recovered: false,
@@ -532,7 +777,8 @@ impl State {
         if adopted.as_ref().is_some_and(|(_, c)| c.rotation.len() as u64 > rotation_index) {
             return Err(bad("rotationIndex behind the adopted configuration's chain"));
         }
-        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, default: None, older_release: false, recovered: false, fresh: false, durability: None })
+        let beacon = v.get("beacon").and_then(Beacon::from_json).ok_or_else(|| bad("beacon"))?;
+        Ok(State { path, chain_id, genesis_hash, root_epoch, roots, rotation_index, sequence, adopted, revoked, beacon, default: None, older_release: false, recovered: false, fresh: false, durability: None })
     }
 
     /// The canonical bytes of the state file (empty if an anchor were out of canonical range, which [`Compiled::new`]
@@ -556,6 +802,7 @@ impl State {
         let v = Json::Obj(
             [
                 ("adopted".to_string(), Json::Str(adopted)),
+                ("beacon".to_string(), self.beacon.to_json()),
                 ("chainId".to_string(), Json::Int(self.chain_id)),
                 ("genesisHash".to_string(), Json::Str(hex(&self.genesis_hash))),
                 ("revoked".to_string(), Json::Arr(revoked)),
@@ -570,16 +817,17 @@ impl State {
         cjson(&v).unwrap_or_default()
     }
 
-    /// Writes the state file: `revoked-store-full` above [`MAX_STATE_BYTES`] (a file the reader would refuse is
-    /// never written), `store` on an I/O failure.
-    /// Writes the state through `tmp_name`: `revoked-store-full` above `limit`, `store` on a failure before the
-    /// rename; Ok(Some(reason)) when it was renamed into place but its durability is not confirmed.
+    /// Writes the state through `tmp_name`: `revoked-store-full` when the file without its beacon section, plus
+    /// [`BEACON_RESERVE`], would exceed `limit` (so a file the reader would refuse is never written, and the beacon
+    /// section always has its room); `store` on a failure before the rename; Ok(Some(reason)) when it was renamed
+    /// into place but its durability is not confirmed.
     fn write_with(&self, limit: usize, tmp_name: &str) -> Result<Option<String>, Refused> {
         let bytes = self.encode();
-        if bytes.is_empty() {
+        let section = cjson(&self.beacon.to_json()).map_or(usize::MAX, |b| b.len());
+        if bytes.is_empty() || section > BEACON_RESERVE {
             return Err(Refused::with("compiled", "the state cannot be written in canonical form (anchors out of range)"));
         }
-        if bytes.len() > limit {
+        if bytes.len() - section + BEACON_RESERVE > limit {
             return Err(Refused::with("revoked-store-full", "the state file would exceed its bound"));
         }
         let tmp = self.path.with_file_name(tmp_name);
@@ -814,6 +1062,81 @@ impl State {
                 self.adopt(doc, *a).map(|a| BeaconVerdict::Config(Box::new(a)))
             }
         }
+    }
+
+    /// [`State::accept_beacon`] for the reader (B3). While configurations are held (VA-SPEC §8.18 item 6), a beacon
+    /// configuration is verified in full (so junk is refused at once and costs nothing later) but not adopted: the
+    /// highest-sequence one that verifies is kept in the beacon section (in memory; written with the next write) and
+    /// answered `Skip("held")`; [`State::release_held`] adopts it once the hold ends. Notices are never held.
+    pub fn accept_beacon_gated(&mut self, to: &[u8], calldata: &[u8], wall: u64, head: u64) -> Result<BeaconVerdict, Refused> {
+        if !self.beacon.held || !matches!(config::decode_beacon(to, calldata), Ok((config::KIND_CONFIG, _))) {
+            return self.accept_beacon(to, calldata, wall, head);
+        }
+        let listed = self.listed_keys();
+        match beacon_verdict(to, calldata, &self.context(&listed, Channel::Beacon, wall, head))? {
+            BeaconVerdict::Config(a) => {
+                let (_, doc) = config::decode_beacon(to, calldata)?;
+                let kept = self.beacon.pending().and_then(|p| config::parse_body(&json::parse_envelope(p).ok()?.0).ok().map(|c| c.sequence));
+                if kept.is_none_or(|k| a.config.sequence > k) {
+                    self.beacon.pending = doc.to_vec();
+                }
+                Ok(BeaconVerdict::Skip("held"))
+            }
+            v => Ok(v),
+        }
+    }
+
+    /// Ends the hold (B6: a successful HTTPS or check-in round): the held beacon configuration, if any, is verified
+    /// again under the current state and adopted, or refused. The hold is cleared in memory either way.
+    pub fn release_held(&mut self, wall: u64, head: u64) -> Option<Result<BeaconVerdict, Refused>> {
+        self.beacon.held = false;
+        let doc = self.beacon.take_pending()?;
+        Some(self.accept_beacon(&config::beacon_address(), &config::beacon_calldata(config::KIND_CONFIG, &doc), wall, head))
+    }
+
+    /// Whether a beacon document names a root epoch above the stored one (it may verify after a root-epoch release).
+    pub fn newer_epoch(&self, to: &[u8], calldata: &[u8]) -> bool {
+        let epoch = || -> Option<u64> {
+            let (_, doc) = config::decode_beacon(to, calldata).ok()?;
+            let (raw, _) = json::parse_envelope(doc).ok()?;
+            parse_canonical(&raw, "body-canonical").ok()?.get("rootEpoch")?.int()
+        };
+        epoch().is_some_and(|e| e > self.root_epoch)
+    }
+
+    /// A digest of everything a beacon document's verdict depends on besides the document and the clock: the epoch,
+    /// the root set and its position, the sequence (so the adopted configuration, the baseline and the listed keys), and
+    /// the compiled default of this epoch. The reader re-checks its list whenever it changes. (The hold is not part of
+    /// it: held configurations are kept apart, already verified.)
+    pub fn generation(&self) -> [u8; 32] {
+        let mut b = Vec::with_capacity(128);
+        for x in [self.root_epoch, self.rotation_index, self.sequence] {
+            b.extend_from_slice(&x.to_be_bytes());
+        }
+        b.extend_from_slice(&self.roots.hash());
+        if let Some(d) = &self.default {
+            b.extend_from_slice(&[1]);
+            for x in [d.sequence, d.issued_at, d.not_after] {
+                b.extend_from_slice(&x.to_be_bytes());
+            }
+            b.extend_from_slice(&d.roots.hash());
+        }
+        crate::hashes::keccak256(&b)
+    }
+
+    /// The beacon reader's progress.
+    pub fn beacon(&self) -> &Beacon {
+        &self.beacon
+    }
+    /// The beacon reader's progress, changed in memory only: it is written with the next change of the state or by
+    /// [`State::save_beacon`]. The reader changes it only after every candidate before the new cursor has its verdict.
+    pub fn beacon_mut(&mut self) -> &mut Beacon {
+        &mut self.beacon
+    }
+    /// Writes the state with its current beacon section. Nothing else changes, so the load-time room applies.
+    pub fn save_beacon(&mut self) -> Result<(), Refused> {
+        self.durability = self.write_with(MAX_STATE_BYTES + LOAD_SLACK, TMP_FILE)?;
+        Ok(())
     }
 
     pub fn root_epoch(&self) -> u64 {

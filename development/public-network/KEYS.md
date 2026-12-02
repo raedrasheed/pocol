@@ -181,8 +181,9 @@ signed transfers, enrollment, duplicate rejection, site publication/fetch and re
 
 **Status: procedure and tools only.** No production root key, observer key, publisher key or revocation notice
 exists yet, and nothing below may be run against Mainnet before the owner's decision record for gate G0 (the
-ceremony) and the release that compiles the root set (G3). Nothing in a node reads a configuration or the beacon yet
-(B3, B5 and B6 do that later). Sources: revision 4 §6.4 and revision 5 §2 in `development/decisions/`, and VA-SPEC
+ceremony) and the release that compiles the root set (G3). B3 adds the chain beacon reader, but it runs only in a
+release that compiles presence anchors and a start height (G3). No release does yet, so nothing reads the beacon on
+Mainnet; B5 and B6 add the rest. Sources: revision 4 §6.4 and revision 5 §2 in `development/decisions/`, and VA-SPEC
 §8.4–§8.9, which win over this summary where they differ.
 
 The root keys sign `observers.pocol.json` (the observers clients may check in with), rotation statements and
@@ -414,7 +415,12 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
   may publish it from any account, so the owner never has to be online in an emergency.
 - Losing the publisher key costs only its balance.
 
-**The procedure.** This applies once B3 is released. Until then no node reads the beacon, and nothing is published.
+**The procedure.** This applies once a release with the beacon reader (B3) and its anchors is out (G3). Until then no
+node reads the beacon, and nothing is published.
+- A node reads the beacon from its release's start height on (below), in chain order.
+- A node whose beacon configurations are held (a first installation, a lost state, or offline longer than
+  `configFetchSec`) applies notices at once. It keeps a configuration, verified, until a successful HTTPS or check-in
+  round (B6), then verifies it again before adopting it.
 1. **Verify the document** against the published anchors with `pocol-observer-config verify`.
    - For a notice, pass `--kind revocation`. A notice reaches every client that holds the set which signed it.
    - For a configuration, also pass `--beacon-baseline <BASELINE> --sequence <SEQUENCE>`.
@@ -477,6 +483,13 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 6. **Record** the transaction hash, block and document SHA-256 in the operations log, and publish the same document
    on pocol.net and the explorer.
 
+**The release's start height (B3, VA-SPEC §8.19 item 6).** Each release that compiles presence anchors also
+compiles the height its beacon reader starts at.
+- It must be at or below the first block that could carry a document signed by the compiled roots and not reflected
+  in the compiled default. In practice, take the head height before the ceremony that signed the default.
+- Every key revoked on the chain before it must be marked `revoked` (or removed) in the default.
+- A node keeps its own cursor: a later release never moves the cursor forward.
+
 ### Presence state: filesystem, durability and recovery (owner decision 2026-12-01)
 
 **Where it lives.**
@@ -519,7 +532,8 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 - Then, in this order:
   1. import the latest signed configuration, so that a rotation is followed first;
   2. import every sealed notice issued since the epoch's first compiled set, current and superseded;
-  3. once B3 exists, let the beacon re-scan deliver the notices published on the chain.
+  3. let the beacon reader deliver the notices published on the chain. A reset state has no cursor, so it walks
+     again from the release's start height.
 
 **First installation.**
 - A home with no state file, no unfinished write and no marker is a first installation.
