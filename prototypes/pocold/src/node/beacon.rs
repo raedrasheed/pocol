@@ -19,19 +19,30 @@
 //!   must follow; when the stored hash is no longer canonical (a reorg, or a crash that shortened the chain) the
 //!   reader rewinds to the highest processed point that still is, else to the release's start height. A block is
 //!   passed only after every candidate in it has its verdict; adoption is monotone, so a reorg needs no undo.
-//! - **Nothing skipped is lost.** A candidate that may verify after a change of the state (signed by other roots, of
-//!   a newer root epoch, a notice refused while the unlisted bound was full or at the file bound) puts its block on
-//!   a bounded re-check list in the state file, with a floor height beyond it. Whenever the state's generation changes
-//!   (roots, epoch, sequence, compiled default), those blocks (the list, then the floor's range up to the cursor) are
-//!   verified again. The pass and the walk take turns, and every read of the pass is anchored on the walk's cursor
-//!   being canonical, so nothing is passed on a transient view of the chain.
+//! - **Nothing skipped is lost.** A candidate that may verify after a change of the state puts its block on a bounded
+//!   re-check list in the state file, with a floor height beyond it, each with the reasons it waits for: other roots
+//!   (signed by them, or under another root set), a newer root epoch, or room (a notice refused at the unlisted bound
+//!   or the epoch's bound). Each reason has a generation of its condition (the root set, its position and the epoch;
+//!   the epoch; the listed keys and the epoch) and a mark of the generation its entries were last re-checked under.
+//!   When a condition changes, the blocks waiting for it (the list's entries, then the floor's range up to the cursor
+//!   if the floor holds that reason) are verified again in full, every candidate of each block, and the reasons are
+//!   recorded afresh; the others are not read. The pass and the walk take turns, and every read of the pass is
+//!   anchored on the walk's cursor being canonical, so nothing is passed on a transient view of the chain.
+//! - **Recent notices first.** While the walk is behind (a catch-up), the revocation notices of the newly canonical
+//!   blocks the hook copies are verified at once in full under the current roots, epoch and revoked set, and applied
+//!   when their key is listed now ([`State::accept_notice_early`]). The cursor does not move: the walk still reaches
+//!   those blocks in order and verifies every candidate again (a notice already applied is skipped). Configurations
+//!   and everything else wait for the walk.
 //! - **Held configurations** (VA-SPEC §8.18 item 6): after an offline period longer than the baseline's
 //!   `configFetchSec` (or with no sync on record), beacon configurations wait until a successful HTTPS or check-in
 //!   round ([`Link::round_succeeded`], called by B6); notices always apply at once. A held configuration is verified
 //!   in full first (junk is refused at once), and only the highest-sequence one that verifies is kept, in the state
-//!   file; it is verified again and adopted, or refused, when the hold ends.
+//!   file; it is verified again and adopted, or refused, when the hold ends. An administrator of the machine may also
+//!   end the hold with a signed configuration ([`super::presence::admin`], `pocold presence-import --end-hold`), which
+//!   the worker verifies in full ([`State::end_hold`]); there is no remote endpoint for it.
+use super::presence::admin;
 use super::presence::config::{self, BeaconVerdict, Config, Roots};
-use super::presence::store::{Compiled, RevokedKey, State, BEACON_ANCHORS_MAX};
+use super::presence::store::{Compiled, RevokedKey, State, BEACON_ANCHORS_MAX, REASON_EPOCH, REASON_ROOM, REASON_ROOTS};
 use super::{now_s, Event, Node, Want};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -71,10 +82,14 @@ pub const BLOCK_RECORD: usize = 128;
 /// A13: calldata copies are counted at this many times their bytes (each is a Vec: its header and the allocator's
 /// rounding; a candidate is at least 18 bytes).
 pub const CALL_OVERHEAD: usize = 4;
-/// A13: the presence state's peak (`node::presence::store` at its file bound): measured by
-/// `tests/presence_beacon.rs` (`the_presence_state_stays_within_its_a13_term`), which fails if a load and a write
-/// at the bound exceed it.
-pub const STATE_PEAK: usize = 256 << 20;
+/// A13: the presence state's peak (`node::presence::store` at its file bound, streaming codec): measured by
+/// `tests/presence_beacon.rs` (`the_presence_state_stays_within_its_a13_term`), which fails if the worst path (a
+/// recovery that merges a main file and an unfinished write, both at the bound, then writes) exceeds it.
+pub const STATE_PEAK: usize = 64 << 20;
+/// Notices verified ahead of the walk per head message (the hook's bytes bound them too).
+pub const EARLY_MAX: usize = 256;
+/// How often an idle worker looks for an administrative request (one directory lookup).
+pub const ADMIN_POLL: Duration = Duration::from_secs(2);
 
 /// What a release compiles in for the beacon: the presence anchors, the first height to scan (its default
 /// configuration covers everything before it, KEYS.md), and the engine home that holds the state file.
@@ -387,8 +402,8 @@ impl Link {
 /// A candidate's effect on the walk.
 enum Outcome {
     Done,
-    /// It may verify after a change of the state: its block is re-checked then.
-    Later,
+    /// It may verify after a change of the conditions in the mask (`REASON_*`): its block is re-checked then.
+    Later(u8),
     /// A local failure (the state could not be written): the block is not passed.
     Pause(String),
 }
@@ -400,6 +415,9 @@ struct Counters {
     adopted: u64,
     revoked: u64,
     later: u64,
+    early: u64,
+    early_deferred: u64,
+    passes: u64,
     reads: u64,
     rewinds: u64,
     rewound_to_start: u64,
@@ -414,16 +432,21 @@ enum Waited {
     Stopped,
 }
 
-/// An in-progress re-check of the list and floor under one state generation.
+/// An in-progress re-check of the entries waiting for the reasons in `due`, under these generations.
 struct Pass {
-    generation: [u8; 32],
+    generations: [[u8; 32]; 3],
+    due: u8,
     next: u64,
     floor_at: Option<u64>,
     overflow: u64,
+    overflow_reasons: u8,
 }
 
 struct Worker {
     st: State,
+    home: PathBuf,
+    /// The outcome of the last administrative request in this run (the status's audit record).
+    admin_last: Option<Value>,
     start: u64,
     shared: Arc<Shared>,
     events: SyncSender<Event>,
@@ -461,6 +484,8 @@ impl Worker {
         let now = now_s();
         let mut w = Worker {
             st,
+            home: s.home.clone(),
+            admin_last: None,
             start: s.start_height.max(1),
             shared,
             events,
@@ -481,7 +506,7 @@ impl Worker {
         w.check_offline(now);
         w.publish();
         while !w.gone {
-            let busy = !w.at_head || w.rescan_due();
+            let busy = !w.at_head || w.rescan_due() != 0;
             let first = match w.retry_at {
                 Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
                     Ok(m) => Some(m),
@@ -496,9 +521,10 @@ impl Worker {
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
                 },
-                None => match rx.recv() {
+                None => match rx.recv_timeout(ADMIN_POLL) {
                     Ok(m) => Some(m),
-                    Err(_) => break,
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
                 },
             };
             if let Some(m) = first {
@@ -516,6 +542,7 @@ impl Worker {
                 w.st.beacon_mut().reset_last_sync(now_s());
                 w.release_due = true;
             }
+            w.admin_poll();
             if w.release_due && w.retry_at.is_none() {
                 w.release();
             }
@@ -545,6 +572,48 @@ impl Worker {
         self.save(true);
     }
 
+    /// Answers a pending administrative request, if any (see [`admin`]): verified in full and applied in one write
+    /// by [`State::end_hold`], or refused with nothing changed; then the result file is written and the request
+    /// removed. A request already recorded in the state (the node stopped before removing it) is answered again
+    /// without effect.
+    fn admin_poll(&mut self) {
+        let Some(taken) = admin::take(&self.home) else { return };
+        let now = now_s();
+        let head = self.head.map_or(0, |h| h.ts);
+        let mut record = json!({"at": now, "schema": admin::SCHEMA_RESULT});
+        let outcome: Result<(u64, bool), (String, String)> = match taken {
+            Err(e) => Err(("request".into(), e)),
+            Ok(r) => {
+                record["requestId"] = json!(hex32(&r.id));
+                record["documentSha256"] = json!(hex32(&admin::document_sha256(&r.document)));
+                if r.id == self.st.beacon().admin().1 {
+                    Err(("already-processed".into(), "this request was processed before".into()))
+                } else if r.created_at.saturating_add(admin::REQUEST_WINDOW) < now || r.created_at > now.saturating_add(admin::REQUEST_AHEAD) {
+                    Err(("request-expired".into(), format!("created at {}, read at {now}", r.created_at)))
+                } else {
+                    self.st.end_hold(&r.document, now, head, (r.created_at, r.id)).map_err(|e| (e.code.to_string(), e.detail.clone()))
+                }
+            }
+        };
+        match outcome {
+            Ok((sequence, adopted)) => {
+                record["result"] = json!("ok");
+                record["sequence"] = json!(sequence);
+                record["adopted"] = json!(adopted);
+                self.release_due = false;
+                self.counters.adopted += u64::from(adopted);
+            }
+            Err((code, detail)) => {
+                record["result"] = json!(code);
+                record["detail"] = json!(detail);
+            }
+        }
+        if let Err(e) = admin::finish(&self.home, record.to_string().as_bytes()) {
+            self.last_error = Some(format!("administrative result: {e}"));
+        }
+        self.admin_last = Some(record);
+    }
+
     fn fetch_sec(&self) -> u64 {
         self.st.baseline().map_or(DEFAULT_FETCH_SEC, |c| c.policy.config_fetch_sec)
     }
@@ -570,18 +639,52 @@ impl Worker {
         self.check_offline(now_s());
         self.head = Some(head);
         self.at_head = self.st.beacon().cursor() == Some((head.height, head.hash));
-        if self.at_head || self.retry_at.is_some() {
+        if self.at_head {
             return;
         }
         let Some((fork, base, blocks)) = span else { return };
-        // A reorg whose fork point the walk has processed: back to it, then the newly canonical blocks follow.
-        if self.st.beacon().cursor().is_some_and(|(h, _)| h > fork) && self.st.beacon().anchors().contains(&(fork, base)) {
-            self.counters.rewinds += 1;
-            self.rewind_state(Some((fork, base)));
-            self.since_save += 1;
+        if self.retry_at.is_none() {
+            // A reorg whose fork point the walk has processed: back to it, then the newly canonical blocks follow.
+            if self.st.beacon().cursor().is_some_and(|(h, _)| h > fork) && self.st.beacon().anchors().contains(&(fork, base)) {
+                self.counters.rewinds += 1;
+                self.rewind_state(Some((fork, base)));
+                self.since_save += 1;
+            }
+            if self.st.beacon().cursor() == Some((fork, base)) {
+                if self.process(&blocks) {
+                    self.reached(head);
+                }
+                return;
+            }
         }
-        if self.st.beacon().cursor() == Some((fork, base)) && self.process(&blocks) {
-            self.reached(head);
+        self.early(&blocks);
+    }
+
+    /// The walk is behind these newly canonical blocks: their revocation notices for listed keys apply now, verified in
+    /// full; the cursor does not move, and the walk verifies every candidate again when it reaches them.
+    fn early(&mut self, blocks: &[Block]) {
+        let above = self.st.beacon().cursor().map_or(0, |(h, _)| h + 1).max(self.start);
+        let (wall, head) = (now_s(), self.head.map_or(0, |h| h.ts));
+        let mut seen = 0;
+        for call in blocks.iter().filter(|b| b.height >= above).flat_map(|b| &b.calls) {
+            if !matches!(config::decode_beacon(address(), call), Ok((config::KIND_REVOCATION, _))) {
+                continue;
+            }
+            if seen == EARLY_MAX {
+                self.counters.early_deferred += 1;
+                continue;
+            }
+            seen += 1;
+            match self.st.accept_notice_early(address(), call, wall, head) {
+                Ok(Some(r)) if !r.already_revoked => self.counters.early += 1,
+                Ok(Some(_)) => {}
+                Ok(None) => self.counters.early_deferred += 1,
+                // A local failure: the walk applies it in order.
+                Err(e) => {
+                    self.counters.early_deferred += 1;
+                    self.last_error = Some(e.to_string());
+                }
+            }
         }
     }
 
@@ -604,7 +707,7 @@ impl Worker {
         self.check_offline(now);
         // A re-check pass never holds up the walk (new notices apply while it runs; adoption is monotone, so the order
         // of verdicts does not matter): the two take turns while both have work.
-        if self.rescan_due() && (self.at_head || self.turn) {
+        if self.rescan_due() != 0 && (self.at_head || self.turn) {
             self.turn = false;
             self.rescan_step();
             self.save(false);
@@ -655,10 +758,10 @@ impl Worker {
                     self.retry(e);
                     return false;
                 }
-                Ok(later) => {
+                Ok(reasons) => {
                     self.st.beacon_mut().advance(b.height, b.hash);
-                    if later {
-                        self.st.beacon_mut().note_rescan();
+                    if reasons != 0 {
+                        self.st.beacon_mut().note_rescan(reasons);
                     }
                     self.counters.blocks += 1;
                     self.since_save += 1;
@@ -668,17 +771,18 @@ impl Worker {
         true
     }
 
-    /// Every candidate of `b`, in order: Ok(whether one may verify later), Err on a local failure.
-    fn verdicts(&mut self, b: &Block) -> Result<bool, String> {
-        let mut later = false;
+    /// Every candidate of `b`, in order: Ok(the reasons of those that may verify later, 0 for none), Err on a local
+    /// failure.
+    fn verdicts(&mut self, b: &Block) -> Result<u8, String> {
+        let mut reasons = 0;
         for call in &b.calls {
             match self.one(call) {
                 Outcome::Done => {}
-                Outcome::Later => later = true,
+                Outcome::Later(r) => reasons |= r,
                 Outcome::Pause(e) => return Err(e),
             }
         }
-        Ok(later)
+        Ok(reasons)
     }
 
     fn one(&mut self, call: &[u8]) -> Outcome {
@@ -689,8 +793,8 @@ impl Worker {
             Ok(BeaconVerdict::Skip(code)) => {
                 *self.counters.skipped.entry(code).or_default() += 1;
                 match code {
-                    "roots" => Outcome::Later,
-                    "epoch" if self.st.newer_epoch(to, call) => Outcome::Later,
+                    "roots" => Outcome::Later(REASON_ROOTS),
+                    "epoch" if self.st.newer_epoch(to, call) => Outcome::Later(REASON_EPOCH),
                     _ => Outcome::Done,
                 }
             }
@@ -708,13 +812,14 @@ impl Worker {
                 *self.counters.refused.entry(r.code).or_default() += 1;
                 match r.code {
                     "store" | "compiled" => Outcome::Pause(r.to_string()),
-                    "root-set" | "revoked-full" | "revoked-store-full" => Outcome::Later,
-                    "epoch" if self.st.newer_epoch(to, call) => Outcome::Later,
+                    "root-set" => Outcome::Later(REASON_ROOTS),
+                    "revoked-full" | "revoked-store-full" => Outcome::Later(REASON_ROOM),
+                    "epoch" if self.st.newer_epoch(to, call) => Outcome::Later(REASON_EPOCH),
                     _ => Outcome::Done,
                 }
             }
         };
-        if matches!(out, Outcome::Later) {
+        if matches!(out, Outcome::Later(_)) {
             self.counters.later += 1;
         }
         out
@@ -752,45 +857,45 @@ impl Worker {
                 p.floor_at = p.floor_at.map(|a| a.min(h + 1));
                 // Every block above h is read again by the pass: what does not fit the list is recorded afresh.
                 if p.overflow > h {
-                    p.overflow = 0;
+                    (p.overflow, p.overflow_reasons) = (0, 0);
                 }
             }
             _ => {}
         }
     }
 
-    fn rescan_due(&self) -> bool {
-        self.st.beacon().rescan_mark() != self.st.generation()
+    /// The reasons whose condition changed since their entries were last re-checked.
+    fn rescan_due(&self) -> u8 {
+        self.st.rescan_due()
     }
 
-    /// One unit of a re-check pass: one listed block, or one slice of the floor's range up to the current cursor; then
-    /// the mark. Every read confirms that the walk's cursor is canonical at that moment, so an entry or a floor range
-    /// is passed only when its blocks are those of the cursor's chain: when the cursor is not canonical (a reorg), the
-    /// pass changes nothing and the walk rewinds first. Nothing is dropped on a transient view of the chain.
+    /// One unit of a re-check pass over the entries waiting for a changed condition: one listed block, or one slice
+    /// of the floor's range up to the current cursor (when the floor holds a due reason); then the marks of the due
+    /// reasons. Every candidate of a block read is verified again and its reasons recorded afresh. Every read confirms
+    /// that the walk's cursor is canonical at that moment, so an entry or a floor range is passed only when its blocks
+    /// are those of the cursor's chain: when the cursor is not canonical (a reorg), the pass changes nothing and the
+    /// walk rewinds first. Nothing is dropped on a transient view of the chain.
     fn rescan_step(&mut self) {
-        let generation = self.st.generation();
-        if self.pass.as_ref().is_none_or(|p| p.generation != generation) {
-            self.pass = Some(Pass { generation, next: 0, floor_at: None, overflow: 0 });
+        let generations = self.st.generations();
+        if self.pass.as_ref().is_none_or(|p| p.generations != generations) {
+            let due = self.rescan_due();
+            self.pass = Some(Pass { generations, due, next: 0, floor_at: None, overflow: 0, overflow_reasons: 0 });
         }
+        let due = self.pass.as_ref().map_or(0, |p| p.due);
         let Some(cursor) = self.st.beacon().cursor() else {
             // Nothing processed: nothing listed and no floor (both are at or below the cursor).
-            self.st.beacon_mut().set_mark(generation);
-            self.pass = None;
-            return;
+            return self.pass_done(due, generations);
         };
         let next = self.pass.as_ref().map_or(0, |p| p.next);
-        if let Some(&(h, hash)) = self.st.beacon().rescan().iter().find(|(x, _)| *x >= next) {
+        if let Some(&(h, hash, _)) = self.st.beacon().rescan().iter().find(|(x, _, r)| *x >= next && r & due != 0) {
             match self.ask(Ask::Read { from: h, parent: None, max: 1, confirm: Some(cursor) }) {
                 Some(Reply::Blocks(head, bs)) => {
                     self.head = Some(head);
                     match bs.first() {
                         Some(b) if b.height == h && b.hash == hash => match self.verdicts(b) {
                             Err(e) => return self.retry(e),
-                            Ok(later) => {
-                                if !later {
-                                    self.st.beacon_mut().rescan_done(h);
-                                }
-                            }
+                            // An entry always fits (it is on the list).
+                            Ok(reasons) => _ = self.st.beacon_mut().set_rescan(h, hash, reasons),
                         },
                         // With the cursor canonical, every block below it on its chain is canonical and was walked:
                         // an entry that is not one of them (a state file from elsewhere) holds nothing to re-check.
@@ -806,13 +911,13 @@ impl Worker {
                     self.at_head = false;
                 }
                 Some(Reply::Failed(e)) => self.retry(e),
-                Some(_) => self.retry("unexpected answer".into()),
+                Some(_) => self.retry("the chain reader gave an unexpected answer".into()),
                 None => {}
             }
             return;
         }
         let floor = self.st.beacon().rescan_floor();
-        if floor != 0 {
+        if floor != 0 && self.st.beacon().floor_reasons() & due != 0 {
             let top = cursor.0;
             let at = self.pass.as_ref().and_then(|p| p.floor_at).unwrap_or(floor);
             if at <= top {
@@ -826,19 +931,19 @@ impl Worker {
                         for b in bs.iter().filter(|b| b.height <= top) {
                             match self.verdicts(b) {
                                 Err(e) => return self.retry(e),
-                                Ok(true) => {
-                                    if !self.st.beacon_mut().note_rescan_at(b.height, b.hash) {
+                                Ok(reasons) => {
+                                    if !self.st.beacon_mut().set_rescan(b.height, b.hash, reasons) {
                                         if let Some(p) = &mut self.pass {
                                             if p.overflow == 0 || b.height < p.overflow {
                                                 p.overflow = b.height;
                                             }
+                                            p.overflow_reasons |= reasons;
                                         }
                                     }
                                 }
-                                Ok(false) => {}
                             }
                             end = b.height + 1;
-                            if self.st.generation() != generation {
+                            if self.st.generations() != generations {
                                 return;
                             }
                         }
@@ -851,17 +956,22 @@ impl Worker {
                         self.at_head = false;
                     }
                     Some(Reply::Failed(e)) => self.retry(e),
-                    Some(_) => self.retry("unexpected answer".into()),
+                    Some(_) => self.retry("the chain reader gave an unexpected answer".into()),
                     None => {}
                 }
                 return;
             }
             // The floor's range is covered up to the current cursor (blocks the walk passed meanwhile included).
-            let overflow = self.pass.as_ref().map_or(0, |p| p.overflow);
-            self.st.beacon_mut().floor_done(overflow);
+            let (overflow, reasons) = self.pass.as_ref().map_or((0, 0), |p| (p.overflow, p.overflow_reasons));
+            self.st.beacon_mut().floor_done(overflow, reasons);
         }
-        self.st.beacon_mut().set_mark(generation);
+        self.pass_done(due, generations);
+    }
+
+    fn pass_done(&mut self, due: u8, generations: [[u8; 32]; 3]) {
+        self.st.beacon_mut().set_marks(due, generations);
         self.pass = None;
+        self.counters.passes += 1;
         self.save(true);
     }
 
@@ -961,9 +1071,39 @@ impl Worker {
         self.last_save = now;
     }
 
+    /// Bounded progress figures for the status (owner decision 2026-12-03): how far the walk is behind the head, and
+    /// what the running or due re-check pass has left.
+    fn progress(&self, due: u8) -> Value {
+        let b = self.st.beacon();
+        let cursor = b.cursor().map(|(h, _)| h);
+        let behind = self.head.map(|h| match cursor {
+            Some(c) => h.height.saturating_sub(c),
+            None => (h.height + 1).saturating_sub(self.start),
+        });
+        let (next, floor_at) = self.pass.as_ref().filter(|p| p.due == due).map_or((0, None), |p| (p.next, p.floor_at));
+        let waiting = b.rescan().iter().filter(|(x, _, r)| *x >= next && r & due != 0).count();
+        let floor_due = b.rescan_floor() != 0 && b.floor_reasons() & due != 0;
+        let floor_left = match (floor_due, cursor) {
+            (true, Some(c)) => (c + 1).saturating_sub(floor_at.unwrap_or(b.rescan_floor())),
+            _ => 0,
+        };
+        json!({
+            "blocksBehind": behind,
+            "recheck": {
+                "due": reason_names(due),
+                "entriesLeft": waiting,
+                "floorReasons": reason_names(b.floor_reasons()),
+                "floorBlocksLeft": floor_left,
+            },
+            "early": {"applied": self.counters.early, "deferred": self.counters.early_deferred},
+            "passesCompleted": self.counters.passes,
+        })
+    }
+
     fn publish(&mut self) {
         // The synced gate's "walk reached the head": no re-check (which may hold revocations) still due.
-        let synced = self.at_head && !self.rescan_due();
+        let due = self.rescan_due();
+        let synced = self.at_head && due == 0;
         self.shared.at_head.store(synced, Ordering::SeqCst);
         let key = (self.st.generation(), self.st.revoked().len());
         if self.published != Some(key) {
@@ -992,16 +1132,27 @@ impl Worker {
             "lastSync": b.last_sync(),
             "rescan": b.rescan().len(),
             "rescanFloor": b.rescan_floor(),
-            "rescanDue": self.rescan_due(),
+            "rescanDue": reason_names(due),
+            "progress": self.progress(due),
             "rootEpoch": self.st.root_epoch(),
             "sequence": self.st.sequence(),
             "revokedKeys": self.st.revoked().len(),
             "notes": self.st.notes().iter().map(|n| format!("{n:?}")).collect::<Vec<_>>(),
             "baselineNote": self.st.baseline_note(),
             "lastError": self.last_error,
+            "admin": self.admin_last,
             "counters": {"blocks": c.blocks, "candidates": c.candidates, "adopted": c.adopted, "revoked": c.revoked, "later": c.later,
-                "reads": c.reads, "rewinds": c.rewinds, "rewoundToStart": c.rewound_to_start, "skipped": c.skipped, "refused": c.refused},
+                "early": c.early, "earlyDeferred": c.early_deferred, "passes": c.passes, "reads": c.reads, "rewinds": c.rewinds, "rewoundToStart": c.rewound_to_start, "skipped": c.skipped, "refused": c.refused},
         });
         *self.shared.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
+}
+
+/// The names of the reasons in a mask (`REASON_*`), for the status.
+fn reason_names(mask: u8) -> Vec<&'static str> {
+    [(REASON_ROOTS, "roots"), (REASON_EPOCH, "epoch"), (REASON_ROOM, "room")].iter().filter(|(r, _)| mask & r != 0).map(|(_, n)| *n).collect()
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    super::presence::json::hex(b)
 }
