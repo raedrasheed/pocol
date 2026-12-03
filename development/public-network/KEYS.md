@@ -517,7 +517,8 @@ to check-ins. Nothing is sent over the network and no miner address is disclosed
      only that held document is accepted.
    - a request newer than the last one processed, created at most 10 minutes earlier. If the node stops between
      applying a request and removing it, the request is answered `ok` again after the restart, with the recorded
-     sequence and SHA-256.
+     sequence and SHA-256. It is answered `processed-but-held` instead if a recovery has held configurations
+     again; then submit a new request.
 
    On success, one atomic write does all of the following:
    - adopts the configuration, if it is newer;

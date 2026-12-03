@@ -581,16 +581,23 @@ impl Worker {
         let now = now_s();
         let head = self.head.map_or(0, |h| h.ts);
         let mut record = json!({"at": now, "schema": admin::SCHEMA_RESULT});
+        let mut ended = true;
         let outcome: Result<(u64, bool), (String, String)> = match taken {
             Err(e) => Err(("request".into(), e)),
             Ok(r) => {
                 record["requestId"] = json!(hex32(&r.id));
                 record["documentSha256"] = json!(hex32(&admin::document_sha256(&r.document)));
-                if r.id == self.st.beacon().admin().1 {
+                if r.id == self.st.beacon().admin().1 && self.st.beacon().held() {
+                    // Processed, but a recovery that merged an unfinished write held configurations again (second
+                    // review): said as it is; a new request ends the hold.
+                    ended = false;
+                    Err(("processed-but-held".into(), "this request was applied, but configurations are held again after a recovery: submit a new request".into()))
+                } else if r.id == self.st.beacon().admin().1 {
                     // Processed before a stop that left the request behind: answered again from the state's record.
                     let (sequence, sha) = self.st.beacon().admin_outcome();
                     record["documentSha256"] = json!(hex32(&sha));
                     record["note"] = json!("already processed: answered again after a restart");
+                    ended = false;
                     Ok((sequence, false))
                 } else if r.created_at.saturating_add(admin::REQUEST_WINDOW) < now || r.created_at > now.saturating_add(admin::REQUEST_AHEAD) {
                     Err(("request-expired".into(), format!("created at {}, read at {now}", r.created_at)))
@@ -604,7 +611,9 @@ impl Worker {
                 record["result"] = json!("ok");
                 record["sequence"] = json!(sequence);
                 record["adopted"] = json!(adopted);
-                self.release_due = false;
+                if ended {
+                    self.release_due = false;
+                }
                 self.counters.adopted += u64::from(adopted);
             }
             Err((code, detail)) => {

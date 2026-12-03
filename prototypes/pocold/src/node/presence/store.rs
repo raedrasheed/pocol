@@ -944,7 +944,10 @@ impl State {
         let st = State::decode_fields(
             path,
             &v,
-            Some(elems.map(|e| e.ok_or_else(|| bad("revoked")).and_then(|e| json::parse(e).map_err(|d| Refused::with("state", d))))),
+            // A canonical row is at most 92 bytes; anything longer is refused before it is parsed (second review).
+            Some(elems.map(|e| {
+                e.filter(|e| e.len() <= REVOKED_ROW_MAX).ok_or_else(|| bad("revoked")).and_then(|e| json::parse(e).map_err(|d| Refused::with("state", d)))
+            })),
         )?;
         let mut cmp = Cmp { raw, at: 0, ok: true };
         if !st.write_to(&mut cmp) || !cmp.ok || cmp.at != raw.len() {
@@ -1904,6 +1907,9 @@ impl<'a> Iterator for ArrayIter<'a> {
         }
     }
 }
+
+/// The longest canonical revoked row ({"epoch":<16 digits>,"key":"<0x + 40>","listed":false} is 92 bytes).
+const REVOKED_ROW_MAX: usize = 128;
 
 /// One entry of the stored revoked list, in canonical form.
 fn revoked_row(k: &[u8; 20], r: &RevokedKey) -> String {

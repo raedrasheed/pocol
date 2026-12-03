@@ -972,6 +972,8 @@ fn the_presence_state_stays_within_its_a13_term_and_a_full_block_verifies_quickl
         fill("{", ",\"a\":0", "}"),
         fill("{\"adopted\":\"\",\"beacon\":{\"anchors\":[", ",0", "]}}"),
         text.replace("\"revoked\":[]", &fill("\"revoked\":[", ",0", "]")),
+        // One revoked element as long as the file (second review).
+        text.replace("\"revoked\":[]", &fill("\"revoked\":[[", ",0", "]]")),
     ];
     for c in &crafted {
         std::fs::write(dirs.state(), c).unwrap();
@@ -1417,7 +1419,7 @@ fn presence_import_ends_the_hold_through_the_running_node_once() {
     let dirs = Dirs::new("admin-cli");
     let roots = d.roots(&ROOTS);
     let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
-    let mut node = open(&c, &dirs, Some(compiled), 1);
+    let mut node = open(&c, &dirs, Some(compiled.clone()), 1);
     assert_eq!(settle(&mut node)["held"], true);
     let doc = d.config(12, &SIGNERS, |_| {});
     let file = dirs.0.join("config-12.json");
@@ -1458,6 +1460,18 @@ fn presence_import_ends_the_hold_through_the_running_node_once() {
     admin::submit(&dirs.home(), &again).unwrap();
     let v = answered(&mut node, "ok");
     assert!(v["note"].as_str().is_some_and(|n| n.contains("already processed")), "{v}");
+    assert_eq!(status(&node)["held"], false);
+    // The same request after a recovery held configurations again: said as it is, and the hold stays.
+    drop(node);
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    st.beacon_mut().set_held(true);
+    st.save_beacon().unwrap();
+    drop(st);
+    let mut node = open(&c, &dirs, Some(compiled.clone()), 1);
+    settle(&mut node);
+    admin::submit(&dirs.home(), &admin::Request { created_at: pocold::node::now_s(), ..again.clone() }).unwrap();
+    answered(&mut node, "processed-but-held");
+    assert_eq!(settle(&mut node)["held"], true);
     assert_eq!((v["sequence"].as_u64(), v["documentSha256"].as_str(), v["adopted"].as_bool()), (Some(12), Some(sha.as_str()), Some(false)), "{v}");
     // Expired (created eleven minutes ago).
     st_req.id = [0x31; 32];
@@ -1475,7 +1489,7 @@ fn presence_import_ends_the_hold_through_the_running_node_once() {
         answered(&mut node, "request");
     }
     let s = settle(&mut node);
-    assert_eq!((s["held"].as_bool(), s["sequence"].as_u64()), (Some(false), Some(12)), "nothing else changed: {s}");
+    assert_eq!((s["held"].as_bool(), s["sequence"].as_u64()), (Some(true), Some(12)), "nothing else changed: {s}");
 }
 
 /// Review finding (early notices near the bound): a notice taken ahead of the walk must not use room that a

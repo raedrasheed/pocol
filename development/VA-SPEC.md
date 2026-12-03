@@ -1285,8 +1285,9 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
    - **Streaming codec** (owner decision 2026-12-03, A and B). The state is encoded piece by piece into an exact-size
      buffer: the same canonical bytes as the reference encoder, which builds one JSON tree. It is decoded by scanning
      the top level and parsing the revoked list one entry at a time. Nothing large is built before it is checked: at
-     most the ten top-level members, each a known key and within what a valid state can hold, are taken, so a
-     crafted file is refused as cheaply as a valid one is read. The decoder checks that the bytes are canonical by
+     most the ten top-level members, each a known key and within what a valid state can hold, are taken, and each
+     revoked element is at most 128 bytes (a canonical row is at most 92), so a crafted file is refused as cheaply as
+     a valid one is read. The decoder checks that the bytes are canonical by
      re-encoding the result against them. Acceptance rules, error codes and the schema are unchanged.
    - A recovery classifies and merges the unfinished writes one at a time, keeping only their paths, and encodes
      the merged state once. While the merged revoked set grows, it is held to the writer's rule, plus the bytes the
@@ -1345,7 +1346,9 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
         (`request-expired`). A recorded creation time more than 60 s ahead of the clock (a clock that was ahead and
         was corrected) is not trusted, as for the sync time; the request id still makes each request count once.
       - A request already recorded, left behind by a stop between the state write and its removal, is answered
-        again as it was: `ok`, with the sequence and document SHA-256 the state recorded with it.
+        again as it was: `ok`, with the sequence and document SHA-256 the state recorded with it. If a recovery that
+        merged an unfinished write held configurations again meanwhile, it is answered `processed-but-held`, and a
+        new request ends the hold.
       - that the hold is on (`not-held`).
     - On success, one atomic state write does all of the following:
       - adopts the document, if it is newer;
