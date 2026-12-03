@@ -587,7 +587,11 @@ impl Worker {
                 record["requestId"] = json!(hex32(&r.id));
                 record["documentSha256"] = json!(hex32(&admin::document_sha256(&r.document)));
                 if r.id == self.st.beacon().admin().1 {
-                    Err(("already-processed".into(), "this request was processed before".into()))
+                    // Processed before a stop that left the request behind: answered again from the state's record.
+                    let (sequence, sha) = self.st.beacon().admin_outcome();
+                    record["documentSha256"] = json!(hex32(&sha));
+                    record["note"] = json!("already processed: answered again after a restart");
+                    Ok((sequence, false))
                 } else if r.created_at.saturating_add(admin::REQUEST_WINDOW) < now || r.created_at > now.saturating_add(admin::REQUEST_AHEAD) {
                     Err(("request-expired".into(), format!("created at {}, read at {now}", r.created_at)))
                 } else {
@@ -663,6 +667,10 @@ impl Worker {
     /// The walk is behind these newly canonical blocks: their revocation notices for listed keys apply now, verified in
     /// full; the cursor does not move, and the walk verifies every candidate again when it reaches them.
     fn early(&mut self, blocks: &[Block]) {
+        // Not while a local failure waits for its retry: the walk then retries once per RETRY (review finding).
+        if self.retry_at.is_some() {
+            return;
+        }
         let above = self.st.beacon().cursor().map_or(0, |(h, _)| h + 1).max(self.start);
         let (wall, head) = (now_s(), self.head.map_or(0, |h| h.ts));
         let mut seen = 0;
@@ -679,10 +687,11 @@ impl Worker {
                 Ok(Some(r)) if !r.already_revoked => self.counters.early += 1,
                 Ok(Some(_)) => {}
                 Ok(None) => self.counters.early_deferred += 1,
-                // A local failure: the walk applies it in order.
+                // A local failure: the walk applies these in order; nothing more is tried now.
                 Err(e) => {
                     self.counters.early_deferred += 1;
                     self.last_error = Some(e.to_string());
+                    break;
                 }
             }
         }

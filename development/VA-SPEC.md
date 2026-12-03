@@ -1202,26 +1202,52 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
      - a configuration skipped (`skip:epoch`) or a notice refused (`epoch`) for a higher root epoch;
      - `root-set`;
      - `revoked-full` and `revoked-store-full`.
-   - Their block goes on a list of at most 512 (height and hash). Beyond the list, a floor height covers the rest.
-   - Whenever the state's generation changes, the list, then every block from the floor up to the current cursor,
-     is verified again. The generation covers the root epoch, the root set and its position, the sequence, and the
-     compiled default.
+   - Their block goes on a list of at most 512 (height, hash and reasons). Beyond the list, a floor height covers the
+     rest, with the union of the reasons of what it covers.
+   - **Scoped by reason** (owner decision 2026-12-03). Each candidate waits for one condition:
+     - **roots**: `skip:roots` and `root-set`; its condition is the root set, its position and the epoch;
+     - **epoch**: a higher root epoch; its condition is the epoch;
+     - **room**: `revoked-full` and `revoked-store-full`; its condition is the listed keys (the sequence and the
+       compiled default of the epoch) and the epoch. Revoking more keys never frees room: a revoked listed key leaves
+       the reserve as it enters the count.
+
+     The state keeps, per reason, the generation of its condition when its entries were last re-checked
+     (`rescanMark`). When a condition changes, only the list entries and floor that wait for it are verified again:
+     every candidate of each such block, with its reasons recorded afresh (an entry with none left is removed).
+     Blocks that wait only for other conditions are not read. A block beyond the full list that waits for a new
+     reason widens the floor's reasons, so nothing is dropped.
    - The pass and the walk take turns, so new blocks (and new notices) keep being processed during a pass.
    - Every read of the pass confirms that the walk's cursor is canonical at that moment. A list entry leaves the list,
      and a floor range is passed, only against such a cursor: when it is not canonical, the pass changes nothing and
      the walk rewinds first. A rewind moves a running pass back with it, and the pass records afresh what does not fit
      the list above the rewind point. The floor never goes above the cursor. Nothing is dropped on a transient view
      of the chain, and nothing is dropped for space.
-   - Cost: one read per entry, and the floor pass reads every block from the floor to the cursor.
+   - Cost: one read per due entry, and a due floor pass reads every block from the floor to the cursor.
      **Residual:** anyone can fill the list with self-signed junk (one beacon transaction in each of 512 blocks).
-     After that, every generation change (adoptions, rotations and releases: a few a year) reads the chain again from
-     the floor. New notices still apply while it does.
+     Junk signed by unknown keys waits for **roots**, so after that only a change of the root set or epoch (rotations
+     and releases: rare) reads the chain again from the floor; adoptions no longer do. New notices still apply while
+     it does.
+   - **Recent notices first** (owner decision 2026-12-03). While the walk is behind (catch-up, or waiting to retry),
+     the notices in the newly canonical blocks the hook copies are verified at once, in full, under the current root
+     set, epoch and revoked set (`State::accept_notice_early`, at most 256 per head message). They are applied when
+     their key is listed now, or already revoked, and only while the epoch's revoked keys stay at least the largest
+     listed set (`MAX_LISTED_KEYS`) below their bound. Nearer the bound they wait for the walk: one taken early could
+     leave a configuration the walk has not reached without room for its keys, which chain order would have adopted.
+     Early notices are not tried while a local failure waits for its retry, and the first local failure stops them.
+     - The cursor does not move. The walk reaches those blocks in order and verifies every candidate again; a notice
+       already applied is then `skip:revoked`.
+     - Configurations are never applied early.
+     - A notice for an unlisted key also waits for the walk. A configuration the walk has not reached yet may list
+       that key, and applying it early would take a place of the epoch's unlisted bound that chain order would not
+       give it.
+     - A notice applied early stays applied after a reorg, as it would if the walk had applied it (adoption and
+       revocation are monotone). It is written durably like any revocation.
 5. **Held configurations** (§8.18 item 6, "B3 and B6 ordering").
    - Configurations are held when no sync is on record (a first installation, a lost state), or when more than the
      baseline's `configFetchSec` (86,400 s without a baseline) has passed since the walk last reached a head less
      than 180 s old. This is checked at start and before each step.
-   - The hold ends only on a successful HTTPS or check-in round (`Link::round_succeeded`, which B6 calls). Such a
-     round also counts as being online.
+   - The hold ends only on a successful HTTPS or check-in round (`Link::round_succeeded`, which B6 calls), or by the
+     administrative end of the hold (item 11). Either counts as being online.
    - The offline check runs before any block gets a verdict, on the hook's fast path as well as on reads. A sync time
      in the future (a clock that was ahead) re-arms the hold.
    - While held, a beacon configuration is verified in full, including the store's adoption rules (`rotation-behind`,
@@ -1246,7 +1272,7 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
    - `Link::view` publishes the root epoch, the root set, the sequence, the adopted configuration and the revoked set
      after every change. `pocol_presenceVerify` will check observer keys against it.
    - `Link::at_head` is the "walk has reached the head" condition of the synced gate (§8.7). It is false while a
-     re-check is due.
+     re-check is due for any reason.
    - `Link::round_succeeded` ends the hold.
    - The worker is the state file's only owner: B6's channels will submit documents through it.
 8. **Bounds and A13** (`resources.rs`; counted only with `Limits::beacon`).
@@ -1255,16 +1281,93 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
      - the hook's queue;
      - one read reply, plus the block being read;
      - the worker's stack;
-     - the presence state, at 256 MiB.
-   - A state file at the 16 MiB bound, loaded with two unfinished writes beside it that the load merges and writes,
-     and then written again, peaked at about 229 MiB of heap (240,218,356 bytes). `tests/presence_beacon.rs` prints
-     and checks the figure.
+     - the presence state, at **64 MiB** (owner decision 2026-12-03; it was 256 MiB).
+   - **Streaming codec** (owner decision 2026-12-03, A and B). The state is encoded piece by piece into an exact-size
+     buffer: the same canonical bytes as the reference encoder, which builds one JSON tree. It is decoded by scanning
+     the top level and parsing the revoked list one entry at a time. Nothing large is built before it is checked: at
+     most the ten top-level members, each a known key and within what a valid state can hold, are taken, so a
+     crafted file is refused as cheaply as a valid one is read. The decoder checks that the bytes are canonical by
+     re-encoding the result against them. Acceptance rules, error codes and the schema are unchanged.
+   - A recovery classifies and merges the unfinished writes one at a time, keeping only their paths, and encodes
+     the merged state once. While the merged revoked set grows, it is held to the writer's rule, plus the bytes the
+     merge's authority may still free (the adopted document's). A merge past that is refused at once
+     (`revoked-store-full`); the exact rule is checked once more when the merged state is written. Before, such a
+     merge was refused after it was built, as `revoked-store-full` or, when a per-epoch bound broke first, `state`.
+     Either way the load is refused and nothing is changed.
+   - Measured peak (`tests/presence_beacon.rs`, which fails above the term) for a state at the 16 MiB bound (212,998
+     revoked keys):
+
+     | Path | Before | Now |
+     |---|---|---|
+     | main file plus two unfinished writes merged, checked and written, then written again | 240,218,356 B (229 MiB) | 48,533,962 B (46.3 MiB) |
+     | a half-full main file, a merge file with the other half, a full temporary file | — | 46,726,343 B |
+     | a full main file and an unfinished write of other keys at the bound (refused) | — | 48,533,962 B |
+     | crafted 16 MiB files that are not states (long arrays, repeated keys; refused `state`) | up to 256 MiB | at most 33,559,743 B (the bounded read) |
+
+     State resident in memory: about 14 MiB. An adoption or revocation write: about 16 MiB besides it.
+   - The streaming codec was checked against the reference on the state files of the tests and on 240,000 random
+     mutations of them (60,000 in the test suite): both accept exactly the same files, decode them to the same state,
+     and encode the same bytes; neither panics, and a nesting bomb is refused by both.
+   - G2 must confirm these figures on Android devices (owner decision 2026-12-03). Further optimizations are not
+     implemented unless measurements justify them.
    - The beacon section has a reserve of 196 KiB inside the file bound. A write that grows the rest of the file past
      16 MiB less that reserve is refused (`revoked-store-full`), so the reader's progress can always be written.
 9. **State file.** The `beacon` key was added under `pocol-presence-state-v1`. A file without it is refused (`state`);
-   none exists anywhere, since B2 ran in no node and no release.
+   none exists anywhere, since B2 ran in no node and no release. Its keys: `admin` (the last administrative request:
+   `at`, `id`, `sequence`, `sha256`), `anchors`, `floorReasons`, `held`, `lastSync`, `pending`, `rescan` (entries `hash`, `height`,
+   `reasons`), `rescanFloor`, and `rescanMark` (`epoch`, `room`, `roots`). Reasons are a mask of roots 1, epoch 2 and
+   room 4. An entry's mask is 1 to 7, and the floor's is 0 exactly when there is no floor. The reserve accounts for
+   entries of up to 120 bytes.
 10. **Measurements** (this repository's CI-class Linux container, release build).
    - 250 documents that pass the pre-filter but carry a forged signature verify in 12 to 17 ms. That is a full
      block's worth of calldata (185 KB), the worst an attacker without root keys can produce.
    - A value-0 beacon transaction leaves no account at the beacon address and uses exactly its intrinsic gas.
+   - Catch-up: about 9,400 blocks/s, costing the consensus thread about 14 µs per block (3,000 blocks in 188 reads).
+11. **The administrative end of the hold** (owner decision 2026-12-03; `node::presence::admin`, `State::end_hold`;
+    procedure in `KEYS.md`). It is for observer and non-mining nodes too, needs no check-in, and discloses no miner
+    address.
+    - `pocold presence-import --home DIR --end-hold FILE` writes a request into `DIR/presence-admin/`. The request
+      holds the action, its creation time, a random 32-byte id and the document, as canonical JSON. The file is written
+      atomically, and the directory is created with mode 0700. There is no RPC or network endpoint.
+    - **Authorization** is the operating system's. On Unix the worker reads a request only if the directory and the
+      file belong to the node's user, have no group or other permissions, and are not symbolic links. On Windows the
+      engine home's access control list is relied on. Anything else is answered `request` and removed unread.
+    - The worker looks for a request at least every 2 s and verifies it in full, like an import: network, epoch,
+      rotation walk and position, signatures and threshold, expiry, an issue time in the future, and the store's
+      adoption rules. It also requires:
+      - a sequence at or above the stored one. At the stored sequence, only the adopted document itself, verified
+        again, is accepted (`sequence-old` otherwise). No other document replaces an accepted sequence.
+      - a sequence at or above that of the held beacon configuration, but only when that one still verifies in full
+        under the current state (`below-held`). At its sequence, only that held document is accepted (`conflict`).
+        Merely parsed or unverified candidates never set this floor.
+      - an `issuedAt` at most 100 days before now (`stale`);
+      - a request newer than the last one processed (`replay`), created at most 600 s earlier and at most 60 s ahead
+        (`request-expired`). A recorded creation time more than 60 s ahead of the clock (a clock that was ahead and
+        was corrected) is not trusted, as for the sync time; the request id still makes each request count once.
+      - A request already recorded, left behind by a stop between the state write and its removal, is answered
+        again as it was: `ok`, with the sequence and document SHA-256 the state recorded with it.
+      - that the hold is on (`not-held`).
+    - On success, one atomic state write does all of the following:
+      - adopts the document, if it is newer;
+      - ends the hold;
+      - drops the superseded held configuration;
+      - records the sync time and the request with its outcome (`admin`: `at`, `id`, `sequence`, `sha256`).
+
+      Roots, rotation position, sequence and revocations only move forward. Any refusal changes nothing.
+    - **Audit.** A result file (`end-hold.result`) and `pocol_status` `beacon.admin` give the request id, the outcome
+      code, the sequence, whether it was adopted, and the document's SHA-256. The document is public, so nothing
+      secret is written.
+    - **Limit.** The 100-day rule and the administrator's acknowledgement do not, even together, prove that the
+      imported document is the latest publication: a valid signature shows who signed it, not that nothing newer
+      exists.
+12. **Progress** (owner decision 2026-12-03). `pocol_status` `beacon.progress` gives these bounded figures:
+    - `blocksBehind`;
+    - the due reasons;
+    - the re-check entries and floor blocks left in the running pass;
+    - the notices applied and deferred ahead of the walk;
+    - the passes completed.
+
+    The counters add `early`, `earlyDeferred` and `passes`.
+13. **Gates kept** (owner decision 2026-12-03): the G1 power-loss drill and the full-pool emergency revocation drill
+    stay mandatory before production enablement, and G2 measures the memory on Android devices.
 

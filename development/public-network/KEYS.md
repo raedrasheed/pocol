@@ -420,7 +420,9 @@ node reads the beacon, and nothing is published.
 - A node reads the beacon from its release's start height on (below), in chain order.
 - A node whose beacon configurations are held (a first installation, a lost state, or offline longer than
   `configFetchSec`) applies notices at once. It keeps a configuration, verified, until a successful HTTPS or check-in
-  round (B6), then verifies it again before adopting it.
+  round (B6) or an administrative end of the hold (below), then verifies it again before adopting it.
+- While a node catches up, the notices in the newest blocks that revoke a key its configuration lists apply at once,
+  fully verified, before the walk reaches them.
 1. **Verify the document** against the published anchors with `pocol-observer-config verify`.
    - For a notice, pass `--kind revocation`. A notice reaches every client that holds the set which signed it.
    - For a configuration, also pass `--beacon-baseline <BASELINE> --sequence <SEQUENCE>`.
@@ -489,6 +491,47 @@ compiles the height its beacon reader starts at.
   in the compiled default. In practice, take the head height before the ceremony that signed the default.
 - Every key revoked on the chain before it must be marked `revoked` (or removed) in the default.
 - A node keeps its own cursor: a later release never moves the cursor forward.
+
+**Ending the hold by hand (owner decision 2026-12-03, VA-SPEC §8.19 item 11).** A node whose beacon configurations
+are held normally waits for a successful HTTPS or check-in round. An administrator of the node's own machine can end
+the hold instead. This also works for an observer node, a node that does not mine, and a miner that does not consent
+to check-ins. Nothing is sent over the network and no miner address is disclosed.
+1. Obtain the current signed configuration of the node's network and epoch: the file published on pocol.net, the same
+   bytes the beacon carries. Check it with `pocol-observer-config verify` against the published anchors, and compare
+   its SHA-256 with the one in the operations log.
+2. As the user the node runs as, with the node running:
+   ```sh
+   pocold presence-import --home <ENGINE_HOME> --end-hold <CONFIG_FILE> [--wait 60]
+   ```
+   - `<ENGINE_HOME>` is the directory that holds `observers-state.json`.
+   - The command writes a one-time request into `<ENGINE_HOME>/presence-admin/`. The directory is created with mode
+     0700, and the request file is 0600.
+   - The node refuses a request whose directory or file belongs to another user, that others can read or write, or
+     that is a symbolic link. On Windows, the engine home's access control list protects it.
+3. The running node verifies the document in full: network, epoch, rotation walk and position, signatures and
+   threshold, expiry, an issue time in the future, and the store's adoption rules. It also requires:
+   - an `issuedAt` at most 100 days old;
+   - a sequence at or above the stored one, and at or above that of a held beacon configuration that still verifies
+     in full. A candidate that does not verify never counts.
+   - At the stored sequence, only the adopted document itself is accepted. At the held configuration's sequence,
+     only that held document is accepted.
+   - a request newer than the last one processed, created at most 10 minutes earlier. If the node stops between
+     applying a request and removing it, the request is answered `ok` again after the restart, with the recorded
+     sequence and SHA-256.
+
+   On success, one atomic write does all of the following:
+   - adopts the configuration, if it is newer;
+   - ends the hold;
+   - drops the superseded held configuration;
+   - records the request.
+
+   The command prints the result, including `documentSha256`. The same record is in `pocol_status` (`beacon.admin`)
+   and in `presence-admin/end-hold.result`. Copy it to the operations log. A refusal prints its code and changes
+   nothing.
+4. **What this does not prove.** A valid signature, the 100-day rule and the administrator's acknowledgement do not,
+   even together, show that the document is the latest publication: a newer configuration may exist. Taking the
+   current one from the published sources is the administrator's responsibility. A later HTTPS or check-in round, or
+   the beacon, brings in a newer one when it exists.
 
 ### Presence state: filesystem, durability and recovery (owner decision 2026-12-01)
 

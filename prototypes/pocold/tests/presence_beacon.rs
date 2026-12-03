@@ -952,6 +952,35 @@ fn the_presence_state_stays_within_its_a13_term_and_a_full_block_verifies_quickl
             }
         }
     }
+    // Crafted files at the read bound that are not states (review finding): refused before anything large is built.
+    for f in [store::TMP_FILE, store::MERGE_FILE] {
+        let _ = std::fs::remove_file(dirs.home().join(f));
+    }
+    let fill = |head: &str, item: &str, tail: &str| {
+        let n = (MAX_STATE_BYTES - head.len() - tail.len()) / item.len();
+        let mut s = String::with_capacity(MAX_STATE_BYTES);
+        s.push_str(head);
+        for i in 0..n {
+            s.push_str(if i == 0 { item.trim_start_matches(',') } else { item });
+        }
+        s.push_str(tail);
+        s
+    };
+    let crafted = [
+        fill("{\"roots\":[", ",0", "]}"),
+        fill("{\"revoked\":[", ",0", "]}"),
+        fill("{", ",\"a\":0", "}"),
+        fill("{\"adopted\":\"\",\"beacon\":{\"anchors\":[", ",0", "]}}"),
+        text.replace("\"revoked\":[]", &fill("\"revoked\":[", ",0", "]")),
+    ];
+    for c in &crafted {
+        std::fs::write(dirs.state(), c).unwrap();
+        let before = CUR.with(Cell::get);
+        PEAK.with(|p| p.set(before));
+        let r = State::load(&dirs.home(), &compiled);
+        peaks.push((PEAK.with(Cell::get) - before) as usize);
+        assert_eq!(r.err().map(|e| e.code), Some("state"));
+    }
     let peak = *peaks.iter().max().unwrap();
     println!("BEACON-A13 {}", serde_json::json!({"stateFileBytes": full.len(), "revokedKeys": rows.len(), "peakBytes": peaks, "term": beacon::STATE_PEAK}));
     assert!(peak <= beacon::STATE_PEAK, "the presence state peaked at {peak} bytes, above its A13 term {}", beacon::STATE_PEAK);
@@ -1333,6 +1362,16 @@ fn the_administrative_end_of_the_hold_verifies_in_full_and_never_goes_back() {
     st.save_beacon().unwrap();
     assert_eq!(st.end_hold(&fresh, now, 0, (r.0 - 1, [0xaa; 32])).unwrap_err().code, "replay");
     assert_eq!(st.end_hold(&fresh, now, 0, (r.0 + 500, r.1)).unwrap_err().code, "replay");
+    // A request recorded while the clock was ahead (then corrected) does not lock out later ones.
+    st.beacon_mut().set_held(true);
+    st.save_beacon().unwrap();
+    let ahead = (now + 7200, [0xa1; 32]);
+    assert_eq!(st.end_hold(&fresh, now, 0, ahead).unwrap(), (12, false));
+    st.beacon_mut().set_held(true);
+    st.save_beacon().unwrap();
+    assert_eq!(st.end_hold(&fresh, now, 0, (now - 999, [0xa2; 32])).unwrap(), (12, false), "a recorded time ahead of the clock is not trusted");
+    st.beacon_mut().set_held(true);
+    st.save_beacon().unwrap();
     // At the stored sequence: only the adopted document (verified again), never another one.
     let other12 = d.config(12, &SIGNERS, |b| set(b, "issuedAt", Json::Int(now - 2 * DAY)));
     assert_eq!(st.end_hold(&other12, now, 0, next()).unwrap_err().code, "sequence-old");
@@ -1400,6 +1439,7 @@ fn presence_import_ends_the_hold_through_the_running_node_once() {
     // The same request again (as if the node stopped before removing it): answered, nothing changes.
     let id = json::unhex_exact::<32>(printed["requestId"].as_str().unwrap()).unwrap();
     let mut st_req = admin::Request { created_at: pocold::node::now_s(), id, document: d.config(13, &SIGNERS, |_| {}) };
+    st_req.created_at += 1;
     let answered = |node: &mut Node, want: &str| {
         let by = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1413,8 +1453,12 @@ fn presence_import_ends_the_hold_through_the_running_node_once() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    admin::submit(&dirs.home(), &st_req).unwrap();
-    answered(&mut node, "already-processed");
+    // (Answered "ok" again from the state's record, with the recorded sequence and document hash.)
+    let again = admin::Request { document: doc.clone(), ..st_req.clone() };
+    admin::submit(&dirs.home(), &again).unwrap();
+    let v = answered(&mut node, "ok");
+    assert!(v["note"].as_str().is_some_and(|n| n.contains("already processed")), "{v}");
+    assert_eq!((v["sequence"].as_u64(), v["documentSha256"].as_str(), v["adopted"].as_bool()), (Some(12), Some(sha.as_str()), Some(false)), "{v}");
     // Expired (created eleven minutes ago).
     st_req.id = [0x31; 32];
     st_req.created_at = pocold::node::now_s() - admin::REQUEST_WINDOW - 60;
@@ -1432,4 +1476,34 @@ fn presence_import_ends_the_hold_through_the_running_node_once() {
     }
     let s = settle(&mut node);
     assert_eq!((s["held"].as_bool(), s["sequence"].as_u64()), (Some(false), Some(12)), "nothing else changed: {s}");
+}
+
+/// Review finding (early notices near the bound): a notice taken ahead of the walk must not use room that a
+/// configuration the walk has not reached may need, so near the epoch's bound early notices wait for the walk.
+#[test]
+fn early_notices_wait_for_the_walk_near_the_epochs_revocation_bound() {
+    let (spec, _) = spec();
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("early-bound");
+    let roots = d.roots(&ROOTS);
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
+    drop(State::load(&dirs.home(), &compiled).unwrap());
+    let n = store::EPOCH_REVOKED_MAX - store::MAX_LISTED_KEYS;
+    let rows: Vec<String> = (0..n as u64).map(|i| format!("{{\"epoch\":1,\"key\":\"{}\",\"listed\":true}}", hex(&junk_key(50_000 + i)))).collect();
+    let text = std::fs::read_to_string(dirs.state()).unwrap().replace("\"revoked\":[]", &format!("\"revoked\":[{}]", rows.join(",")));
+    std::fs::write(dirs.state(), text).unwrap();
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    let call = config::beacon_calldata(config::KIND_REVOCATION, &d.notice(1, &roots, d.listed()[0], &SIGNERS));
+    assert_eq!(st.accept_notice_early(beacon::address(), &call, d.now, 0).unwrap(), None, "near the bound it waits");
+    assert!(!st.revoked().contains_key(&d.listed()[0]));
+    assert!(matches!(st.accept_beacon(beacon::address(), &call, d.now, 0), Ok(config::BeaconVerdict::Revocation(_))), "the walk applies it");
+    // One below that point, it applies early.
+    let mut rows = rows;
+    rows.pop();
+    let text = std::fs::read_to_string(dirs.state()).unwrap();
+    let start = text.find("\"revoked\":[").unwrap();
+    let end = start + text[start..].find(']').unwrap() + 1;
+    std::fs::write(dirs.state(), format!("{}\"revoked\":[{}]{}", &text[..start], rows.join(","), &text[end..])).unwrap();
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    assert!(st.accept_notice_early(beacon::address(), &call, d.now, 0).unwrap().is_some());
 }

@@ -97,7 +97,7 @@ pub const BEACON_RESCAN_MAX: usize = 512;
 /// can always be written: 64 points of at most 106 bytes and 512 re-check entries of at most 120, one held
 /// configuration (hex, 2 + 2 × 65,536 characters), plus the other keys.
 pub const BEACON_RESERVE: usize = 196 << 10;
-const _: () = assert!(BEACON_ANCHORS_MAX * 106 + BEACON_RESCAN_MAX * 120 + 2 * json::MAX_DOCUMENT + 640 <= BEACON_RESERVE);
+const _: () = assert!(BEACON_ANCHORS_MAX * 106 + BEACON_RESCAN_MAX * 120 + 2 * json::MAX_DOCUMENT + 768 <= BEACON_RESERVE);
 
 /// Owner decision 2026-12-03 (administrative end of the hold): a configuration it imports must have been issued at
 /// most this long ago. This rule and the administrator's acknowledgement do not prove that the document is the
@@ -135,9 +135,12 @@ pub struct Beacon {
     /// While held: the highest-sequence beacon configuration that verified (signatures, sequence, non-expansion)
     /// but was not adopted; adopted (after a fresh verification) when the hold ends. Empty: none.
     pending: Vec<u8>,
-    /// The last administrative request processed: its creation time and id (each later one must be newer).
+    /// The last administrative request processed: its creation time and id (each later one must be newer), the
+    /// sequence it left and the document's SHA-256 (so it can be answered again after a restart).
     admin_at: u64,
     admin_id: [u8; 32],
+    admin_sequence: u64,
+    admin_sha256: [u8; 32],
 }
 
 impl Default for Beacon {
@@ -155,6 +158,8 @@ impl Default for Beacon {
             pending: Vec::new(),
             admin_at: 0,
             admin_id: [0; 32],
+            admin_sequence: 0,
+            admin_sha256: [0; 32],
         }
     }
 }
@@ -172,6 +177,10 @@ impl Beacon {
     /// The last administrative request processed: (creation time, id).
     pub fn admin(&self) -> (u64, [u8; 32]) {
         (self.admin_at, self.admin_id)
+    }
+    /// The outcome of the last administrative request processed: (sequence, document SHA-256).
+    pub fn admin_outcome(&self) -> (u64, [u8; 32]) {
+        (self.admin_sequence, self.admin_sha256)
     }
 
     /// Blocks to re-check, ascending: (height, hash, reasons).
@@ -330,7 +339,15 @@ impl Beacon {
             [
                 (
                     "admin".to_string(),
-                    Json::Obj([("at".to_string(), Json::Int(self.admin_at)), ("id".to_string(), Json::Str(hex(&self.admin_id)))].into()),
+                    Json::Obj(
+                        [
+                            ("at".to_string(), Json::Int(self.admin_at)),
+                            ("id".to_string(), Json::Str(hex(&self.admin_id))),
+                            ("sequence".to_string(), Json::Int(self.admin_sequence)),
+                            ("sha256".to_string(), Json::Str(hex(&self.admin_sha256))),
+                        ]
+                        .into(),
+                    ),
                 ),
                 ("anchors".to_string(), points(&self.anchors)),
                 ("floorReasons".to_string(), Json::Int(u64::from(self.floor_reasons))),
@@ -410,7 +427,7 @@ impl Beacon {
         let marks = v.get("rescanMark")?;
         let floor_reasons = v.get("floorReasons")?.int()?;
         let admin = v.get("admin")?;
-        if !admin.has_exactly(&["at", "id"]) {
+        if !admin.has_exactly(&["at", "id", "sequence", "sha256"]) {
             return None;
         }
         let b = Beacon {
@@ -431,6 +448,8 @@ impl Beacon {
             },
             admin_at: admin.get("at")?.int()?,
             admin_id: hex_of::<32>(admin.get("id")?)?,
+            admin_sequence: admin.get("sequence")?.int()?,
+            admin_sha256: hex_of::<32>(admin.get("sha256")?)?,
         };
         let top = b.cursor().map_or(0, |(h, _)| h);
         let below = b.rescan.last().is_none_or(|(h, _, _)| *h <= top) && b.rescan_floor <= top && (b.rescan_floor == 0) == (b.floor_reasons == 0);
@@ -657,7 +676,9 @@ impl State {
             drop(raw);
             // The merged revoked set is held to the writer's bound as it grows (the write would refuse it anyway), so
             // a recovery never holds more than one state file's worth of keys besides the write being read.
-            let room = s.revoked_room(MAX_STATE_BYTES + LOAD_SLACK);
+            // Plus the bytes the write's authority may free (a successor's adopted document can be smaller than this
+            // one's, review finding): the merged state's exact bound is checked once more when it is written.
+            let room = s.revoked_room(MAX_STATE_BYTES + LOAD_SLACK) + s.adopted.as_ref().map_or(0, |(d, _)| 2 * d.len()) + 1024;
             let (changed, unconfirmed) = s.absorb(&c, compiled, main_missing, room).map_err(name)?;
             dirty |= changed;
             if unconfirmed {
@@ -890,10 +911,24 @@ impl State {
     /// piece, without a second copy): exactly the canonical files the reference accepts, with the same code (`state`).
     fn decode(path: PathBuf, raw: &[u8]) -> Result<State, Refused> {
         let bad = |d: &str| Refused::with("state", d.to_string());
-        let members = split_object(raw).ok_or_else(|| bad("not a canonical object"))?;
+        // Everything is bounded before it is built (review: a crafted file must not exceed the A13 term either): at
+        // most the ten members, each a known key, each value within what a valid state can hold, and the revoked
+        // list read one element at a time. Whatever is refused here, the reference decoder refuses too.
+        let members = split_object(raw, STATE_KEYS.len()).ok_or_else(|| bad("not a canonical object"))?;
         let mut top = BTreeMap::new();
         let mut list = None;
         for (k, slice) in &members {
+            let cap = match *k {
+                "revoked" => usize::MAX,
+                "adopted" => 2 * json::MAX_DOCUMENT + 4,
+                "beacon" => BEACON_RESERVE,
+                "roots" => 1024,
+                k if STATE_KEYS.contains(&k) => 128,
+                _ => return Err(bad("schema or keys")),
+            };
+            if slice.len() > cap {
+                return Err(bad(k));
+            }
             if *k == "revoked" {
                 list = Some(*slice);
                 top.insert(k.to_string(), Json::Arr(Vec::new()));
@@ -905,8 +940,12 @@ impl State {
             return Err(bad("duplicate key"));
         }
         let v = Json::Obj(top);
-        let elems = list.and_then(split_array).ok_or_else(|| bad("revoked"))?;
-        let st = State::decode_fields(path, &v, Some(elems.into_iter().map(|e| json::parse(e).map_err(|d| Refused::with("state", d)))))?;
+        let elems = ArrayIter::new(list.ok_or_else(|| bad("schema or keys"))?).ok_or_else(|| bad("revoked"))?;
+        let st = State::decode_fields(
+            path,
+            &v,
+            Some(elems.map(|e| e.ok_or_else(|| bad("revoked")).and_then(|e| json::parse(e).map_err(|d| Refused::with("state", d))))),
+        )?;
         let mut cmp = Cmp { raw, at: 0, ok: true };
         if !st.write_to(&mut cmp) || !cmp.ok || cmp.at != raw.len() {
             return Err(bad("not the canonical form"));
@@ -1355,17 +1394,23 @@ impl State {
 
     /// A revocation notice from a canonical block the reader has not reached yet (owner decision 2026-12-03,
     /// tip-first notices during catch-up): verified in full under the current state like any beacon candidate, and
-    /// applied at once only when its key is listed now (or already revoked). Anything else returns None and waits for
-    /// the walk, in chain order: configurations (never adopted out of order), skipped or refused notices, and notices
-    /// for unlisted keys (a configuration the walk has not reached may list that key; applied now, it would take a
-    /// place of the unlisted bound that chain order would not give it).
+    /// applied at once only when its key is listed now (or already revoked) and the epoch's revoked keys are at least
+    /// [`MAX_LISTED_KEYS`] below their bound. Anything else returns None and waits for the walk, in chain order:
+    /// configurations (never adopted out of order), skipped or refused notices, notices for unlisted keys (a
+    /// configuration the walk has not reached may list that key; applied now, it would take a place of the unlisted
+    /// bound that chain order would not give it), and any notice near the epoch's bound (one taken early there could
+    /// leave a configuration the walk has not reached without room for its keys).
     pub fn accept_notice_early(&mut self, to: &[u8], calldata: &[u8], wall: u64, head: u64) -> Result<Option<Revocation>, Refused> {
         if !matches!(config::decode_beacon(to, calldata), Ok((config::KIND_REVOCATION, _))) {
             return Ok(None);
         }
         let listed = self.listed_keys();
+        // Away from the epoch's bound only (review finding): a revocation taken early must leave room for every key
+        // any configuration may list, so no configuration the walk has not reached yet can be refused for it.
+        let far = self.revoked_in_epoch() + 1 + MAX_LISTED_KEYS <= EPOCH_REVOKED_MAX;
         match beacon_verdict(to, calldata, &self.context(&listed, Channel::Beacon, wall, head)) {
-            Ok(BeaconVerdict::Revocation(r)) if r.listed || r.already_revoked => self.revoke(r).map(Some),
+            Ok(BeaconVerdict::Revocation(r)) if r.already_revoked => Ok(Some(r)),
+            Ok(BeaconVerdict::Revocation(r)) if r.listed && far => self.revoke(r).map(Some),
             _ => Ok(None),
         }
     }
@@ -1388,7 +1433,11 @@ impl State {
         if !self.beacon.held {
             return Err(Refused::with("not-held", "configurations are not held: nothing to end"));
         }
-        if request.0 <= self.beacon.admin_at || request.1 == self.beacon.admin_id {
+        // A recorded time more than a minute ahead of the clock (one that was ahead and was corrected) is not
+        // trusted, as for the sync time: the id and the caller's window of a few minutes still make each request
+        // count once (review finding: otherwise no request could pass until the clock caught up).
+        let floor = if self.beacon.admin_at > wall.saturating_add(60) { 0 } else { self.beacon.admin_at };
+        if request.0 <= floor || request.1 == self.beacon.admin_id {
             return Err(Refused::with("replay", "the request is not newer than the last one processed"));
         }
         let listed = self.listed_keys();
@@ -1425,6 +1474,8 @@ impl State {
         next.beacon.pending.clear();
         next.beacon.last_sync = next.beacon.last_sync.max(wall);
         (next.beacon.admin_at, next.beacon.admin_id) = request;
+        next.beacon.admin_sequence = a.config.sequence;
+        next.beacon.admin_sha256 = super::admin::document_sha256(doc);
         self.commit(next)?;
         Ok((a.config.sequence, !same))
     }
@@ -1777,8 +1828,8 @@ fn value_end(b: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-/// The members of a top-level object in canonical-form bytes: (key, value bytes), in order.
-fn split_object(b: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+/// The members of a top-level object in canonical-form bytes: (key, value bytes), in order; None beyond `max`.
+fn split_object(b: &[u8], max: usize) -> Option<Vec<(&str, &[u8])>> {
     if b.first() != Some(&b'{') || b.last() != Some(&b'}') {
         return None;
     }
@@ -1798,6 +1849,9 @@ fn split_object(b: &[u8]) -> Option<Vec<(&str, &[u8])>> {
         }
         let v = end + 2;
         let e = value_end(b, v)?;
+        if out.len() == max {
+            return None;
+        }
         out.push((key, &b[v..e]));
         match b.get(e)? {
             b',' => i = e + 1,
@@ -1807,23 +1861,46 @@ fn split_object(b: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     }
 }
 
-/// The elements of an array in canonical-form bytes.
-fn split_array(b: &[u8]) -> Option<Vec<&[u8]>> {
-    if b.first() != Some(&b'[') || b.last() != Some(&b']') {
-        return None;
+/// The elements of an array in canonical-form bytes, one at a time: `Some(bytes)`, or `None` once for a malformed
+/// array (after which nothing more). Nothing is collected.
+struct ArrayIter<'a> {
+    b: &'a [u8],
+    i: usize,
+    done: bool,
+}
+
+impl<'a> ArrayIter<'a> {
+    fn new(b: &'a [u8]) -> Option<ArrayIter<'a>> {
+        if b.first() != Some(&b'[') || b.last() != Some(&b']') || b.len() < 2 {
+            return None;
+        }
+        Some(ArrayIter { b, i: 1, done: b.len() == 2 })
     }
-    let mut out = Vec::new();
-    let mut i = 1;
-    if b.get(i) == Some(&b']') {
-        return (i + 1 == b.len()).then_some(out);
-    }
-    loop {
-        let e = value_end(b, i)?;
-        out.push(&b[i..e]);
-        match b.get(e)? {
-            b',' => i = e + 1,
-            b']' if e + 1 == b.len() => return Some(out),
-            _ => return None,
+}
+
+impl<'a> Iterator for ArrayIter<'a> {
+    type Item = Option<&'a [u8]>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let b = self.b;
+        let at = self.i;
+        let next = value_end(b, at).and_then(|e| match b.get(e)? {
+            b',' if e + 1 < b.len() - 1 => Some((e, false)),
+            b']' if e + 1 == b.len() => Some((e, true)),
+            _ => None,
+        });
+        match next {
+            Some((e, last)) => {
+                self.i = e + 1;
+                self.done = last;
+                Some(Some(&b[at..e]))
+            }
+            None => {
+                self.done = true;
+                Some(None)
+            }
         }
     }
 }
