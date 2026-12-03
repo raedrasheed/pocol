@@ -230,7 +230,9 @@ impl Beacon {
     /// A floor pass re-checked every block from the floor to the cursor: what still waits is in the list again, and
     /// `overflow` is the lowest height that did not fit it (0: none).
     pub fn floor_done(&mut self, overflow: u64) {
-        self.rescan_floor = overflow;
+        // Never above the cursor (the reader's invariant): a floor at the cursor re-checks at least as much.
+        let top = self.cursor().map_or(0, |(h, _)| h);
+        self.rescan_floor = overflow.min(top);
     }
 
     /// Every entry and the floor were re-checked under the state generation `mark`.

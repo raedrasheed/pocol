@@ -771,6 +771,11 @@ fn the_beacon_section_is_bounded_and_its_invariants_are_enforced() {
         b.note_rescan();
     }
     assert_eq!((b.rescan().len(), b.rescan_floor()), (store::BEACON_RESCAN_MAX, 513));
+    // A floor pass never leaves the floor above the cursor (the file would not load again).
+    let mut f = b.clone();
+    f.rewind_to(Some((520, [2; 32])));
+    f.floor_done(590);
+    assert_eq!(f.rescan_floor(), 520);
     b.set_last_sync(json::MAX_JSON_INT);
     // The largest section, in its canonical form, within the reserve (checked by the writer and the reader).
     let mut big = Beacon::default();

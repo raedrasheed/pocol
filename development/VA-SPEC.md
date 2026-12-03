@@ -1209,8 +1209,9 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
    - The pass and the walk take turns, so new blocks (and new notices) keep being processed during a pass.
    - Every read of the pass confirms that the walk's cursor is canonical at that moment. A list entry leaves the list,
      and a floor range is passed, only against such a cursor: when it is not canonical, the pass changes nothing and
-     the walk rewinds first. A rewind moves a running pass back with it. Nothing is dropped on a transient view of
-     the chain, and nothing is dropped for space.
+     the walk rewinds first. A rewind moves a running pass back with it, and the pass records afresh what does not fit
+     the list above the rewind point. The floor never goes above the cursor. Nothing is dropped on a transient view
+     of the chain, and nothing is dropped for space.
    - Cost: one read per entry, and the floor pass reads every block from the floor to the cursor.
      **Residual:** anyone can fill the list with self-signed junk (one beacon transaction in each of 512 blocks).
      After that, every generation change (adoptions, rotations and releases: a few a year) reads the chain again from
@@ -1230,6 +1231,9 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
      - One of another root epoch or root set is dropped when the state loads.
    - When the hold ends, the kept configuration is verified again and adopted, or refused. If the adoption fails
      locally (the state cannot be written), it stays held and is retried.
+   - **Residual:** a kept configuration refused at release for a reason other than a local failure (for example the
+     epoch's revoked-key room, or the file bound, used up by notices during the hold) is not kept for later. The
+     HTTPS or check-in round that ended the hold carries the current configuration anyway.
    - Notices always apply at once.
    - Until B6, nothing calls `round_succeeded`, so beacon configurations stay held on every node.
 6. **The start height** (`Settings::start_height`, at least 1). Release rule (`KEYS.md`):

@@ -22,7 +22,9 @@
 //! - **Nothing skipped is lost.** A candidate that may verify after a change of the state (signed by other roots, of
 //!   a newer root epoch, a notice refused while the unlisted bound was full or at the file bound) puts its block on
 //!   a bounded re-check list in the state file, with a floor height beyond it. Whenever the state's generation changes
-//!   (roots, epoch, sequence, compiled default), those blocks are verified again before the walk goes on.
+//!   (roots, epoch, sequence, compiled default), those blocks (the list, then the floor's range up to the cursor) are
+//!   verified again. The pass and the walk take turns, and every read of the pass is anchored on the walk's cursor
+//!   being canonical, so nothing is passed on a transient view of the chain.
 //! - **Held configurations** (VA-SPEC §8.18 item 6): after an offline period longer than the baseline's
 //!   `configFetchSec` (or with no sync on record), beacon configurations wait until a successful HTTPS or check-in
 //!   round ([`Link::round_succeeded`], called by B6); notices always apply at once. A held configuration is verified
@@ -748,6 +750,10 @@ impl Worker {
             (Some((h, _)), Some(p)) => {
                 p.next = p.next.min(h + 1);
                 p.floor_at = p.floor_at.map(|a| a.min(h + 1));
+                // Every block above h is read again by the pass: what does not fit the list is recorded afresh.
+                if p.overflow > h {
+                    p.overflow = 0;
+                }
             }
             _ => {}
         }
@@ -823,7 +829,7 @@ impl Worker {
                                 Ok(true) => {
                                     if !self.st.beacon_mut().note_rescan_at(b.height, b.hash) {
                                         if let Some(p) = &mut self.pass {
-                                            if p.overflow == 0 {
+                                            if p.overflow == 0 || b.height < p.overflow {
                                                 p.overflow = b.height;
                                             }
                                         }
