@@ -259,15 +259,22 @@ impl Branch {
     /// A block as recent as the signed proposer's window allows (parent + 1 ..= parent + d_att): a few seconds old
     /// when the branch is current, so the head is a fresh anchor.
     fn extend(&mut self, txs: Vec<Vec<u8>>) -> Block {
+        self.extend_by(txs, &[MINER])
+    }
+    /// `extend`, proposed by whichever of `labels` is drawn.
+    fn extend_by(&mut self, txs: Vec<Vec<u8>>, labels: &[&str]) -> Block {
         use pocold::types::*;
         while self.ts + 2 > now() {
             std::thread::sleep(Duration::from_millis(100));
         }
         self.ts = (self.ts + 90).min(now() - 1);
         let p = self.chain.full_entry(&self.chain.head).unwrap();
-        let key = devnet::miner_identity(MINER).key;
         let body = Body { txs, evidence: vec![] };
-        let (mut h, _, ctx) = self.chain.build_signed(&p, &key, self.ts, body.clone(), vec![]).unwrap();
+        let (key, (mut h, _, ctx)) = labels
+            .iter()
+            .map(|l| devnet::miner_identity(l).key)
+            .find_map(|k| self.chain.build_signed(&p, &k, self.ts, body.clone(), vec![]).ok().map(|r| (k, r)))
+            .expect("a drawn proposer");
         let tid = template_id(&h.ut_raw);
         let (lo, hi) = pocold::chain::assignment_range(&ctx, key.address()).unwrap();
         for nonce in lo..=hi.min(lo.saturating_add(1_000_000)) {
@@ -1285,4 +1292,37 @@ fn records_are_rate_limited_late_presences_fail_and_unanswered_challenges_cost_t
     let mut s = dial(w.port, from(9, 0));
     hello(&mut s, w.x, vec![]);
     assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
+}
+
+/// The consensus thread's hook on a larger registry (256 members, the devnet profile's largest M_max): its cost per new head, measured (reported), with
+/// every member eligible.
+#[test]
+fn the_head_hook_stays_cheap_on_a_large_registry() {
+    let _g = serial();
+    let labels: Vec<String> = (0..255).map(|i| format!("m{i}")).collect();
+    let refs: Vec<&str> = std::iter::once(MINER).chain(labels.iter().map(|s| s.as_str())).collect();
+    members_sweep::oracle();
+    let mut c = DevnetConfig::new(CHAIN, now() - 60, &refs);
+    c.m_max = 256;
+    c.nonce_mode = 1;
+    c.hash_rate = 16;
+    c.c = 8;
+    c.d_att = 91;
+    c.r_max = 1;
+    let spec = spec_of(&c);
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("hook");
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, d.roots(), Some(&d.config(11))).unwrap();
+    let tune = Tune { allow_local: true, ..Default::default() };
+    let mut n = open_node(&c, &dirs, &compiled, Some(settings(free_port(), &d, &dirs, &c, spec.genesis_hash(), tune)), None);
+    let mut br = Branch::new(&c);
+    for _ in 0..3 {
+        let b = br.extend_by(vec![], &refs);
+        n.import(b, None).unwrap();
+    }
+    let s = obs_status(&n);
+    let eligible = s["head"]["eligibleRecords"].as_u64().unwrap();
+    eprintln!("B5 HOOK: {eligible} eligible of 256 members; hook calls {} mean {} us max {} us", s["hook"]["calls"], s["hook"]["microsMean"], s["hook"]["microsMax"]);
+    assert_eq!(eligible, 256, "{s}");
+    assert!(s["hook"]["microsMax"].as_u64().unwrap() < 50_000, "{s}");
 }
