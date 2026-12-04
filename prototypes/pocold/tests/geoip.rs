@@ -269,6 +269,29 @@ fn the_release_rules_of_revision_5_hold_at_their_month_edges() {
     assert_eq!(db.check_release(Some("2026-11"), nov1), Ok(()));
     assert_eq!(db.check_release(Some("2026-12"), dec31), Err("db-below-min"));
     assert_eq!(db.check_release(Some("2026-1"), nov1), Err("db-format"));
+    assert_eq!(db.check_release(Some("2019-12"), nov1), Err("db-format"), "the aggregator's years: 2020 to 2099");
+    // A database the builder accepts (20YY) but the aggregator would not (before 2020): db-format, never accepted.
+    let v = vectors();
+    let mut raw = unhex(v["databases"][0]["database"].as_str().unwrap());
+    raw[12..20].copy_from_slice(b"2019-12\0");
+    let old = Database::from_bytes(raw).unwrap();
+    assert_eq!(old.check_release(None, 1_575_158_400), Err("db-format"), "2019-12-01: a 2019 release is never attested");
+}
+
+/// Only a regular file is opened, and no more than its checked size is read (review): a device or a directory is
+/// refused before anything is read.
+#[test]
+fn only_regular_files_are_opened_and_never_read_past_their_checked_size() {
+    let tmp = Tmp::new("special");
+    assert_eq!(Database::open(&tmp.0).unwrap_err().code, "io", "a directory");
+    #[cfg(unix)]
+    {
+        let before = CUR.with(Cell::get);
+        PEAK.with(|p| p.set(before));
+        let e = Database::open(std::path::Path::new("/dev/zero")).unwrap_err();
+        assert_eq!((e.code, e.detail.contains("not a regular file")), ("io", true), "{e}");
+        assert!(PEAK.with(Cell::get) - before < 64 << 10, "nothing read from a device");
+    }
 }
 
 /// Nothing in the reader's output carries an address: its `Debug` form is the release and the counts.

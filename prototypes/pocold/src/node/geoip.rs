@@ -78,15 +78,28 @@ impl Database {
     /// Opens and validates the database at `path`. Codes: `io` (cannot be read), `size` (too large, too short, or not
     /// the size its counts give), `magic`, `version` (another format version, flags or reserved bytes), `release`,
     /// `digest` (the records do not match the header's SHA-256), `record` (order, bounds or country code).
+    /// Only a regular file is opened (a device, a FIFO or a directory is refused, `io`, before it is opened or read),
+    /// and no more than the size it had when checked is read: the buffer never grows past that size (review).
     pub fn open(path: &Path) -> Result<Database, Refused> {
         let name = path.display();
-        let file = std::fs::File::open(path).map_err(|e| refused("io", format!("{name}: {e}")))?;
-        let len = file.metadata().map_err(|e| refused("io", format!("{name}: {e}")))?.len();
-        if len > MAX_BYTES {
-            return Err(refused("size", format!("{name}: {len} bytes, above the {MAX_BYTES}-byte bound")));
-        }
+        let io = |e: std::io::Error| refused("io", format!("{name}: {e}"));
+        let regular = |m: &std::fs::Metadata| {
+            if !m.is_file() {
+                return Err(refused("io", format!("{name}: not a regular file")));
+            }
+            if m.len() > MAX_BYTES {
+                return Err(refused("size", format!("{name}: {} bytes, above the {MAX_BYTES}-byte bound", m.len())));
+            }
+            Ok(m.len())
+        };
+        regular(&std::fs::metadata(path).map_err(io)?)?;
+        let file = std::fs::File::open(path).map_err(io)?;
+        let len = regular(&file.metadata().map_err(io)?)?;
         let mut raw = Vec::with_capacity(len as usize);
-        file.take(MAX_BYTES + 1).read_to_end(&mut raw).map_err(|e| refused("io", format!("{name}: {e}")))?;
+        file.take(len).read_to_end(&mut raw).map_err(io)?;
+        if raw.len() as u64 != len {
+            return Err(refused("size", format!("{name}: changed while it was read")));
+        }
         Database::from_bytes(raw).map_err(|e| refused(e.code, format!("{name}: {}", e.detail)))
     }
 
@@ -207,9 +220,10 @@ impl Database {
 
     /// Revision 5 §2.6 for an observer at Unix time `now`: the release is at least `min_release` (`geoip.minRelease`,
     /// when the adopted configuration sets one), at most two calendar months older than the current UTC month, and
-    /// not later than it. Codes as the aggregator's (VA-SPEC §8.12): `db-below-min`, `db-too-old`, `db-future`, and
-    /// `db-format` for a `min_release` that is not `YYYY-MM`.
+    /// not later than it. Codes and month rule as the aggregator's (VA-SPEC §8.12, `config::month_index`: years 2020
+    /// to 2099): `db-format` for a release or `min_release` outside it, `db-below-min`, `db-too-old`, `db-future`.
     pub fn check_release(&self, min_release: Option<&str>, now: u64) -> Result<(), &'static str> {
+        use super::presence::config::month_index;
         let ours = month_index(&self.release).ok_or("db-format")?;
         if let Some(min) = min_release {
             if ours < month_index(min).ok_or("db-format")? {
@@ -252,12 +266,13 @@ fn release_of(field: &[u8]) -> Option<String> {
         return None;
     }
     let text = std::str::from_utf8(&field[..7]).ok()?;
-    month_index(text)?;
+    header_month(text)?;
     Some(text.to_string())
 }
 
-/// `YYYY-MM` (20YY, 01-12) as a count of months, else None.
-pub fn month_index(text: &str) -> Option<u64> {
+/// `YYYY-MM` (20YY, 01-12) as a count of months, else None: the Python builder's release grammar, for the header
+/// only (the release rules use the aggregator's, `config::month_index`).
+fn header_month(text: &str) -> Option<u64> {
     let b = text.as_bytes();
     if b.len() != 7 || &b[..2] != b"20" || b[4] != b'-' || !b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit()) {
         return None;
@@ -267,7 +282,7 @@ pub fn month_index(text: &str) -> Option<u64> {
     (1..=12).contains(&month).then_some(year * 12 + month - 1)
 }
 
-/// The month count of the UTC month holding Unix time `t` (the civil calendar, as `month_index`).
+/// The month count of the UTC month holding Unix time `t` (the civil calendar, as `config::month_index`).
 pub fn utc_month_index(t: u64) -> u64 {
     // Howard Hinnant's days-to-civil, for days since 1970-01-01.
     let z = (t / 86_400) as i64 + 719_468;
@@ -336,9 +351,10 @@ mod tests {
 
     #[test]
     fn months_follow_the_utc_calendar() {
-        assert_eq!(month_index("2026-12"), Some(2026 * 12 + 11));
+        assert_eq!(header_month("2026-12"), Some(2026 * 12 + 11));
+        assert_eq!(header_month("2019-12"), Some(2019 * 12 + 11), "the builder's grammar: 20YY");
         for bad in ["2026-13", "2026-00", "1999-12", "2100-01", "2026-1", "2026_11", "２026-11", "2026-11\0"] {
-            assert_eq!(month_index(bad), None, "{bad:?}");
+            assert_eq!(header_month(bad), None, "{bad:?}");
         }
         // 2026-12-04T00:00:00Z, 2024-02-29T23:59:59Z, 2000-03-01T00:00:00Z, 1970-01-01.
         assert_eq!(utc_month_index(1_796_342_400), 2026 * 12 + 11);

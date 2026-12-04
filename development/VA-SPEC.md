@@ -1396,9 +1396,10 @@ reader itself (CI checks it byte for byte).
    - Then IPv4 records (u32 first, u32 last, 2-letter country; 10 bytes each) and IPv6 records (16 + 16 + 2 bytes).
    - All integers are big-endian.
 2. **Validation when opened.** A lookup never meets a record that was not checked. Codes:
-   - `io`: the file cannot be read.
-   - `size`: the file is above `MAX_BYTES` (64 MiB, checked before reading), shorter than the header, or not exactly
-     the size its counts give.
+   - `io`: the file cannot be read, or is not a regular file (a device, a FIFO or a directory is refused before it is
+     opened or read).
+   - `size`: the file is above `MAX_BYTES` (64 MiB, checked before reading), shorter than the header, changed while
+     it was read (no more than its checked size is ever read), or not exactly the size its counts give.
    - `magic`.
    - `version`: another version, flags or reserved bytes.
    - `release`.
@@ -1445,7 +1446,9 @@ reader itself (CI checks it byte for byte).
    - at most two calendar months older than the current UTC month (`db-too-old`);
    - not later than the current UTC month (`db-future`).
 
-   These are the aggregator's codes of §8.12. A `minRelease` that is not `YYYY-MM` gives `db-format`.
+   These are the aggregator's codes of §8.12, with its month rule (years 2020 to 2099, `config::month_index`). A
+   release or a `minRelease` outside that rule gives `db-format`: a database of 2000 to 2019, which the Python
+   builder's grammar allows, opens but is never attested.
 7. **Adversarial inputs.** 30,000 random mutations of the vectors' databases were tested: bytes changed, inserted or
    removed, files cut or extended, header fields rewritten, half of them with the records digest recomputed so that
    the record checks are reached. The reader never panics, and whatever it accepts answers every lookup as a linear

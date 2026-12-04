@@ -15,6 +15,7 @@
 /prototypes/pocol-extension/** text=auto eol=lf
 # The presence golden vectors are regenerated and compared byte for byte (VA-SPEC §8.16): LF on every checkout.
 /prototypes/pocold/tests/data/presence-vectors.json -text
+/prototypes/pocold/tests/data/geoip-vectors.json -text
 # The approved Stage 4 architecture documents are kept byte for byte with their SHA256SUMS.txt (VA-SPEC §8): never
 # convert their line endings on checkout.
 /development/decisions/STAGE4-*.md -text
