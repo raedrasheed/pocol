@@ -72,15 +72,15 @@ pub const GROUP_BURST: u64 = 16;
 /// Source groups tracked at once; beyond, new groups share one overflow entry under the same limits.
 pub const GROUPS_MAX: usize = 8192;
 /// Answered sNonces remembered until their Challenge's notAfter (at most CHALLENGE_LIFETIME plus the anchor's clock
-/// tolerance ahead): the challenge budget bounds them to this, plus the Presences of Challenges already out.
-pub const SNONCES_MAX: usize = (CHALLENGE_BURST + CHALLENGE_RATE * (wire::CHALLENGE_LIFETIME + wire::CLOCK_TOLERANCE)) as usize + PLACES;
-/// Tokens a group's bucket loses for a Challenge left unanswered or answered with an invalid Presence (review: an
-/// attacker without a valid record must not keep the global budget at the price of a Hello).
+/// tolerance ahead, plus the whole-second pruning lag): the challenge budget bounds them to this. A full table answers
+/// retry (never forgets one early).
+pub const SNONCES_MAX: usize = (CHALLENGE_BURST + CHALLENGE_RATE * (wire::CHALLENGE_LIFETIME + wire::CLOCK_TOLERANCE + 4)) as usize;
+/// Tokens a group's bucket loses for a Presence that is provably not the miner's (a bad signature, another record, a
+/// replayed sNonce, another record's ticket).
 pub const FAIL_PENALTY: f64 = 3.0;
-/// Places of a group whose bucket is below zero (one that keeps failing cannot hold PER_GROUP places idle).
-pub const PENALIZED_PLACES: usize = 2;
-/// Configuration fetches one group may be served at once (of CONFIG_SERVING_MAX).
-pub const CONFIG_PER_GROUP: usize = 2;
+/// Configuration fetches one group may be served at once (of CONFIG_SERVING_MAX): a quarter, so one group cannot
+/// hold them all, and a carrier-grade NAT still gets several.
+pub const CONFIG_PER_GROUP: usize = 4;
 /// Seconds before an accepted record is attested again (a miner checks in once per intervalSec, at least 60 s).
 pub const RECORD_GAP: u64 = 60;
 /// Connections accepted per turn of the loop, and the pause after an accept error (no descriptor left, …).
@@ -116,7 +116,7 @@ pub const ATTESTATION_BYTES: usize = 512;
 /// A13: one source group's entry, one remembered ticket id, one remembered sNonce, one anchor (map and ring); each
 /// table entry at twice its slot (a hash map's capacity runs up to twice its length, and both copies live while it
 /// grows).
-pub const GROUP_BYTES: usize = 160;
+pub const GROUP_BYTES: usize = 256;
 pub const TICKET_ID_BYTES: usize = 96;
 pub const SNONCE_BYTES: usize = 192;
 pub const ANCHOR_BYTES: usize = 160;
@@ -759,10 +759,12 @@ impl Link {
                 Err(e) => *lock(&shared.state) = json!({"state":"failed","code":"bind","detail":e.to_string()}),
                 Ok(l) => {
                     let local = l.local_addr().ok();
+                    // Set before the thread starts, so a failure it reports (randomness, the listener) is never
+                    // overwritten.
+                    *lock(&shared.state) = json!({"state":"listening","listen":local.map(|a|a.to_string())});
                     match crate::threads::spawn("observer", STACK, move || listen::run(sh, l)) {
                         Ok(h) => {
                             link.threads.push(h);
-                            *lock(&shared.state) = json!({"state":"listening","listen":local.map(|a|a.to_string())});
                         }
                         Err(e) => *lock(&shared.state) = json!({"state":"failed","code":"thread","detail":e.to_string()}),
                     }
@@ -931,28 +933,67 @@ fn ident(m: &std::fs::Metadata) -> [i128; 5] {
     [0, 0, m.len() as i128, 0, 0]
 }
 
-/// Every directory on the way to the database must be trusted too, else its owner could swap the file: each
-/// ancestor of the resolved path (symlinks followed) and of the given path's parent. A directory writable by others
-/// passes only with the sticky bit and a trusted owner (as `/tmp`: others cannot rename or remove what they do not
-/// own).
+/// Every directory on the way to the database must be trusted too, else its owner could swap the file, and so must
+/// every symlink on the way (its owner could repoint it): the literal path is walked component by component from the
+/// root; a directory must be trusted (or sticky with a trusted owner, as `/tmp`: others cannot rename or remove what
+/// they do not own); a symlink must be owned by a trusted user, and its target is walked the same way (at most 16
+/// links). The opened descriptor is checked again at the open.
 fn trusted_dirs(path: &Path) -> Result<(), String> {
-    let parent = |p: &Path| p.parent().map(|d| if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() });
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for start in [parent(path), std::fs::canonicalize(path).ok().as_deref().and_then(parent)].into_iter().flatten() {
-        let start = std::fs::canonicalize(&start).unwrap_or(start);
-        dirs.extend(start.ancestors().map(Path::to_path_buf));
-    }
-    dirs.sort();
-    dirs.dedup();
-    for d in dirs {
-        let m = std::fs::metadata(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        if let Err(e) = trusted(&m) {
-            if !sticky_and_owned(&m) {
-                return Err(format!("directory {}: {e}", d.display()));
+    let mut links = 0;
+    walk_trusted(path, &mut links)
+}
+
+fn walk_trusted(path: &Path, links: &mut usize) -> Result<(), String> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(|e| e.to_string())?.join(path) };
+    let mut cur = PathBuf::new();
+    let comps: Vec<_> = abs.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        match c {
+            std::path::Component::ParentDir => {
+                cur.pop();
+                continue;
+            }
+            std::path::Component::CurDir => continue,
+            _ => cur.push(c.as_os_str()),
+        }
+        let last = i + 1 == comps.len();
+        let m = std::fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        if m.file_type().is_symlink() {
+            *links += 1;
+            if *links > 16 {
+                return Err(format!("{}: too many symlinks", abs.display()));
+            }
+            // A symlink's own mode bits mean nothing (Linux: always 0777); its owner decides where it points.
+            if !owner_trusted(&m) {
+                return Err(format!("symlink {}: owned by another user", cur.display()));
+            }
+            let target = std::fs::read_link(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+            let base = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+            let next = if target.is_absolute() { target } else { base.join(target) };
+            walk_trusted(&next, links)?;
+            cur = std::fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        } else if !last || m.is_dir() {
+            if let Err(e) = trusted(&m) {
+                if !sticky_and_owned(&m) {
+                    return Err(format!("directory {}: {e}", cur.display()));
+                }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn owner_trusted(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    m.uid() == 0 || m.uid() == euid
+}
+
+#[cfg(not(unix))]
+fn owner_trusted(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -1056,10 +1097,16 @@ impl Shared {
     pub(crate) fn room(&self) -> bool {
         self.pending_len.load(Ordering::SeqCst) + self.inbox_len.load(Ordering::SeqCst) < self.s.tune.pending_max
     }
-    pub(crate) fn push(&self, a: Attestation) {
+    /// Queues an attestation if the waiting ones (pending and inbox) are below the bound, checked under the inbox
+    /// lock (pocol_presence updates the pending count under the same lock when it drains the inbox).
+    pub(crate) fn push(&self, a: Attestation) -> bool {
         let mut q = lock(&self.inbox);
+        if self.pending_len.load(Ordering::SeqCst) + q.len() >= self.s.tune.pending_max {
+            return false;
+        }
         q.push_back(a);
         self.inbox_len.store(q.len(), Ordering::SeqCst);
+        true
     }
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
         lock(&self.snap).clone()
@@ -1082,9 +1129,9 @@ impl Shared {
 /// before they are served), with their Config frames and the adopted configuration's, encoded once and shared by
 /// every fetch.
 pub(crate) struct NoticeCache {
-    /// The archive generation and the view they were validated under (the view itself is kept, so a new view is never
-    /// mistaken for it).
-    key: Option<(u64, Arc<View>)>,
+    /// The archive generation and the view they were validated under (a weak reference: its address cannot be reused
+    /// while held, and no superseded view is kept alive).
+    key: Option<(u64, std::sync::Weak<View>)>,
     /// The notices' Config frames (kind 2), newest first.
     pub(crate) frames: Vec<Arc<Vec<u8>>>,
     /// The adopted configuration's sequence and Config frame (kind 1).
@@ -1097,7 +1144,7 @@ impl NoticeCache {
     }
     pub(crate) fn refresh(&mut self, sh: &Shared, v: &Arc<View>) {
         let (generation, docs) = sh.archive.snapshot();
-        if self.key.as_ref().is_some_and(|(g, k)| *g == generation && Arc::ptr_eq(k, v)) {
+        if self.key.as_ref().is_some_and(|(g, k)| *g == generation && std::ptr::eq(k.as_ptr(), Arc::as_ptr(v))) {
             return;
         }
         let frame = |kind: u64, d: &[u8]| Arc::new(wire::encode(&wire::Msg::Config { kind, document: d.to_vec() }));
@@ -1106,7 +1153,7 @@ impl NoticeCache {
             (Some(doc), Some(c)) => Some((c.sequence, frame(1, doc))),
             _ => None,
         };
-        self.key = Some((generation, v.clone()));
+        self.key = Some((generation, Arc::downgrade(v)));
     }
 }
 
@@ -1172,9 +1219,10 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     {
         let mut q = lock(&sh.inbox);
         b.pending.extend(q.drain(..));
-        // Counted at once, so the listener's room() sees them while this call signs and writes.
+        // Counted under the inbox lock, so the listener's push sees them while this call signs and writes.
         sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
         sh.inbox_len.store(0, Ordering::SeqCst);
+        q.shrink_to(wire::BATCH_MAX_ITEMS);
     }
     // The acknowledgement: never above what this start handed out; idempotent at or below what was acknowledged or
     // superseded.
@@ -1222,17 +1270,19 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     }
     // An outstanding batch about to be stale at the aggregator (or dated ahead after a clock step) is re-signed
     // under a new batchSeq (§8.12).
+    // The old batch is kept aside until the new one is persisted: if that fails, it stays outstanding.
+    let mut replaced: Option<((Batch, Vec<u8>), usize)> = None;
     if let Some(created) = b.outstanding.as_ref().map(|(x, _)| x.created_at) {
         if created + fresh_sec <= now + RESIGN_MARGIN || created > now + 60 {
-            if let Some((old, _)) = b.outstanding.take() {
-                for a in old.attestations.into_iter().rev() {
+            if let Some(old) = b.outstanding.take() {
+                let mut back = 0;
+                for a in old.0.attestations.iter().rev() {
                     if a.observed_at + fresh_sec > now + 60 {
-                        b.pending.push_front(a);
-                    } else {
-                        b.dropped_stale += 1;
+                        b.pending.push_front(a.clone());
+                        back += 1;
                     }
                 }
-                b.resigned += 1;
+                replaced = Some((old, back));
             }
         }
     }
@@ -1254,28 +1304,34 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
             raw = batch.encode();
         }
         // Persisted before it is handed out: a crash after this point never reuses the sequence. A write whose
-        // durability is unconfirmed (a failed directory sync) hands nothing out, but its sequence is never used again
-        // in this run.
-        match b.persist(seq, Some(&raw)) {
-            Ok(None) => {}
-            r => {
-                if matches!(r, Ok(Some(_))) {
-                    b.last_seq = seq;
-                }
-                for a in batch.attestations.into_iter().rev() {
-                    b.pending.push_front(a);
-                }
-                sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
-                return Err((-32000, match r {
-                    Err(e) => e,
-                    Ok(note) => format!("{FILE_BATCHES}: durability unconfirmed ({}); retry", note.unwrap_or_default()),
-                }));
+        // durability is unconfirmed (renamed into place, a directory sync failed) is the state (write_atomic's
+        // contract) and is reported in status (`writeError`); a failed write hands nothing out, and an outstanding
+        // batch being re-signed stays outstanding.
+        if let Err(e) = b.persist(seq, Some(&raw)) {
+            for a in batch.attestations.into_iter().rev() {
+                b.pending.push_front(a);
             }
+            if let Some((old, back)) = replaced.take() {
+                let n = back.min(b.pending.len());
+                b.pending.drain(..n);
+                b.outstanding = Some(old);
+            }
+            sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+            return Err((-32000, e));
+        }
+        if let Some((old, back)) = replaced.take() {
+            b.dropped_stale += (old.0.attestations.len() - back) as u64;
+            b.resigned += 1;
         }
         b.last_seq = seq;
         b.last_created = now;
         b.created += 1;
         b.outstanding = Some((batch, raw));
+    }
+    if let Some((old, back)) = replaced.take() {
+        // No new batch was made (nothing to re-sign and no heartbeat due): the stale one is dropped.
+        b.dropped_stale += (old.0.attestations.len() - back) as u64;
+        b.resigned += 1;
     }
     let out = b.outstanding.as_ref().map(|(x, raw)| (x.batch_seq, x.created_at, x.attestations.len(), hex(raw)));
     if let Some((seq, ..)) = out {
@@ -1354,6 +1410,7 @@ fn verify(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
             // batch's entry inside its window now, and each record's eligibility at the node's head.
             "entryActive": c.observers.iter().find(|o| o.id == b.observer_id).is_some_and(|e| may_attest(c, e, now)),
             "headHeight": snap.height,
+            "eligibleTruncated": snap.truncated,
             "attestations": b.attestations.iter().zip(verdicts).map(|(a, v)| json!({
                 "verdict": v,
                 "accepted": v == "located" || v == "not-locatable",

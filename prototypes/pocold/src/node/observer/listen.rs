@@ -1,15 +1,17 @@
 //! The check-in listener (Unix): one `poll` loop over non-blocking sockets (VA-SPEC §8.10, §8.11; B5).
 //!
-//! Admission, in order: a place (at most `Tune::places`), a place of the source group (at most `Tune::per_group`, or
-//! PENALIZED_PLACES while the group's bucket is below zero; groups are IPv4 /16 and IPv6 /32, kept only as an 8-byte
-//! keyed hash under a key replaced every hour), a Hello within PRE_TICKET, and a challenge from the budget: the global
-//! bucket (CHALLENGE_RATE, CHALLENGE_BURST) of which TICKET_SHARE_PCT is reserved for ticket holders, and the group's
-//! own bucket (GROUP_RATE, GROUP_BURST; a ticket holder draws on a second bucket of the group of the same size, so
-//! tickets cannot lift one group above its rate). Failures are charged to the source group, never to a record: a
-//! refused Hello one token, a late Hello one, a Challenge left unanswered or answered with an invalid Presence
-//! FAIL_PENALTY, so a group that keeps failing runs dry and is held to PENALIZED_PLACES. An accepted record is not
-//! attested again within `Tune::record_gap`. The peer's address lives only in the connection (for the group hash and
-//! `locate`) and is dropped with it: it is never logged, stored or answered.
+//! Admission, in order: a place (at most `Tune::places`), a place of the source group (at most `Tune::per_group`;
+//! groups are IPv4 /16 and IPv6 /32, kept only as an 8-byte keyed hash under a key replaced every hour), a Hello within
+//! PRE_TICKET, and a challenge from the budget: the global bucket (CHALLENGE_RATE, CHALLENGE_BURST) of which
+//! TICKET_SHARE_PCT is reserved for ticket holders, and a bucket of the source group (GROUP_RATE, GROUP_BURST): one
+//! for its Hellos without a ticket and one for its ticket holders, so a group gets at most GROUP_RATE challenges a
+//! second of each kind. A refused Hello costs nothing (an honest group above its rate is still served at its rate).
+//! Failures are charged to the source group, never to a record: a late Hello or a bad frame one token, a Presence that
+//! is provably not the miner's (a bad signature, another record, a replay, another record's ticket) FAIL_PENALTY. A
+//! connection closed after its Challenge costs nothing more (an honest miner closes silently when its own checks of
+//! the Challenge fail, §8.11). An accepted record is not attested again within `Tune::record_gap` (monotonic clock).
+//! The peer's address lives only in the connection (for the group hash and `locate`) and is dropped with it: it is
+//! never logged, stored or answered.
 use super::wire::{self, Challenge, Msg};
 use super::*;
 use std::io::{Read, Write};
@@ -161,9 +163,10 @@ impl Tickets {
         let (a, b) = wire::ticket_macs(&self.secret, s.chain_id, &s.genesis_hash, &s.id, record, &id, expiry);
         [&id[..], &expiry.to_be_bytes(), &a, &b].concat()
     }
-    /// macA, the expiry and a fresh id: Some((id, expiry, macB)) and the id is consumed; None otherwise (the holder
-    /// is then admitted as one without a ticket). A full id table honours no new ticket rather than forget one.
-    fn check(&mut self, sh: &Shared, t: &[u8], now: u64) -> Option<([u8; 16], u64, [u8; 16])> {
+    /// macA, the expiry and a fresh id: Some((id, expiry, macB)); None otherwise (the holder is then admitted as one
+    /// without a ticket). A full id table honours no new ticket rather than forget one. The id is consumed by
+    /// `consume` once its Challenge is granted (a holder refused for budget keeps its ticket).
+    fn check(&self, sh: &Shared, t: &[u8], now: u64) -> Option<([u8; 16], u64, [u8; 16])> {
         let s = sh.settings();
         let (id, expiry, mac_a, mac_b) = wire::ticket_parts(t)?;
         if expiry <= now || expiry > now + TICKET_LIFETIME || self.consumed.contains_key(&id) {
@@ -177,8 +180,10 @@ impl Tickets {
         if self.consumed.len() >= self.cap {
             return None;
         }
-        self.consumed.insert(id, expiry);
         Some((id, expiry, mac_b))
+    }
+    fn consume(&mut self, id: [u8; 16], expiry: u64) {
+        self.consumed.insert(id, expiry);
     }
 }
 
@@ -191,12 +196,13 @@ struct Loop {
     tickets: Tickets,
     /// Answered sNonces until their Challenge's notAfter.
     used: HashMap<[u8; 32], u64>,
-    /// Records attested within `Tune::record_gap` (only eligible records enter, so the eligible set bounds it).
-    records: HashMap<[u8; 20], u64>,
+    /// Records attested within `Tune::record_gap`, on the monotonic clock (only eligible records enter, so the
+    /// eligible set bounds it).
+    records: HashMap<[u8; 20], Instant>,
     notices: NoticeCache,
     config_serving: usize,
-    /// The view last seen (kept, so a new one is never mistaken for it).
-    view_seen: Option<Arc<View>>,
+    /// The view last seen (a weak reference: its address cannot be reused while held, and it keeps no view alive).
+    view_seen: std::sync::Weak<View>,
     last_prune: Instant,
     /// After an accept error other than "would block" (EMFILE, ENFILE, …) the listener is not polled until then.
     accept_pause: Option<Instant>,
@@ -230,7 +236,7 @@ pub(super) fn run(sh: Arc<Shared>, l: TcpListener) {
         records: HashMap::new(),
         notices: NoticeCache::new(),
         config_serving: 0,
-        view_seen: None,
+        view_seen: std::sync::Weak::new(),
         last_prune: Instant::now(),
         accept_pause: None,
         sh,
@@ -283,13 +289,16 @@ impl Loop {
             }
             let (s, peer) = match l.accept() {
                 Ok(x) => x,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => return,
-                Err(_) => {
-                    // The pending connection stays queued (no descriptor, or another error): pause instead of a
-                    // busy loop on its readiness.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                // Out of descriptors or memory: the pending connection stays queued, so pause instead of a busy loop
+                // on its readiness.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)) => {
                     self.accept_pause = Some(Instant::now() + ACCEPT_PAUSE);
                     return;
                 }
+                // Anything else (an aborted connection, a pending network error, an interrupt) consumed its own
+                // connection or nothing: retry, as accept(2) advises.
+                Err(_) => continue,
             };
             let ip = match peer.ip() {
                 IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
@@ -298,10 +307,7 @@ impl Loop {
             self.groups.rotate();
             let k = self.groups.key(ip);
             let g = self.groups.entry(k, tune.group_burst);
-            g.bucket.refill(tune.group_rate, tune.group_burst);
-            // A group that keeps failing (its bucket below zero) holds only a few places.
-            let limit = if g.bucket.tokens < 0.0 { PENALIZED_PLACES.min(tune.per_group) } else { tune.per_group };
-            if g.conns >= limit {
+            if g.conns >= tune.per_group {
                 self.sh.counters.refused_group.fetch_add(1, Ordering::Relaxed);
                 drop(s);
                 continue;
@@ -331,16 +337,15 @@ impl Loop {
         // frees, at most PLACE_HOLD later.
     }
 
-    /// Closes a connection; a Challenge left unanswered (no Presence, no GetConfig) is a failure of its group.
+    /// Closes a connection (counting a Challenge left unanswered, which costs nothing: see the module doc).
     fn close(&mut self, i: usize) {
         if matches!(self.conns[i].stage, Stage::Challenged { .. }) {
             self.sh.counters.unanswered.fetch_add(1, Ordering::Relaxed);
-            self.charge(i, FAIL_PENALTY);
         }
         self.drop_conn(i);
     }
 
-    /// Closes a connection without charging anything (a revocation, or the observer's own refusal).
+    /// Closes a connection.
     fn drop_conn(&mut self, i: usize) {
         let c = self.conns.swap_remove(i);
         if c.config_slot {
@@ -522,7 +527,7 @@ impl Loop {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
         }
-        // A ticket is consumed here, honoured or not.
+        // A ticket is checked here and consumed only if its Challenge is granted.
         let t = if ticket.is_empty() {
             None
         } else {
@@ -551,13 +556,19 @@ impl Loop {
                 b.tokens >= 1.0
             });
         let ok = group_ok && if ticketed { self.global.tokens >= 1.0 } else { self.global.tokens - 1.0 >= reserve };
-        let s_nonce = random::<32>();
-        if !ok || s_nonce.is_none() {
+        if !ok {
+            // Refused for budget: no charge (an honest group above its rate is still served at its rate).
             sh.counters.budget_refused.fetch_add(1, Ordering::Relaxed);
-            // A refused Hello costs its group a token (one that ignores the retry runs its bucket dry).
-            self.charge(i, 1.0);
             let retry = 5 + (random::<1>().unwrap_or([0])[0] as u64 % 26);
             return self.send_then_close(i, result(wire::RESULT_RETRY, retry, vec![]));
+        }
+        let Some(s_nonce) = random::<32>() else {
+            // The observer's own failure: retry, nothing charged.
+            sh.counters.retry.fetch_add(1, Ordering::Relaxed);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 30, vec![]));
+        };
+        if let Some((id, expiry, _)) = t {
+            self.tickets.consume(id, expiry);
         }
         self.global.tokens -= 1.0;
         if let Some(g) = self.groups.map.get_mut(&g.0) {
@@ -578,7 +589,7 @@ impl Loop {
             not_after,
             c_nonce,
             x,
-            s_nonce: s_nonce.unwrap_or_default(),
+            s_nonce,
             sig: [0; 65],
         };
         c.sig = s.key.sign_hash(&B256::from(c.digest()));
@@ -598,6 +609,7 @@ impl Loop {
             Err("version") => return self.send_then_close(i, result(wire::RESULT_UNSUPPORTED, 0, vec![])),
             Err(_) => {
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
+                self.charge(i, 1.0);
                 return self.close(i);
             }
         };
@@ -619,8 +631,9 @@ impl Loop {
             Msg::Presence { record, sig } => self.on_presence(i, &view, role, &c, (sent_at, sent), ticket, record, sig, now),
             Msg::GetConfig { from_root_set_hash: _, have_sequence } => {
                 let g = self.conns[i].group;
-                let group_configs = (g.1 == self.groups.generation).then(|| self.groups.map.get(&g.0).map_or(0, |x| x.configs));
-                if self.config_serving >= CONFIG_SERVING_MAX || group_configs.is_none_or(|n| n >= CONFIG_PER_GROUP) {
+                // A connection of the previous hour's key is counted only globally.
+                let group_configs = if g.1 == self.groups.generation { self.groups.map.get(&g.0).map_or(0, |x| x.configs) } else { 0 };
+                if self.config_serving >= CONFIG_SERVING_MAX || group_configs >= CONFIG_PER_GROUP {
                     sh.counters.retry.fetch_add(1, Ordering::Relaxed);
                     return self.send_then_close(i, result(wire::RESULT_RETRY, 30, vec![]));
                 }
@@ -636,10 +649,12 @@ impl Loop {
                     frames.push_back(f.clone());
                     sh.counters.notices_served.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(x) = self.groups.map.get_mut(&g.0) {
+                let counted = g.1 == self.groups.generation;
+                if let Some(x) = self.groups.map.get_mut(&g.0).filter(|_| counted) {
                     x.configs += 1;
                 }
                 let conn = &mut self.conns[i];
+                // Released per group only when it was counted there (Groups::release checks the generation too).
                 conn.config_slot = true;
                 self.config_serving += 1;
                 conn.deadline = conn.accepted + CONFIG_HOLD;
@@ -684,19 +699,27 @@ impl Loop {
             sh.counters.presences_refused.fetch_add(1, Ordering::Relaxed);
             return self.send_then_close(i, result(wire::RESULT_REFUSED, 0, vec![]));
         }
-        // The 2-second rule, on the monotonic clock from the Challenge's write (§8.11 `late`).
-        if sent.elapsed() > Duration::from_secs(wire::PRESENCE_DEADLINE) {
+        // The 2-second rule, on the monotonic clock from the Challenge's write (§8.11 `late`). The whole-second rule
+        // of `observer_check_presence` then sees the monotonic elapsed time too (a wall-clock step changes neither).
+        let elapsed = sent.elapsed();
+        if elapsed > Duration::from_secs(wire::PRESENCE_DEADLINE) {
             sh.counters.late.fetch_add(1, Ordering::Relaxed);
             return refuse(self, wire::RESULT_REFUSED, 1.0);
         }
+        let _ = sent_at;
+        let sent_at = now.saturating_sub(elapsed.as_secs());
         let snap = sh.snapshot();
         let used = &self.used;
         match wire::observer_check_presence(c, &record, &sig, sent_at, now, &|n| used.contains_key(n), &|r| snap.eligible.contains(r)) {
             Ok(_) => {}
+            // Not eligible at this node's head (it may lag a new bond): no charge.
             Err("not-eligible") => {
                 sh.counters.not_eligible.fetch_add(1, Ordering::Relaxed);
-                return refuse(self, wire::RESULT_NOT_ELIGIBLE, FAIL_PENALTY);
+                return refuse(self, wire::RESULT_NOT_ELIGIBLE, 0.0);
             }
+            // `expired`: notAfter passed on the wall clock (an honest miner cannot cause it within 2 s): one token.
+            Err("expired") => return refuse(self, wire::RESULT_REFUSED, 1.0),
+            // Provably not the miner's: a bad signature, another record, a replayed sNonce.
             Err(_) => return refuse(self, wire::RESULT_REFUSED, FAIL_PENALTY),
         }
         // A ticket presented at Hello must be this record's.
@@ -707,13 +730,16 @@ impl Loop {
             }
         }
         self.used.insert(c.s_nonce, c.not_after);
-        // One attestation per record per `record_gap`: a record checking in again sooner gets retry (no attestation,
-        // no ticket), so one bonded record cannot fill the queue or the budget.
-        let gap = s.tune.record_gap;
+        // One attestation per record per `record_gap` (monotonic): a record checking in again sooner gets retry and
+        // no attestation, so one bonded record cannot fill the attestation queue. A ticket it presented is replaced
+        // one for one (it was consumed at Hello); none is minted otherwise.
+        let gap = Duration::from_secs(s.tune.record_gap);
         if let Some(last) = self.records.get(&record) {
-            if now < last.saturating_add(gap) {
+            let since = last.elapsed();
+            if since < gap {
                 sh.counters.record_gap.fetch_add(1, Ordering::Relaxed);
-                return self.send_then_close(i, result(wire::RESULT_RETRY, last + gap - now, vec![]));
+                let t = if ticket.is_some() { self.tickets.issue(&sh, &record, now) } else { Vec::new() };
+                return self.send_then_close(i, result(wire::RESULT_RETRY, (gap - since).as_secs() + 1, t));
             }
         }
         if self.records.len() >= ELIGIBLE_MAX && !self.records.contains_key(&record) {
@@ -729,10 +755,6 @@ impl Loop {
                 return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
             }
         };
-        if !sh.room() {
-            sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
-        }
         // locate(), never lookup(): an address that is not public unicast is never looked up (not locatable).
         let source = s.tune.test_source.unwrap_or(self.conns[i].ip);
         let country = match db.locate(source) {
@@ -747,7 +769,7 @@ impl Loop {
         };
         let mut db_release = [0u8; 7];
         db_release.copy_from_slice(&db.release().as_bytes()[..7]);
-        sh.push(Attestation {
+        let pushed = sh.push(Attestation {
             record,
             country,
             db_release,
@@ -762,9 +784,14 @@ impl Loop {
             s_nonce: c.s_nonce,
             miner_sig: sig,
         });
+        // The queue is full (checked under the inbox lock): retry, no attestation.
+        if !pushed {
+            sh.counters.retry.fetch_add(1, Ordering::Relaxed);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
+        }
         sh.counters.presences_ok.fetch_add(1, Ordering::Relaxed);
-        if gap > 0 {
-            self.records.insert(record, now);
+        if !gap.is_zero() {
+            self.records.insert(record, Instant::now());
         }
         let t = self.tickets.issue(&sh, &record, now);
         self.send_then_close(i, result(wire::RESULT_ACCEPTED, 0, t));
@@ -786,7 +813,7 @@ impl Loop {
             i += 1;
         }
         if let Some(v) = self.sh.view() {
-            if !self.view_seen.as_ref().is_some_and(|s| Arc::ptr_eq(s, &v)) {
+            if !std::ptr::eq(self.view_seen.as_ptr(), Arc::as_ptr(&v)) {
                 let key = self.sh.settings().key.address().0 .0;
                 if matches!(key_role(&v, &self.sh.settings().id, &key), Err("key-revoked" | "entry-revoked")) {
                     let n = self.conns.len() as u64;
@@ -795,7 +822,7 @@ impl Loop {
                     }
                     self.sh.counters.revoked_closed.fetch_add(n, Ordering::Relaxed);
                 }
-                self.view_seen = Some(v);
+                self.view_seen = Arc::downgrade(&v);
             }
         }
         if now.duration_since(self.last_prune) >= Duration::from_secs(1) {
@@ -805,8 +832,8 @@ impl Loop {
             let tune = &self.sh.settings().tune;
             self.groups.prune(tune.group_rate, tune.group_burst);
             self.used.retain(|_, na| *na >= t);
-            let gap = tune.record_gap;
-            self.records.retain(|_, last| t < last.saturating_add(gap));
+            let gap = Duration::from_secs(tune.record_gap);
+            self.records.retain(|_, last| last.elapsed() < gap);
             if self.tickets.consumed.len() * 2 > self.tickets.cap {
                 self.tickets.consumed.retain(|_, e| *e > t);
             }

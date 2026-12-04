@@ -916,6 +916,26 @@ fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
     let st = geo(&w.n);
     assert_eq!((st["lastRefusal"]["code"].clone(), st["recordsSha256"].clone()), (json!("provenance"), json!(hex(&Sha256::digest(&good[96..])))), "{st}");
     std::fs::set_permissions(w.dirs.0.join("geo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A symlink on the path owned by another user: provenance (its owner could repoint it). Tests run as root here,
+    // so the link is given to another uid; elsewhere this step is skipped.
+    if unsafe { libc::geteuid() } == 0 {
+        let real = w.dirs.0.join("geo-real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        publish(&real.join("country.bin"), &geodb(&month_text(now()), 5), 0o644);
+        let geo_dir = w.dirs.0.join("geo");
+        std::fs::rename(&geo_dir, w.dirs.0.join("geo-old")).unwrap();
+        std::os::unix::fs::symlink(&real, &geo_dir).unwrap();
+        let c = std::ffi::CString::new(geo_dir.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::lchown(c.as_ptr(), 4242, 4242) }, 0);
+        let before = geo(&w.n)["loads"].as_u64().unwrap();
+        wait_status(&mut w.n, "symlink provenance", |s| s["geoip"]["loads"].as_u64().unwrap() > before);
+        let st = geo(&w.n);
+        assert!(st["lastRefusal"]["detail"].as_str().unwrap().contains("symlink"), "{st}");
+        assert_eq!(st["recordsSha256"], hex(&Sha256::digest(&good[96..])), "the trusted database stays: {st}");
+        std::fs::remove_file(&geo_dir).unwrap();
+        std::fs::rename(w.dirs.0.join("geo-old"), &geo_dir).unwrap();
+    }
     // Same size, same modification time, new content: a new inode, seen and loaded.
     let same = geodb_v6(&month_text(now()), 0, *b"UZ");
     assert_eq!(same.len(), good.len());
@@ -1236,8 +1256,16 @@ fn the_work_port_serves_the_presence_methods_and_the_main_port_does_not() {
     let r = post(work, body);
     assert!(r.contains("\"id\":7") && r.contains("\"result\"") && r.contains("\"observerId\":\"obs-1\""), "{r}");
     // A browser page's cross-origin simple POST (Origin, text/plain, no preflight) never reaches the methods.
-    let r = post_h(work, r#"{"jsonrpc":"2.0","id":9,"method":"pocol_presence","params":[{"ackThrough":0}]}"#, "Origin: https://example.test\r\n");
-    assert!(!r.contains("observerId") && !r.contains("ackedThrough"), "{r}");
+    // It goes to the node's own dispatch, which refuses it (-32601) on the work port; the node is pumped meanwhile.
+    let h = std::thread::spawn(move || post_h(work, r#"{"jsonrpc":"2.0","id":9,"method":"pocol_presence","params":[{"ackThrough":0}]}"#, "Origin: https://example.test\r\n"));
+    let by = Instant::now() + Duration::from_secs(20);
+    while !h.is_finished() {
+        cfgn.handle_queued();
+        assert!(Instant::now() < by);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let r = h.join().unwrap();
+    assert!(!r.contains("observerId") && !r.contains("ackedThrough") && r.contains("-32601"), "{r}");
     let r = post(work, r#"{"jsonrpc":"2.0","id":8,"method":"pocol_presenceVerify","params":[{"batch":"0x00"}]}"#);
     assert!(r.contains("\"code\":\"batch-rlp\"") || r.contains("batch-"), "{r}");
     // The main port: the request goes to the consensus thread, which does not know the method.
@@ -1252,17 +1280,29 @@ fn the_work_port_serves_the_presence_methods_and_the_main_port_does_not() {
     assert!(r.contains("-32601"), "{r}");
 }
 
-/// Review fixes on the listener: one record is attested at most once per record gap (retry, no ticket); the 2-second
-/// rule runs on the monotonic clock from the Challenge's write; a group whose Challenges go unanswered pays
-/// FAIL_PENALTY each and is held to PENALIZED_PLACES.
+/// Review fixes on the listener. One record is attested at most once per record gap (retry; a presented ticket is
+/// swapped one for one, none is minted). The 2-second rule runs on the monotonic clock from the Challenge's write. A
+/// Presence that is provably not the miner's costs its group FAIL_PENALTY; a Challenge left unanswered (an honest
+/// miner closes silently when its checks fail) and a Hello refused for budget cost nothing, so a group above its rate
+/// is still served at its rate.
 #[test]
-fn records_are_rate_limited_late_presences_fail_and_unanswered_challenges_cost_their_group() {
-    let mut w = world("penalty", |t| t.record_gap = 60, true);
+fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
+    let mut w = world(
+        "penalty",
+        |t| {
+            t.record_gap = 60;
+            t.group_rate = 1;
+            t.group_burst = 8;
+        },
+        true,
+    );
     let (_, st, ticket) = checkin(&w, from(5, 0), vec![]).unwrap();
     assert_eq!(st, 0);
     let (_, st, t2) = checkin(&w, from(6, 0), ticket).unwrap();
-    assert_eq!((st, t2.len()), (wire::RESULT_RETRY, 0), "the same record again within the gap: retry, no ticket");
-    assert_eq!(obs_status(&w.n)["counters"]["recordGap"], 1);
+    assert_eq!((st, t2.len()), (wire::RESULT_RETRY, wire::TICKET_LEN), "the same record within the gap: retry, the ticket swapped");
+    let (_, st, t3) = checkin(&w, from(6, 0), vec![]).unwrap();
+    assert_eq!((st, t3.len()), (wire::RESULT_RETRY, 0), "without a ticket, none is minted");
+    assert_eq!(obs_status(&w.n)["counters"]["recordGap"], 2);
     w.tick();
     assert_eq!(w.poll(None)["attestations"], 1, "one attestation");
     // Late on the monotonic clock: 2.3 s after the Challenge (within the 3 s place).
@@ -1273,25 +1313,43 @@ fn records_are_rate_limited_late_presences_fail_and_unanswered_challenges_cost_t
     send(&mut s, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c) });
     assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 3, .. })), "late");
     assert_eq!(obs_status(&w.n)["counters"]["late"], 1);
-    // Unanswered Challenges: four from group 8, each dropped after its Challenge, run its bucket below zero.
-    for _ in 0..4 {
+    // Group 8: two Presences with bad signatures (8 − 2 Challenges − 2 × 3) leave its bucket empty: refused.
+    let stranger = Key::from_secret(&[9; 32]).unwrap();
+    for _ in 0..2 {
         let mut s = dial(w.port, from(8, 0));
         hello(&mut s, w.x, vec![]);
-        assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
-        drop(s);
+        let Msg::Challenge(c) = recv(&mut s).unwrap() else { panic!() };
+        send(&mut s, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&stranger, &c) });
+        assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 3, .. })));
     }
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(obs_status(&w.n)["counters"]["unanswered"].as_u64().unwrap() >= 4);
-    // Held to two places now: a third idle connection of the group is closed at once.
-    let idle: Vec<TcpStream> = (0..2).map(|_| dial(w.port, from(8, 0))).collect();
-    std::thread::sleep(Duration::from_millis(50));
-    let mut third = dial(w.port, from(8, 0));
-    assert!(recv(&mut third).is_err(), "penalized group: two places");
-    drop(idle);
-    // Another group is unaffected.
+    let mut s = dial(w.port, from(8, 0));
+    hello(&mut s, w.x, vec![]);
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })), "a group whose Presences are forged runs dry");
+    // Group 9: two Challenges left unanswered cost only their tokens: it still gets Challenges.
+    for _ in 0..2 {
+        let mut s = dial(w.port, from(9, 0));
+        hello(&mut s, w.x, vec![]);
+        assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
+    }
+    std::thread::sleep(Duration::from_millis(100));
     let mut s = dial(w.port, from(9, 0));
     hello(&mut s, w.x, vec![]);
-    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "unanswered Challenges are not penalized");
+    // Group 10 above its rate: refused Hellos cost nothing, so it is served again once a token refills (1 a second).
+    let mut refused = 0;
+    for _ in 0..12 {
+        let mut s = dial(w.port, from(10, 0));
+        hello(&mut s, w.x, vec![]);
+        if matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })) {
+            refused += 1;
+        }
+    }
+    assert!(refused >= 3, "{refused}");
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut s = dial(w.port, from(10, 0));
+    hello(&mut s, w.x, vec![]);
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "no congestion collapse");
+    assert!(obs_status(&w.n)["counters"]["unanswered"].as_u64().unwrap() >= 2);
 }
 
 /// The consensus thread's hook on a larger registry (256 members, the devnet profile's largest M_max): its cost per new head, measured (reported), with

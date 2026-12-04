@@ -1485,10 +1485,10 @@ B3 beacon reader, miners checking in over TCP).
    `pocol_status.observer`.
 3. **The listener** (Unix: one `poll` loop over non-blocking sockets; existing `libc` only). In order:
    - a place (256 at most; the excess waits in the kernel's backlog, unread);
-   - a place of the source group (IPv4 /16, IPv6 /32; 16 at most, C, or 2 while the group's bucket is below zero):
-     the group is kept only as 8 bytes of HMAC-SHA256 under a key replaced every hour (the table starts over then);
-     at most 64 connections are accepted per turn of the loop, and an accept error (no descriptor left) pauses
-     accepting for 100 ms instead of spinning;
+   - a place of the source group (IPv4 /16, IPv6 /32; 16 at most, C): the group is kept only as 8 bytes of
+     HMAC-SHA256 under a key replaced every hour (the table starts over then); at most 64 connections are accepted per
+     turn of the loop, and running out of descriptors or memory pauses accepting for 100 ms instead of spinning (other
+     accept errors are retried at once, as accept(2) advises);
    - a Hello within 500 ms of the accept (the pre-ticket stage);
    - X in S (D4: each `--checkin-public` address and the `64:ff9b::/96` form of each IPv4 one), else Result 4;
    - the observer's standing under the adopted state: a revoked entry or key closes the connection without an
@@ -1496,26 +1496,31 @@ B3 beacon reader, miners checking in over TCP).
    - the anchor (the newest canonical block; a Challenge is never issued when now + 2 s would pass `notAfter` =
      anchor time + 240 s), else Result 1;
    - room for the attestation (2,000 waiting at most) and for the answered sNonces, else Result 1;
-   - a ticket, if any, checked (macA, expiry, an id not seen) and consumed at once;
+   - a ticket, if any, checked (macA, expiry, an id not seen); it is consumed only when its Challenge is granted;
    - the challenge budget: a global bucket (128 a second, 256 deep) of which 25% is reserved for ticket holders (C),
-     and the group's own bucket (4 a second, 16 deep), a second one of the same size for its ticket holders (so
-     tickets never lift one group above that rate); else Result 1 with a retry of 5 to 30 s.
+     and two buckets per source group (4 a second, 16 deep each): one for its Hellos without a ticket, one for its
+     ticket holders, so a group gets at most 4 Challenges a second of each kind; else Result 1 with a retry of 5 to
+     30 s. A Hello refused for budget costs nothing, so an honest group above its rate (a carrier-grade NAT) is still
+     served at its rate.
 
-   Failures are charged to the source group, never to a record: a bad frame, a late Hello, X not in S and a refused
-   Hello one token each; a Challenge left unanswered (closed without a Presence or GetConfig) or answered with an
-   invalid Presence three (`FAIL_PENALTY`), down to minus the bucket's depth. A group without a valid record thus runs
-   its own bucket dry and holds only two places, so keeping the global budget from new miners takes about four times
-   as many source groups as the rates alone would. A connection is held at most 3 s (a configuration fetch 15 s); a
-   frame longer than 512 bytes closes it; nothing more is read after the observer answered. Unsupported versions get
-   Result 5. The secrets (group key, ticket key) and every sNonce and ticket id come from the OS generator; if it
-   fails the listener does not start (`randomness`), or answers Result 1.
+   Failures are charged to the source group, never to a record: a bad frame, a late Hello, X not in S, a late or
+   expired Presence one token each; a Presence that is provably not the miner's (a bad signature, another record, a
+   replayed sNonce, another record's ticket) three (`FAIL_PENALTY`); a bucket goes no lower than minus its depth. A
+   Challenge closed without an answer and a `not-eligible` Presence cost nothing more (an honest miner closes
+   silently when its own checks fail, §8.11; this node's head may lag a new bond). A connection is held at most 3 s
+   (a configuration fetch 15 s); a frame longer than 512 bytes closes it; nothing more is read after the observer
+   answered. Unsupported versions get Result 5. The secrets (group key, ticket key) and every sNonce and ticket id
+   come from the OS generator; if it fails the listener does not start (`randomness`), or answers Result 1 without
+   charging anyone. A group may be served at most 4 of the 16 configuration fetches at once.
 4. **Presence.** Only under the entry's active key, with an unexpired configuration and the entry inside its window
    (else Result 3), and with the Challenge's `configSequence` still the adopted one. `late` is measured on the
    monotonic clock from the moment the Challenge was written (more than 2 s: Result 3), then the checks of §8.11 in
    order (`replay`, `late`, `expired`, `presence-sig`, `record-mismatch`, `not-eligible`: Result 3, or 2 for
-   `not-eligible`); a ticket presented at Hello must carry this record's macB. A record already attested within the
-   last 60 s (`RECORD_GAP`; a miner checks in once per `intervalSec`) gets Result 1 with the remaining wait, and no
-   attestation and no ticket, so one bonded record cannot fill the queue or the budget. Then the GeoIP database must be
+   `not-eligible`; the whole-second rule sees the monotonic elapsed time); a ticket presented at Hello must carry this
+   record's macB. A record already attested within the last 60 s on the monotonic clock (`RECORD_GAP`; a miner checks
+   in once per `intervalSec`) gets Result 1 with the remaining wait and no attestation; a ticket it presented is
+   replaced one for one, none is minted. One bonded record thus cannot fill the attestation queue (it still spends
+   challenge tokens of its groups, as any Hello does). The queue's bound is checked under the queue's lock. Then the GeoIP database must be
    eligible now (else Result 1), and the country is `locate(address)`: an address that is not public unicast is never
    looked up and is attested `not-locatable`. The attestation carries the observer's own X, never the miner's
    address. Result 0 carries a new ticket.
@@ -1541,8 +1546,9 @@ B3 beacon reader, miners checking in over TCP).
    - without a published view (the presence state not loaded yet, or unreadable) or without an adopted configuration
      nothing is signed and the outstanding batch is withheld (`withheld` in the answer), never deleted; it is dropped
      only when the key or entry is revoked or no longer listed;
-   - a write whose durability is unconfirmed (a failed directory sync) hands nothing out and its sequence is not used
-     again in this run;
+   - a write whose durability is unconfirmed (renamed into place, but a directory sync failed) is the state, as for
+     every presence file (§8.18 item 2): the batch is handed out and `writeError` reports it in status; a failed write
+     hands nothing out, and a batch being re-signed then stays outstanding;
    - the methods are answered only to loopback peers without an `Origin` header (a browser page's cross-origin
      simple POST, which needs no preflight, would otherwise reach them).
 
@@ -1554,15 +1560,17 @@ B3 beacon reader, miners checking in over TCP).
    verdict with its record, country, release, `observedAt`, `notAfter` and sNonce (the caller's nonce store), and the
    configuration sequence used. Two informational fields, which change no verdict of §8.12, answer the owner's D3
    "eligibility": `entryActive` (the configuration unexpired and the batch's entry inside its window now) and, per
-   attestation, `recordEligibleAtHead` (the record in the node's eligible set at its head, `headHeight`). The caller keeps the last accepted batchSeq per (observer, key) and the accepted
+   attestation, `recordEligibleAtHead` (the record in the node's eligible set at its head, `headHeight`;
+   `eligibleTruncated` if the active list was cut, and nothing is eligible before the first head). The caller keeps the last accepted batchSeq per (observer, key) and the accepted
    sNonces, and serializes its own decisions per (observer, key).
 8. **GeoIP (D5, D6).** The manager checks the file at start, every ten minutes, and when the adopted configuration
    changes:
    - a file whose identity changed (device, inode, size, modification and change times: an atomic replacement gets a
      new inode, an in-place write a new change time) or any file while none is eligible is a candidate;
-   - provenance first: every directory from the root to the file, on the given path and on the resolved one (symlinks
-     followed), then the opened descriptor, each owned by the node's user or root and writable by neither group nor
-     others, a directory writable by others only with the sticky bit and a trusted owner (`provenance` otherwise);
+   - provenance first: the given path is walked from the root, component by component: every directory owned by the
+     node's user or root and writable by neither group nor others (or sticky with such an owner, as `/tmp`), every
+     symlink owned by the node's user or root (its target walked the same way, at most 16 links); then the opened
+     descriptor itself (`provenance` otherwise);
    - then the full B4 validation and the release rule; the database in use keeps serving while a candidate loads (two
      databases at once, both counted in A13), and is replaced only by an eligible one;
    - the database in use is re-checked at every check and at every Presence; when it is no longer eligible it is
@@ -1599,9 +1607,12 @@ B3 beacon reader, miners checking in over TCP).
 13. **Independent review** (three reviewers: protocol and revocation; denial of service and bounds; interfaces,
     storage, GeoIP and privacy): every medium and low finding is fixed as described above, except those listed below.
 14. **Residuals.**
-    - Challenges are unauthenticated by design (the record is proven only by the Presence). An attacker controlling
-      many source groups (about 128 /16 or /32 at the defaults, given the penalties) can still delay miners without
-      a ticket; ticket holders keep the reserved share.
+    - Challenges are unauthenticated by design (the record is proven only by the Presence, and a configuration fetch
+      needs none). An attacker controlling about 32 source groups (/16 or /32) can keep the non-ticket share of the
+      global budget (128 a second ÷ 4 a group) and delay miners without a ticket; ticket holders keep the reserved
+      share, and forged Presences cost their group three tokens.
+    - A group's failures (late Hellos, bad frames) are charged to everyone in it, so an attacker inside a shared /16
+      or /32 can reduce that group's Challenges (§8.11's design: failures are charged to the source group).
     - **Ticket constants under honest load (for the owner):** a consumed ticket id is remembered until its expiry, 24 h
       after it was issued, and a miner checking in every 10 minutes uses 144 a day, so 32,768 ids keep tickets
       honoured for about 227 miners per observer; beyond, tickets are simply not honoured (no replay, no exclusion:
@@ -1611,7 +1622,12 @@ B3 beacon reader, miners checking in over TCP).
       every configuration fetch, where §8.10 skips it only on the expired-file path; B6 must call it only on that path
       or split the flag.
     - A lost batch file together with a clock stepped back can reuse a batchSeq (the aggregator then refuses that
-      batch as `batch-replay`); a missing file cannot be told from a first start.
+      batch as `batch-replay`); a missing file cannot be told from a first start. So can a power loss after a write
+      whose directory sync failed (reported in status), followed by a clock step back.
+    - The provenance walk and the open are not one atomic step: a trusted owner of a directory or symlink on the path
+      can still swap the file between them (the opened descriptor is checked again, so only for another file owned by
+      the node's user or root).
+    - A Result 1 to a GetConfig (fetch slots full) must not count, in B6, as the miner's one fetch for that sequence.
     - Whether `recordEligibleAtHead` and `entryActive` should become verdicts is the owner's decision (§8.12 has no
       such codes and the B1 vectors none).
     - Windows: no observer (P); D5's ACL rule applies when a later PR adds it.

@@ -234,11 +234,12 @@ pub fn observer_memory(limits:&node::Limits)->Option<u128>{
     let Some(o)=&limits.observer else{return Some(0)};let t=&o.tune;
     let geo=add(&[mul(2,crate::node::geoip::MAX_BYTES as u128)?,GEOIP_OVERHEAD as u128])?;
     let conns=add(&[mul(t.places as u128,(CONN_BYTES+2*(MAX_FRAME_MESSAGE+4)) as u128)?,mul(CONFIG_SERVING_MAX as u128,2*MAX_FRAME_CONFIG as u128)?,
-        3*NOTICES_FILE_MAX as u128,2*MAX_FRAME_CONFIG as u128])?;
+        3*NOTICES_FILE_MAX as u128,3*MAX_FRAME_CONFIG as u128])?;
     let tables=add(&[mul(GROUPS_MAX as u128+1,GROUP_BYTES as u128)?,mul(t.ticket_ids as u128,TICKET_ID_BYTES as u128)?,mul(SNONCES_MAX as u128,SNONCE_BYTES as u128)?,
         mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?])?;
     let batch=4*BATCH_MAX_BYTES as u128;
-    let batches=add(&[mul(t.pending_max as u128+BATCH_MAX_ITEMS as u128,ATTESTATION_BYTES as u128)?,mul(3,batch)?])?;
+    // The inbox and the pending queue at their capacity (doubling, and re-signed attestations pushed back in front).
+    let batches=add(&[mul(4*(t.pending_max as u128)+2*(BATCH_MAX_ITEMS as u128),ATTESTATION_BYTES as u128)?,mul(3,batch)?])?;
     let head=add(&[mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?,mul(RING as u128,ANCHOR_BYTES as u128)?])?;
     let verify=mul(VERIFY_ACTIVE as u128,add(&[mul(2,batch)?,mul(BATCH_MAX_ITEMS as u128,ATTESTATION_BYTES as u128+ANCHOR_BYTES as u128)?,mul(ACCEPTED_SNONCES_MAX as u128,SNONCE_BYTES as u128)?])?)?;
     add(&[geo,conns,tables,batches,head,verify])
