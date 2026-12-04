@@ -1192,8 +1192,8 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
    - The administrative replay record (item 11) is merged on its own, whichever section the cursor rule keeps (Codex
      review, PR #132). The last request is that of the record with the higher creation time, then the higher id,
      with its outcome. The other record's last request becomes the one before it, so both stay refused, and the
-     replay floor never goes back. Only with three distinct requests in flight across a stop is the oldest left to
-     the floor and the 600 s read window alone.
+     replay floor never goes back. Only with three distinct requests in flight across a stop is one of the two
+     earlier ones left to the floor and the 600 s read window alone.
 3. **Reorgs and catch-up.**
    - Every read names the hash it must follow.
    - When the cursor is no longer canonical (a reorg, a crash that shortened the chain, rebuilt chain data), the walk

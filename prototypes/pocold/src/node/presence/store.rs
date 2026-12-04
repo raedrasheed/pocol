@@ -198,8 +198,8 @@ impl Beacon {
     /// the cursor rule keeps, the replay record is merged on its own. The last request is that of the record with the
     /// higher creation time (then the higher id), with its outcome; that time is the higher of the two, so the replay
     /// floor never goes back; the one before it is the other record's last request, else the earlier ones in order.
-    /// So both writes' last requests stay refused; only with three distinct requests in flight across a stop is the
-    /// oldest one left to the floor and the read window alone.
+    /// So both writes' last requests stay refused; only with three distinct requests in flight across a stop is one of
+    /// the two earlier ones left to the floor and the read window alone.
     fn merge_admin(&mut self, a: &Beacon, b: &Beacon) {
         let (hi, lo) = if (b.admin_at, b.admin_id) > (a.admin_at, a.admin_id) { (b, a) } else { (a, b) };
         let id = hi.admin_id;
