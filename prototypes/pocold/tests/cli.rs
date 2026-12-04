@@ -54,7 +54,7 @@ const EXIT_LINE:&str="Exit status: 0 done; 1 the command failed; 2 no command, o
     let usage=text(&pocold(&["help"]).stdout);
     let mut listed:Vec<&str>=usage.lines().filter_map(|l|l.strip_prefix("  pocold ")).map(|l|l.split_whitespace().next().unwrap()).collect();
     listed.sort();
-    assert_eq!(listed,["build-info","help","init-devnet","init-testnet","run","status"],"{usage}");
+    assert_eq!(listed,["build-info","help","init-devnet","init-testnet","presence-import","run","status"],"{usage}");
     for cmd in listed{
         let o=pocold(&[cmd]);let err=text(&o.stderr);
         match cmd{
@@ -71,6 +71,59 @@ const EXIT_LINE:&str="Exit status: 0 done; 1 the command failed; 2 no command, o
             }
         }
     }
+}
+
+/// `presence-import` (owner decision 2026-12-03): every missing or bad argument fails with status 1 and names what
+/// is wrong, before any request is written; a request is written privately and only once; with no running node to
+/// answer, the command fails (status 1) after `--wait` and leaves the request for the node. It never prints to stdout
+/// unless the node answered.
+#[test] fn presence_import_refuses_bad_input_and_writes_one_private_request(){
+    let d=tmp("presence-import");let home=d.join("home");std::fs::create_dir_all(&home).unwrap();
+    let h=home.to_str().unwrap().to_string();
+    let doc=d.join("doc.json");std::fs::write(&doc,b"{\"body\":\"{}\",\"signatures\":[]}").unwrap();
+    let junk=d.join("junk.json");std::fs::write(&junk,b"not a document").unwrap();
+    let big=d.join("big.json");std::fs::write(&big,vec![b'{';65_537]).unwrap();
+    let missing=d.join("missing.json");
+    let p=|f:&PathBuf|f.to_str().unwrap().to_string();
+    let req=home.join("presence-admin").join("end-hold.request");
+    let fail=|args:&[&str],want:&str|{
+        let o=pocold(args);let err=text(&o.stderr);
+        assert_eq!(o.status.code(),Some(1),"{args:?}: {err}");
+        assert!(err.starts_with("error: ")&&err.contains(want),"{args:?}: want {want:?} in {err}");
+        assert!(o.stdout.is_empty(),"{args:?}: {}",text(&o.stdout));
+    };
+    fail(&["presence-import"],"--home DIR");
+    fail(&["presence-import","--end-hold",&p(&doc)],"--home DIR");
+    fail(&["presence-import","--home",&h,"--end-hold",&p(&doc)],"no observers-state.json here");
+    std::fs::write(home.join("observers-state.json"),b"{}").unwrap();
+    fail(&["presence-import","--home",&h],"--end-hold FILE is required");
+    fail(&["presence-import","--home",&h,"--end-hold",&p(&missing)],"missing.json");
+    fail(&["presence-import","--home",&h,"--end-hold",&p(&junk)],"not a signed document");
+    fail(&["presence-import","--home",&h,"--end-hold",&p(&big)],"not a signed document");
+    assert!(!req.exists(),"nothing is written for a refused argument");
+    // No node answers: the request stays, private, for the node to read within its window.
+    let o=pocold(&["presence-import","--home",&h,"--end-hold",&p(&doc),"--wait","0"]);let err=text(&o.stderr);
+    assert_eq!(o.status.code(),Some(1),"{err}");
+    assert!(err.contains("no result within 0 s")&&err.contains("document SHA-256 0x"),"{err}");
+    assert!(o.stdout.is_empty());
+    let raw=std::fs::read(&req).unwrap();
+    assert!(raw.starts_with(b"{\"action\":\"end-hold\",\"createdAt\":"),"{}",text(&raw));
+    #[cfg(unix)]{
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&req).unwrap().permissions().mode()&0o777,0o600);
+        assert_eq!(std::fs::metadata(req.parent().unwrap()).unwrap().permissions().mode()&0o777,0o700);
+    }
+    // One request at a time.
+    fail(&["presence-import","--home",&h,"--end-hold",&p(&doc),"--wait","0"],"a request is pending");
+    // A request directory others can write to is refused.
+    #[cfg(unix)]{
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::remove_file(&req).unwrap();
+        std::fs::set_permissions(req.parent().unwrap(),std::fs::Permissions::from_mode(0o770)).unwrap();
+        fail(&["presence-import","--home",&h,"--end-hold",&p(&doc),"--wait","0"],"no group or other permissions");
+        assert!(!req.exists());
+    }
+    let _=std::fs::remove_dir_all(&d);
 }
 
 /// A first argument that is not valid text (bytes on Unix, an unpaired surrogate on Windows) is an

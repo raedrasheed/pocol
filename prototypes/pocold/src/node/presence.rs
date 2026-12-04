@@ -1,11 +1,12 @@
 //! Presence (Stage 4, VA-SPEC §8): node-local only, never consensus. PR B2 adds the signed observer configuration
 //! and revocation notices: canonical JSON and the envelope ([`json`]), their acceptance rules, the rotation walk and
 //! the chain beacon's decoding, pre-filter and non-expansion rules ([`config`]), and the persistent adopted state
-//! with the revoked set ([`store`]). Nothing here runs in the node yet: the beacon reader (B3), the observer (B5) and
-//! the check-in client (B6) call it in later PRs, so merging B2 enables no behaviour.
+//! with the revoked set ([`store`]). The chain beacon reader (B3, `node::beacon`) calls it when a release compiles
+//! presence anchors (none does yet); the observer (B5) and the check-in client (B6) call it in later PRs.
 pub mod config;
 pub mod json;
 pub mod store;
+pub mod admin;
 
 /// A refused document, message or state: `code` is the normative code of VA-SPEC §8 (the `expect` of the golden
 /// vectors), `detail` a human explanation for logs and the owner tool.

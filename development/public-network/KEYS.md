@@ -181,8 +181,9 @@ signed transfers, enrollment, duplicate rejection, site publication/fetch and re
 
 **Status: procedure and tools only.** No production root key, observer key, publisher key or revocation notice
 exists yet, and nothing below may be run against Mainnet before the owner's decision record for gate G0 (the
-ceremony) and the release that compiles the root set (G3). Nothing in a node reads a configuration or the beacon yet
-(B3, B5 and B6 do that later). Sources: revision 4 §6.4 and revision 5 §2 in `development/decisions/`, and VA-SPEC
+ceremony) and the release that compiles the root set (G3). B3 adds the chain beacon reader, but it runs only in a
+release that compiles presence anchors and a start height (G3). No release does yet, so nothing reads the beacon on
+Mainnet; B5 and B6 add the rest. Sources: revision 4 §6.4 and revision 5 §2 in `development/decisions/`, and VA-SPEC
 §8.4–§8.9, which win over this summary where they differ.
 
 The root keys sign `observers.pocol.json` (the observers clients may check in with), rotation statements and
@@ -414,7 +415,14 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
   may publish it from any account, so the owner never has to be online in an emergency.
 - Losing the publisher key costs only its balance.
 
-**The procedure.** This applies once B3 is released. Until then no node reads the beacon, and nothing is published.
+**The procedure.** This applies once a release with the beacon reader (B3) and its anchors is out (G3). Until then no
+node reads the beacon, and nothing is published.
+- A node reads the beacon from its release's start height on (below), in chain order.
+- A node whose beacon configurations are held (a first installation, a lost state, or offline longer than
+  `configFetchSec`) applies notices at once. It keeps a configuration, verified, until a successful HTTPS or check-in
+  round (B6) or an administrative end of the hold (below), then verifies it again before adopting it.
+- While a node catches up, the notices in the newest blocks that revoke a key its configuration lists apply at once,
+  fully verified, before the walk reaches them.
 1. **Verify the document** against the published anchors with `pocol-observer-config verify`.
    - For a notice, pass `--kind revocation`. A notice reaches every client that holds the set which signed it.
    - For a configuration, also pass `--beacon-baseline <BASELINE> --sequence <SEQUENCE>`.
@@ -477,6 +485,55 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 6. **Record** the transaction hash, block and document SHA-256 in the operations log, and publish the same document
    on pocol.net and the explorer.
 
+**The release's start height (B3, VA-SPEC §8.19 item 6).** Each release that compiles presence anchors also
+compiles the height its beacon reader starts at.
+- It must be at or below the first block that could carry a document signed by the compiled roots and not reflected
+  in the compiled default. In practice, take the head height before the ceremony that signed the default.
+- Every key revoked on the chain before it must be marked `revoked` (or removed) in the default.
+- A node keeps its own cursor: a later release never moves the cursor forward.
+
+**Ending the hold by hand (owner decision 2026-12-03, VA-SPEC §8.19 item 11).** A node whose beacon configurations
+are held normally waits for a successful HTTPS or check-in round. An administrator of the node's own machine can end
+the hold instead. This also works for an observer node, a node that does not mine, and a miner that does not consent
+to check-ins. Nothing is sent over the network and no miner address is disclosed.
+1. Obtain the current signed configuration of the node's network and epoch: the file published on pocol.net, the same
+   bytes the beacon carries. Check it with `pocol-observer-config verify` against the published anchors, and compare
+   its SHA-256 with the one in the operations log.
+2. As the user the node runs as, with the node running:
+   ```sh
+   pocold presence-import --home <ENGINE_HOME> --end-hold <CONFIG_FILE> [--wait 60]
+   ```
+   - `<ENGINE_HOME>` is the directory that holds `observers-state.json`.
+   - The command writes a one-time request into `<ENGINE_HOME>/presence-admin/`. The directory is created with mode
+     0700, and the request file is 0600.
+   - The node refuses a request whose directory or file belongs to another user, that others can read or write, or
+     that is a symbolic link. On Windows, the engine home's access control list protects it.
+3. The running node verifies the document in full: network, epoch, rotation walk and position, signatures and
+   threshold, expiry, an issue time in the future, and the store's adoption rules. It also requires:
+   - an `issuedAt` at most 100 days old;
+   - a sequence at or above the stored one, and at or above that of a held beacon configuration that still verifies
+     in full. A candidate that does not verify never counts.
+   - At the stored sequence, only the adopted document itself is accepted. At the held configuration's sequence,
+     only that held document is accepted.
+   - a request newer than the last one processed, created at most 10 minutes earlier. If the node stops between
+     applying a request and removing it, the request is answered `ok` again after the restart, with the recorded
+     sequence and SHA-256. It is answered `processed-but-held` instead if a recovery has held configurations
+     again; then submit a new request.
+
+   On success, one atomic write does all of the following:
+   - adopts the configuration, if it is newer;
+   - ends the hold;
+   - drops the superseded held configuration;
+   - records the request.
+
+   The command prints the result, including `documentSha256`. The same record is in `pocol_status` (`beacon.admin`)
+   and in `presence-admin/end-hold.result`. Copy it to the operations log. A refusal prints its code and changes
+   nothing.
+4. **What this does not prove.** A valid signature, the 100-day rule and the administrator's acknowledgement do not,
+   even together, show that the document is the latest publication: a newer configuration may exist. Taking the
+   current one from the published sources is the administrator's responsibility. A later HTTPS or check-in round, or
+   the beacon, brings in a newer one when it exists.
+
 ### Presence state: filesystem, durability and recovery (owner decision 2026-12-01)
 
 **Where it lives.**
@@ -519,7 +576,8 @@ root set (below), the beacon's baseline. Without one, the beacon adopts no confi
 - Then, in this order:
   1. import the latest signed configuration, so that a rotation is followed first;
   2. import every sealed notice issued since the epoch's first compiled set, current and superseded;
-  3. once B3 exists, let the beacon re-scan deliver the notices published on the chain.
+  3. let the beacon reader deliver the notices published on the chain. A reset state has no cursor, so it walks
+     again from the release's start height.
 
 **First installation.**
 - A home with no state file, no unfinished write and no marker is a first installation.

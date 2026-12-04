@@ -594,6 +594,7 @@ fn crafted_state(f: &Fixture, home: &Home, epoch: u64, roots: &Roots, adopted: O
     let v = Json::Obj(
         [
             ("adopted".to_string(), Json::Str(adopted.map(|(d, _)| hex(d)).unwrap_or_default())),
+            ("beacon".to_string(), json::parse(DEFAULT_BEACON.as_bytes()).unwrap()),
             ("chainId".to_string(), Json::Int(f.chain())),
             ("genesisHash".to_string(), Json::Str(hex(&f.genesis()))),
             ("revoked".to_string(), Json::Arr(list)),
@@ -607,6 +608,9 @@ fn crafted_state(f: &Fixture, home: &Home, epoch: u64, roots: &Roots, adopted: O
     );
     std::fs::write(home.state(), cjson(&v).unwrap()).unwrap();
 }
+
+/// The beacon section of a state that has processed nothing (B3): configurations held until a successful round.
+const DEFAULT_BEACON: &str = "{\"admin\":{\"at\":0,\"id\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"prevId\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"sequence\":0,\"sha256\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"},\"anchors\":[],\"floorReasons\":0,\"held\":true,\"lastSync\":0,\"pending\":\"\",\"rescan\":[],\"rescanFloor\":0,\"rescanMark\":{\"epoch\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"room\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"roots\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"}}";
 
 /// The number of rotation statements a signed configuration carries.
 fn rotation_len(doc: &[u8]) -> u64 {
@@ -1348,16 +1352,17 @@ fn the_beacon_adopts_at_the_per_epoch_bound_only_with_room_for_its_keys() {
 }
 
 /// A state of `epoch` whose earlier epochs are each filled to the reader's bound, until one more row would pass
-/// 16 MiB; returns the file size.
+/// 16 MiB less the beacon section's reserve (B3: the writer keeps that room); returns the file size.
 fn fill_to_the_file_bound(f: &Fixture, home: &Home, epoch: u64, roots: &Roots, adopted: Option<(&[u8], u64)>) -> usize {
     crafted_state(f, home, epoch, roots, adopted, &[]);
     let mut size = std::fs::metadata(home.state()).unwrap().len() as usize;
+    let bound = MAX_STATE_BYTES - store::BEACON_RESERVE + DEFAULT_BEACON.len();
     let mut junk = Vec::new();
     let row = |i: u64, e: u64| format!("{{\"epoch\":{e},\"key\":\"{}\",\"listed\":true}}", hex(&junk_key(i))).len();
     'fill: for e in 1..epoch {
         for _ in 0..EPOCH_REVOKED_MAX + MAX_LISTED_KEYS {
             let add = row(junk.len() as u64, e) + usize::from(!junk.is_empty());
-            if size + add > MAX_STATE_BYTES {
+            if size + add > bound {
                 break 'fill;
             }
             size += add;
@@ -1378,7 +1383,8 @@ fn a_recovery_release_starts_at_the_whole_file_bound() {
     let big = f.keys.roots(&["root-a", "root-b", "root-c", "root-d", "root-x", "root-e2-a", "root-e2-b"], 2);
     let e61 = Compiled::new(f.chain(), f.genesis(), 61, big.clone(), None).unwrap();
     let mut st = State::load(&home.0, &e61).unwrap();
-    let size = std::fs::metadata(home.state()).unwrap().len() as usize;
+    // The bound counts the file without its beacon section, plus the section's reserve.
+    let size = std::fs::metadata(home.state()).unwrap().len() as usize - DEFAULT_BEACON.len() + store::BEACON_RESERVE;
     assert!(size > MAX_STATE_BYTES && size <= MAX_STATE_BYTES + store::LOAD_SLACK, "{size}");
     assert_eq!((State::load(&home.0, &e61).unwrap().root_epoch(), st.roots()), (61, &big));
     // Every change that grows the file is still refused, and nothing is written.

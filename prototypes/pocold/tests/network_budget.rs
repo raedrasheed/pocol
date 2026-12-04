@@ -474,3 +474,24 @@ const V3_MAINNET_STORE_TOTAL:u128=5_512_153_289;
 /// default 32 established places.
 const V3_LIVE_HALTS:[(u64,u64,u64,u64);6]=[(99_067,848_618_156_799,848_618_156_799,2_658_736_998),(77_954,587_465_224_959,587_465_224_959,1_842_634_086),
     (71_735,511_964_312_319,511_964_312_319,1_606_693_734),(50_622,250_811_380_479,250_811_380_479,790_590_822),(35_415,63_092_519_679,63_092_519_679,203_969_382),(14_242,0,0,0)];
+/// Stage 4 PR B3: the chain beacon reader's terms are counted only with `Limits::beacon` set, each at its formula (the
+/// hook's queue, one read reply with the block being read, the presence state at its measured peak, the worker's
+/// stack), and its one thread joins the task inventory. Off (the default), nothing changes.
+#[test] fn a13_beacon_terms_are_counted_only_when_enabled(){
+    use pocold::node::{beacon,Limits,presence::{config::Roots,store::Compiled}};use pocold::resources::{derive,beacon_threads,Bound,THREAD_HEAP};
+    let cp=v3_devnet();let l=pocold::single_host_local();
+    let settings=beacon::Settings{home:std::env::temp_dir(),compiled:Compiled::new(1001,[1;32],1,Roots{keys:vec![[1;20],[2;20]],threshold:2},None).unwrap(),start_height:1};
+    let at=|b:Option<beacon::Settings>|derive(&cp,32,l.side_max,&at_open(&cp,Limits{beacon:b,..Default::default()}),2).unwrap();
+    let (off,on)=(at(None),at(Some(settings.clone())));
+    let ours=|b:&Bound|b.items.iter().filter(|x|x.0.contains("beacon")).cloned().collect::<Vec<_>>();
+    assert!(ours(&off).is_empty(),"{:?}",ours(&off));
+    let (body,o,rec)=(u128::from(cp.BODY_MAX),beacon::CALL_OVERHEAD as u128,beacon::BLOCK_RECORD as u128);
+    let want=vec![("queues/beacon: hook queue",(beacon::HOOK_QUEUE as u128+1)*(o*beacon::HOOK_BYTES as u128+u128::from(beacon::HOOK_SPAN)*rec)),
+        ("queues/beacon: one read reply and the block being read",o*(beacon::READ_BYTES as u128+body)+u128::from(beacon::READ_BLOCKS)*rec+body),
+        ("queues/beacon: presence state",beacon::STATE_PEAK as u128),
+        ("threads/beacon worker stack and heap (B3)",beacon::STACK as u128+THREAD_HEAP)];
+    assert_eq!(ours(&on),want);
+    assert_eq!(on.total,off.total+want.iter().map(|x|x.1).sum::<u128>());
+    assert_eq!((beacon_threads(&Limits{beacon:Some(settings),..Default::default()}),beacon_threads(&Limits::default())),(1,0));
+    print("A13-BEACON",&on);
+}

@@ -209,6 +209,9 @@ const _:()=assert!(size_of::<(net::PeerId,net::Peer)>()<=node::PEER_ENTRY_BYTES&
 /// finished thread before its place is used again (threads::reap; a slot joins its last reader before it dials), and
 /// a reader joins its writer.
 pub fn io_threads(inbound:usize,dials:usize,slots:usize,conn_max:usize,mine_threads:usize,work_port:bool)->Option<u128>{add(&[mul(2,inbound as u128)?,mul(4,dials as u128)?,mul(3,slots as u128)?,u128::from(slots>0),conn_max as u128,mine_threads.max(1) as u128,u128::from(work_port),5])}
+/// Stage 4 PR B3: the chain beacon reader's worker thread (`beacon`), with `node::Limits::beacon` only (A13 thread
+/// inventory; its stack is `node::beacon::STACK`, counted in `memory_model`).
+pub fn beacon_threads(limits:&node::Limits)->u128{u128::from(limits.beacon.is_some())}
 /// The tasks the A13 thread inventory needs at its peak: the I/O threads (`io_threads` at every physical inbound place,
 /// `net::Limits::inbound_max`) and the consensus and main threads. 144 at the defaults (32 + 8 inbound, 2 configured
 /// peers, S = 5 automatic slots with the spare, 32 RPC connections, one miner thread), 368 at PEERS_MAX_LIMIT with 7
@@ -867,6 +870,22 @@ pub fn derive(cp:&ConsensusParams,k_hist:u32,side_max:u32,limits:&Limits,dials:u
             ("queues/discovery: outbound state",mul(f,node::OUT_STATE_BYTES as u128)?)];
         queues=add(&[queues,add(&d.map(|x|x.1))?])?;items.extend(d);
     }
+    // Stage 4 PR B3, the chain beacon reader (node::beacon), with `Limits::beacon` only (off, nothing is reserved):
+    // - the hook's queue: HOOK_QUEUE head messages of at most HOOK_SPAN blocks and HOOK_BYTES of calldata, plus the one
+    //   the hook is building;
+    // - one read reply (the worker asks one at a time): READ_BLOCKS block records and READ_BYTES of calldata, plus the
+    //   block that crosses that bound (at most BODY_MAX), and the consensus thread's view of the block it is reading;
+    // - the presence state the worker owns (node::presence::store, bounded by MAX_STATE_BYTES + LOAD_SLACK), counted
+    //   at its measured peak (node::beacon::STATE_PEAK: the load of a main file and two unfinished writes at the bound,
+    //   their parse trees and decoded states, and the clone and encoding a write makes).
+    if limits.beacon.is_some(){
+        use node::beacon::{HOOK_QUEUE,HOOK_SPAN,HOOK_BYTES,READ_BLOCKS,READ_BYTES,BLOCK_RECORD,CALL_OVERHEAD,STATE_PEAK};let o=CALL_OVERHEAD as u128;
+        let body=u128::from(cp.BODY_MAX);
+        let b=[("queues/beacon: hook queue",mul(HOOK_QUEUE as u128+1,add(&[mul(o,HOOK_BYTES as u128)?,mul(u128::from(HOOK_SPAN),BLOCK_RECORD as u128)?])?)?),
+            ("queues/beacon: one read reply and the block being read",add(&[mul(o,add(&[READ_BYTES as u128,body])?)?,mul(u128::from(READ_BLOCKS),BLOCK_RECORD as u128)?,body])?),
+            ("queues/beacon: presence state",STATE_PEAK as u128)];
+        queues=add(&[queues,add(&b.map(|x|x.1))?])?;items.extend(b);
+    }
     // RPC (rpc::conn): per connection its header buffer (HEAD_MAX+READ_CHUNK, and its lossy UTF-8
     // copy, up to 3 bytes per input byte) and a body of exactly Content-Length <= REQ_BUF bytes. Answers held
     // by connections are within the response pools (rpc::answer: light (conn_max+1) x
@@ -905,7 +924,10 @@ pub fn derive(cp:&ConsensusParams,k_hist:u32,side_max:u32,limits:&Limits,dials:u
     let th=[("threads/I/O thread stacks and heap",mul(io,IO_STACK as u128+THREAD_HEAP)?),("threads/consensus stack",CONSENSUS_STACK as u128),
         ("threads/main stack and heap",MAIN_STACK_RESIDENT+2*THREAD_HEAP),("threads/exited-stack cache",STACK_CACHE),
         ("threads/exiting not-yet-joined (conservative)",mul(exiting,IO_STACK as u128)?)];
-    let threads=add(&th.map(|x|x.1))?;items.extend(th);
+    let mut threads=add(&th.map(|x|x.1))?;items.extend(th);
+    if limits.beacon.is_some(){
+        let t=node::beacon::STACK as u128+THREAD_HEAP;threads=threads.checked_add(t)?;items.push(("threads/beacon worker stack and heap (B3)",t));
+    }
     // EVM execution buffers, journal, transient storage and loaded state (A13 obligation 4).
     let (gas,code_max)=(memory::execution_gas(cp.GAS_LIMIT),u128::from(cp.B_code_max));
     let evm_execution=mul(EXECUTIONS,memory::execution(gas,code_max)?)?;let fixed=mul(EXECUTIONS,memory::fixed_heap(gas,code_max)?)?;

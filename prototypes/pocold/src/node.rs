@@ -16,6 +16,8 @@ pub mod latency;
 pub use discovery::{Discovery,DiscoveryTimes,LINK_BYTES,OUT_STATE_BYTES,Outbound,parse_outbound,endpoints,is_own_seed,SEEDS_MAX,SEED_LINKS_MAX,BOOTSTRAP_MAX};
 pub mod canon;
 pub mod presence;
+/// Stage 4 PR B3: the chain beacon reader (VA-SPEC §8.7, §8.19); off unless `Limits::beacon` is set.
+pub mod beacon;
 
 /// D-REORG-REDB: the journal is the off-heap block store. `record_at` reads a block record back by
 /// its frame offset for on-demand body fetch (fork choice and retention stay on resident metadata).
@@ -177,8 +179,12 @@ pub struct Limits{pub net:net::Limits,pub rpc:crate::rpc::Limits,
     /// serves pocol_getWork and pocol_submitWork and nothing else, to loopback callers without an Origin header
     /// (`rpc::serve_all`). The main RPC port never serves them, so a reverse proxy in front of it never reaches them.
     /// None (the default): no work port, and both methods answer -32601 as unknown ones everywhere.
-    pub work_rpc:Option<std::net::SocketAddr>}
-impl Default for Limits{fn default()->Self{Self{net:Default::default(),rpc:Default::default(),mem_budget:MEM_BUDGET,continuous_history:None,first_imports:false,disk:None,r_keep:chain::R_KEEP,side_cap:chain::SIDE_BLOCKS_MAX,k_safe:K_SAFE,k_alarm:K_ALARM,pool_slice:POOL_SLICE,pool_gas_max:None,pool_sender_gas_max:None,history_window:None,full_states:false,slim_depth:None,state_store:false,checkpoint_every:crate::checkpoint::EVERY,evict_depth:None,discovery:Discovery::default(),mine_threads:1,work_rpc:None}}}
+    pub work_rpc:Option<std::net::SocketAddr>,
+    /// Stage 4 PR B3 (VA-SPEC §8.19; node-local, never validity): the chain beacon reader's anchors, start height and
+    /// engine home. None (the default): no beacon worker, and the import hook does nothing. A release sets it only
+    /// with compiled presence anchors (gate G3); none exists yet.
+    pub beacon:Option<beacon::Settings>}
+impl Default for Limits{fn default()->Self{Self{net:Default::default(),rpc:Default::default(),mem_budget:MEM_BUDGET,continuous_history:None,first_imports:false,disk:None,r_keep:chain::R_KEEP,side_cap:chain::SIDE_BLOCKS_MAX,k_safe:K_SAFE,k_alarm:K_ALARM,pool_slice:POOL_SLICE,pool_gas_max:None,pool_sender_gas_max:None,history_window:None,full_states:false,slim_depth:None,state_store:false,checkpoint_every:crate::checkpoint::EVERY,evict_depth:None,discovery:Discovery::default(),mine_threads:1,work_rpc:None,beacon:None}}}
 /// C-1 S5 (PR7): what a view of a canonical block below the window reads besides its index row and journal
 /// record: its receipts (history.redb) only when asked.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -348,7 +354,8 @@ pub struct Session{pub peer:PeerId,pub tip:Option<[u8;32]>,pub asked_ms:u128,pub
 
 /// Rpc: a request for the consensus thread (rpc::Request).
 /// Wake: light RPC requests are waiting in the light lane (at most one Wake is pending).
-pub enum Event{Net(NetEvent),Miner(MinerEvent),Rpc(crate::rpc::Request),Tick,Wake}
+/// Beacon: a read of the chain beacon reader (B3), served like an RPC read (`beacon::serve`).
+pub enum Event{Net(NetEvent),Miner(MinerEvent),Rpc(crate::rpc::Request),Tick,Wake,Beacon(beacon::Request)}
 /// Light requests run before each event the consensus thread takes (and between batch
 /// members): at most LIGHT_TURN, so a light flood delays any other event by at most LIGHT_TURN
 /// light executions; a lane left non-empty wakes the node again.
@@ -693,6 +700,8 @@ pub struct Node{
     pub peer_status:HashMap<PeerId,PeerStatus>,pub session:Option<Session>,sync_ask_ms:u128,sync_turn:usize,
     outbound:Arc<Mutex<HashSet<String>>>,
     pub tx:SyncSender<Event>,
+    /// B3: the chain beacon reader (with `Limits::beacon`).
+    beacon:Option<beacon::Link>,
     rx:Receiver<Event>,
     /// RPC light lane (network.md classification table): drained before every main event and
     /// between heavy batch members, so a light request never waits behind a queue of heavy work.
@@ -1268,7 +1277,7 @@ impl Node{
         let signed_a0=load_signed_a0(&cfg.dir); // F7: resume the attempt-0 signing record across restarts
         let disc=discovery::Disc::open(&cfg.limits.discovery,cfg.listen)?;
         let consensus=crate::identity::Consensus::of(&chain.spec);
-        let mut node=Self{cfg,chain,net,disc,consensus,orphan_order:VecDeque::new(),orphan_bytes:0,journal:rec.journal,history,canon,peers:HashMap::new(),peer_status:HashMap::new(),session:None,sync_ask_ms:0,sync_turn:0,outbound:Arc::new(Mutex::new(HashSet::new())),tx,rx,light,light_rx,draining:false,deferred:VecDeque::new(),between:false,resp,tick_pending:Arc::new(std::sync::atomic::AtomicBool::new(false)),miner_tx,prod:None,
+        let mut node=Self{cfg,chain,net,disc,consensus,orphan_order:VecDeque::new(),orphan_bytes:0,journal:rec.journal,history,canon,peers:HashMap::new(),peer_status:HashMap::new(),session:None,sync_ask_ms:0,sync_turn:0,outbound:Arc::new(Mutex::new(HashSet::new())),beacon:None,tx,rx,light,light_rx,draining:false,deferred:VecDeque::new(),between:false,resp,tick_pending:Arc::new(std::sync::atomic::AtomicBool::new(false)),miner_tx,prod:None,
             orphans:HashMap::new(),future:Vec::new(),own_future:HashSet::new(),mine_warning,templates:HashMap::new(),template_seen:HashMap::new(),latency:Default::default(),relayed:HashSet::new(),received:HashMap::new(),
             pool:Pool{code_total:pool_code,txs:vec![],pending:Default::default(),pending_base:head_state,bytes:0,meter,backlog:VecDeque::new(),backlog_bytes:0,gas:0,gas_max:pool_gas_max,ghost_gas:0,meta:vec![],sender_gas_max:pool_sender_max,replace_relays:0,parked:vec![],parked_bytes:0,park_seq:0,parked_max:POOL_PARKED_MAX,parked_relays:0},rejects:VecDeque::new(),stats:Stats::default(),stopped:false,capacity_warned:false,seen_templates:HashMap::new(),seen_wins:HashMap::new(),evidence_pool:Vec::new(),late_cache:LateCache::default(),signed_a0,signed_a0_mem:HashMap::new(),fin_saved:fin_kept,
             state_store,ckpt:Ckpt{every:ckpt_every,last:ckpt_last,roll:roll_end},release_turn:false,rebuild_tokens:REBUILD_BURST,rebuild_refill_ms:0,rebuild_clock:None,import_clock:None,genesis_received_ms};
@@ -1279,6 +1288,9 @@ impl Node{
         // A file that is not canonical here is replaced; otherwise the file is rewritten only when the floor rose.
         if node.chain.finalized_h>node.fin_saved||(fin_ignored&&fin_kept==0){node.persist_finality()?;}
         if rec.torn_tail{node.log("recovered torn journal tail into a new journal");}
+        // B3: the beacon worker starts once the node is whole (it loads the presence state and asks for reads through
+        // the event queue; a failure there turns presence off and nothing else).
+        if let Some(s)=node.cfg.limits.beacon.clone(){node.beacon=Some(beacon::Link::start(s,node.tx.clone()));}
         Ok(node)
     }
     /// Local first-import metadata, verified against the original journal
@@ -1319,7 +1331,7 @@ impl Node{
         // R2 (PR3): the service must hold the whole A13 thread inventory, or a thread spawn would fail while the node
         // runs (a miner's is not fatal, a peer's closes it); a task limit that cannot be read is not checked.
         if let Some(m)=pids_max(){
-            let need=crate::resources::tasks_needed(&self.cfg.limits.net,self.cfg.peers.len(),self.cfg.limits.discovery.slots(),self.cfg.limits.rpc.conn_max,self.cfg.limits.mine_threads,self.cfg.limits.work_rpc.is_some()).unwrap_or(u128::MAX);
+            let need=crate::resources::tasks_needed(&self.cfg.limits.net,self.cfg.peers.len(),self.cfg.limits.discovery.slots(),self.cfg.limits.rpc.conn_max,self.cfg.limits.mine_threads,self.cfg.limits.work_rpc.is_some()).and_then(|n|n.checked_add(crate::resources::beacon_threads(&self.cfg.limits))).unwrap_or(u128::MAX);
             crate::resources::tasks_fit(need,&m)?;
         }
         // The configured peers (for example the other seeds, which also dial this node) are never refused
@@ -1401,6 +1413,12 @@ impl Node{
             Err(_)=>break}}
         self.between=false;
     }
+    /// B3: the chain beacon reader, with `Limits::beacon` (its status, the adopted state it publishes, and B6's hooks).
+    pub fn beacon(&self)->Option<&beacon::Link>{self.beacon.as_ref()}
+    /// Handles the events already queued, without production, ticks or waiting; returns how many. Test and
+    /// inspection API for an in-process node that does not run its loop (for example to serve the beacon reader's
+    /// reads); no production path calls it.
+    pub fn handle_queued(&mut self)->usize{let mut n=0;while let Ok(ev)=self.rx.try_recv(){self.handle(ev);n+=1;}n}
     /// The RPC response pools (rpc::answer reserves from them).
     pub fn resp_pools(&self)->crate::rpc::RespPools{self.resp.clone()}
     /// The light lane (rpc::serve pushes into it).
@@ -1409,6 +1427,7 @@ impl Node{
         match ev{
             Event::Tick=>{self.tick_pending.store(false,std::sync::atomic::Ordering::SeqCst);self.tick()}
             Event::Wake=>{}
+            Event::Beacon(q)=>beacon::serve(self,q),
             Event::Miner(m)=>self.on_miner(m),
             Event::Rpc(q)=>{
                 // A05/RPC work deadline: a request whose caller already got 504 is not run. Its
@@ -1609,6 +1628,8 @@ impl Node{
                 let depth=old_h.saturating_sub(fork_h);self.stats.max_reorg_depth=self.stats.max_reorg_depth.max(depth);
                 if depth>=self.cfg.limits.k_alarm{self.stats.reorgs_ge_k_alarm+=1;}}
             self.log(&format!("head h={} {} signed={} txs={}",self.chain.head().height,&hex(&hash)[..14],self.chain.head().signed,b.body.txs.len()));
+            // B3: the beacon reader's hook (bounded, panic-guarded, never blocking; no-op without `Limits::beacon`).
+            if let Some(bl)=&self.beacon{bl.on_head(self,fork_h);}
             self.on_new_head(detached);
             // Status refresh (network.md:7): peers learn the new head and its cumulative work.
             let hello=self.hello();
@@ -3342,6 +3363,7 @@ impl Node{
         // Peer discovery (VA-SPEC §1a): the live connections this node dialed, and discovery's state.
         status["outboundPeers"]=serde_json::json!(self.net.counters.outbound.load(std::sync::atomic::Ordering::SeqCst));
         status["discovery"]=self.disc_status();
+        if let Some(b)=&self.beacon{status["beacon"]=b.status();}
         status["lifetime"]=if self.chain.spec.cp().H_END==0{serde_json::json!({"continuous":true,"closingHeight":null,"finalHeight":null,"closingTime":null,"finalTime":null})}else{serde_json::json!({"continuous":false,"closingHeight":self.chain.spec.cp().H_CLOSE,"finalHeight":self.chain.spec.cp().H_END})};
         // C-1 S5 (PR7 §4.4): the in-memory window and the canonical index below it, and the files the bound counts.
         let windowed=self.chain.evict_depth.filter(|e|*e<u64::MAX).is_some();let base=self.chain.canonical.base();
