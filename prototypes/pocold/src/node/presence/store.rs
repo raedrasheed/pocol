@@ -97,7 +97,7 @@ pub const BEACON_RESCAN_MAX: usize = 512;
 /// can always be written: 64 points of at most 106 bytes and 512 re-check entries of at most 120, one held
 /// configuration (hex, 2 + 2 × 65,536 characters), plus the other keys.
 pub const BEACON_RESERVE: usize = 196 << 10;
-const _: () = assert!(BEACON_ANCHORS_MAX * 106 + BEACON_RESCAN_MAX * 120 + 2 * json::MAX_DOCUMENT + 768 <= BEACON_RESERVE);
+const _: () = assert!(BEACON_ANCHORS_MAX * 106 + BEACON_RESCAN_MAX * 120 + 2 * json::MAX_DOCUMENT + 896 <= BEACON_RESERVE);
 
 /// Owner decision 2026-12-03 (administrative end of the hold): a configuration it imports must have been issued at
 /// most this long ago. This rule and the administrator's acknowledgement do not prove that the document is the
@@ -136,9 +136,11 @@ pub struct Beacon {
     /// but was not adopted; adopted (after a fresh verification) when the hold ends. Empty: none.
     pending: Vec<u8>,
     /// The last administrative request processed: its creation time and id (each later one must be newer), the
-    /// sequence it left and the document's SHA-256 (so it can be answered again after a restart).
+    /// sequence it left and the document's SHA-256 (so it can be answered again after a restart), and the id of the
+    /// one before it. Kept apart from the cursor in a recovery ([`Beacon::merge_admin`]).
     admin_at: u64,
     admin_id: [u8; 32],
+    admin_prev: [u8; 32],
     admin_sequence: u64,
     admin_sha256: [u8; 32],
 }
@@ -158,6 +160,7 @@ impl Default for Beacon {
             pending: Vec::new(),
             admin_at: 0,
             admin_id: [0; 32],
+            admin_prev: [0; 32],
             admin_sequence: 0,
             admin_sha256: [0; 32],
         }
@@ -181,6 +184,28 @@ impl Beacon {
     /// The outcome of the last administrative request processed: (sequence, document SHA-256).
     pub fn admin_outcome(&self) -> (u64, [u8; 32]) {
         (self.admin_sequence, self.admin_sha256)
+    }
+    /// The id of the request processed before the last one.
+    pub fn admin_prev(&self) -> [u8; 32] {
+        self.admin_prev
+    }
+    /// Whether a request with this id was processed (the last one or the one before it).
+    pub fn admin_seen(&self, id: &[u8; 32]) -> bool {
+        *id != [0; 32] && (*id == self.admin_id || *id == self.admin_prev)
+    }
+
+    /// The administrative record after a recovery merges two writes (Codex review, PR #132): whichever beacon section
+    /// the cursor rule keeps, the replay record is merged on its own. The last request is that of the record with the
+    /// higher creation time (then the higher id), with its outcome; that time is the higher of the two, so the replay
+    /// floor never goes back; the one before it is the other record's last request, else the earlier ones in order.
+    /// So both writes' last requests stay refused; only with three distinct requests in flight across a stop is the
+    /// oldest one left to the floor and the read window alone.
+    fn merge_admin(&mut self, a: &Beacon, b: &Beacon) {
+        let (hi, lo) = if (b.admin_at, b.admin_id) > (a.admin_at, a.admin_id) { (b, a) } else { (a, b) };
+        let id = hi.admin_id;
+        let prev = [lo.admin_id, hi.admin_prev, lo.admin_prev].into_iter().find(|x| *x != [0; 32] && *x != id).unwrap_or([0; 32]);
+        (self.admin_at, self.admin_id, self.admin_prev, self.admin_sequence, self.admin_sha256) =
+            (hi.admin_at, id, prev, hi.admin_sequence, hi.admin_sha256);
     }
 
     /// Blocks to re-check, ascending: (height, hash, reasons).
@@ -343,6 +368,7 @@ impl Beacon {
                         [
                             ("at".to_string(), Json::Int(self.admin_at)),
                             ("id".to_string(), Json::Str(hex(&self.admin_id))),
+                            ("prevId".to_string(), Json::Str(hex(&self.admin_prev))),
                             ("sequence".to_string(), Json::Int(self.admin_sequence)),
                             ("sha256".to_string(), Json::Str(hex(&self.admin_sha256))),
                         ]
@@ -427,7 +453,7 @@ impl Beacon {
         let marks = v.get("rescanMark")?;
         let floor_reasons = v.get("floorReasons")?.int()?;
         let admin = v.get("admin")?;
-        if !admin.has_exactly(&["at", "id", "sequence", "sha256"]) {
+        if !admin.has_exactly(&["at", "id", "prevId", "sequence", "sha256"]) {
             return None;
         }
         let b = Beacon {
@@ -448,6 +474,7 @@ impl Beacon {
             },
             admin_at: admin.get("at")?.int()?,
             admin_id: hex_of::<32>(admin.get("id")?)?,
+            admin_prev: hex_of::<32>(admin.get("prevId")?)?,
             admin_sequence: admin.get("sequence")?.int()?,
             admin_sha256: hex_of::<32>(admin.get("sha256")?)?,
         };
@@ -823,6 +850,8 @@ impl State {
                     b.pending = o.pending.clone();
                 }
             }
+            // The administrative replay record, independently of the cursor.
+            b.merge_admin(&self.beacon, &c.beacon);
             b
         };
         if beacon != self.beacon {
@@ -1440,7 +1469,7 @@ impl State {
         // trusted, as for the sync time: the id and the caller's window of a few minutes still make each request
         // count once (review finding: otherwise no request could pass until the clock caught up).
         let floor = if self.beacon.admin_at > wall.saturating_add(60) { 0 } else { self.beacon.admin_at };
-        if request.0 <= floor || request.1 == self.beacon.admin_id {
+        if request.0 <= floor || self.beacon.admin_seen(&request.1) {
             return Err(Refused::with("replay", "the request is not newer than the last one processed"));
         }
         let listed = self.listed_keys();
@@ -1476,6 +1505,7 @@ impl State {
         next.beacon.held = false;
         next.beacon.pending.clear();
         next.beacon.last_sync = next.beacon.last_sync.max(wall);
+        next.beacon.admin_prev = self.beacon.admin_id;
         (next.beacon.admin_at, next.beacon.admin_id) = request;
         next.beacon.admin_sequence = a.config.sequence;
         next.beacon.admin_sha256 = super::admin::document_sha256(doc);

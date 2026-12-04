@@ -587,11 +587,15 @@ impl Worker {
             Ok(r) => {
                 record["requestId"] = json!(hex32(&r.id));
                 record["documentSha256"] = json!(hex32(&admin::document_sha256(&r.document)));
-                if r.id == self.st.beacon().admin().1 && self.st.beacon().held() {
+                if self.st.beacon().admin_seen(&r.id) && self.st.beacon().held() {
                     // Processed, but a recovery that merged an unfinished write held configurations again (second
                     // review): said as it is; a new request ends the hold.
                     ended = false;
                     Err(("processed-but-held".into(), "this request was applied, but configurations are held again after a recovery: submit a new request".into()))
+                } else if r.id == self.st.beacon().admin_prev() {
+                    // Processed before the last request: its outcome is not kept, and it changes nothing now.
+                    ended = false;
+                    Err(("already-processed".into(), "this request was processed before the last one".into()))
                 } else if r.id == self.st.beacon().admin().1 {
                     // Processed before a stop that left the request behind: answered again from the state's record.
                     let (sequence, sha) = self.st.beacon().admin_outcome();

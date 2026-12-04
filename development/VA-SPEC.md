@@ -1189,6 +1189,11 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
      idempotent (an applied notice is `skip:revoked`, an adopted configuration `skip:sequence`).
    - In a recovery the section of the unfinished write with the lower cursor is kept (§8.18 item 2). It is held if
      either write was, keeps the earlier sync time, and keeps the held configuration of higher sequence.
+   - The administrative replay record (item 11) is merged on its own, whichever section the cursor rule keeps (Codex
+     review, PR #132). The last request is that of the record with the higher creation time, then the higher id,
+     with its outcome. The other record's last request becomes the one before it, so both stay refused, and the
+     replay floor never goes back. Only with three distinct requests in flight across a stop is the oldest left to
+     the floor and the 600 s read window alone.
 3. **Reorgs and catch-up.**
    - Every read names the hash it must follow.
    - When the cursor is no longer canonical (a reorg, a crash that shortened the chain, rebuilt chain data), the walk
@@ -1315,7 +1320,7 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
      16 MiB less that reserve is refused (`revoked-store-full`), so the reader's progress can always be written.
 9. **State file.** The `beacon` key was added under `pocol-presence-state-v1`. A file without it is refused (`state`);
    none exists anywhere, since B2 ran in no node and no release. Its keys: `admin` (the last administrative request:
-   `at`, `id`, `sequence`, `sha256`), `anchors`, `floorReasons`, `held`, `lastSync`, `pending`, `rescan` (entries `hash`, `height`,
+   `at`, `id`, `prevId`, `sequence`, `sha256`), `anchors`, `floorReasons`, `held`, `lastSync`, `pending`, `rescan` (entries `hash`, `height`,
    `reasons`), `rescanFloor`, and `rescanMark` (`epoch`, `room`, `roots`). Reasons are a mask of roots 1, epoch 2 and
    room 4. An entry's mask is 1 to 7, and the floor's is 0 exactly when there is no floor. The reserve accounts for
    entries of up to 120 bytes.
@@ -1347,14 +1352,17 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
         was corrected) is not trusted, as for the sync time; the request id still makes each request count once.
       - A request already recorded, left behind by a stop between the state write and its removal, is answered
         again as it was: `ok`, with the sequence and document SHA-256 the state recorded with it. If a recovery that
-        merged an unfinished write held configurations again meanwhile, it is answered `processed-but-held`, and a
-        new request ends the hold.
+        merged an unfinished write held configurations again meanwhile, it is answered `processed-but-held` (also for
+        the request before the last one), and a new request ends the hold. The request before the last one is
+        otherwise answered `already-processed`; its outcome is not kept.
       - that the hold is on (`not-held`).
     - On success, one atomic state write does all of the following:
       - adopts the document, if it is newer;
       - ends the hold;
       - drops the superseded held configuration;
-      - records the sync time and the request with its outcome (`admin`: `at`, `id`, `sequence`, `sha256`).
+      - records the sync time and the request with its outcome, keeping the previous request's id (`admin`: `at`,
+        `id`, `prevId`, `sequence`, `sha256`). The last two requests are both refused again (`replay`), and a recovery
+        keeps them whichever cursor it keeps (item 2).
 
       Roots, rotation position, sequence and revocations only move forward. Any refusal changes nothing.
     - **Audit.** A result file (`end-hold.result`) and `pocol_status` `beacon.admin` give the request id, the outcome

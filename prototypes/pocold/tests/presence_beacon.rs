@@ -1521,3 +1521,158 @@ fn early_notices_wait_for_the_walk_near_the_epochs_revocation_bound() {
     let mut st = State::load(&dirs.home(), &compiled).unwrap();
     assert!(st.accept_notice_early(beacon::address(), &call, d.now, 0).unwrap().is_some());
 }
+
+/// Codex review (PR #132): a recovery keeps the administrative replay record whichever beacon section the cursor rule
+/// keeps, with equal cursors, either cursor lower, several unfinished writes, conflicting records and a clock that
+/// was ahead; the hold is re-armed as before, the recorded request is refused again, and every revocation and the
+/// sequence are kept (never rolled back).
+#[test]
+fn a_recovery_keeps_the_administrative_replay_record_independently_of_the_cursor() {
+    let (spec, _) = spec();
+    let d = Docs::new(spec.genesis_hash());
+    let roots = d.roots(&ROOTS);
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
+    let now = d.now;
+    let (c12, c13) = (d.config(12, &SIGNERS, |_| {}), d.config(13, &SIGNERS, |_| {}));
+    let work = Dirs::new("admin-rec-work");
+    // A state derived from `base` by `f`, as the bytes of its file.
+    let derive = |base: &[u8], f: &dyn Fn(&mut State)| -> Vec<u8> {
+        for n in [STATE_FILE, store::TMP_FILE, store::MERGE_FILE] {
+            let _ = std::fs::remove_file(work.home().join(n));
+        }
+        std::fs::write(work.state(), base).unwrap();
+        let mut st = State::load(&work.home(), &compiled).unwrap();
+        f(&mut st);
+        std::fs::read(work.state()).unwrap()
+    };
+    let walk = |n: u64| move |st: &mut State| {
+        for h in 1..=n {
+            st.beacon_mut().advance(h, [h as u8; 32]);
+        }
+        st.save_beacon().unwrap();
+    };
+    let (dr, rr) = (&d, &roots);
+    let revoke = |i: u64| move |st: &mut State| {
+        st.accept_revocation(&dr.notice(1, rr, junk_key(700 + i), &SIGNERS), now, 0).unwrap();
+    };
+    let end = |doc: Vec<u8>, at: u64, id: u8| move |st: &mut State| {
+        st.beacon_mut().set_held(true);
+        st.end_hold(&doc, now, 0, (at, [id; 32])).unwrap();
+    };
+    // The base: held, one revocation.
+    let base = derive(&{
+        drop(State::load(&work.home(), &compiled).unwrap());
+        std::fs::read(work.state()).unwrap()
+    }, &revoke(0));
+    let dirs = Dirs::new("admin-rec");
+    let recover = |main: &[u8], merge: Option<&[u8]>, tmp: Option<&[u8]>| -> State {
+        for n in [STATE_FILE, store::TMP_FILE, store::MERGE_FILE] {
+            let _ = std::fs::remove_file(dirs.home().join(n));
+        }
+        std::fs::write(dirs.state(), main).unwrap();
+        if let Some(m) = merge {
+            std::fs::write(dirs.home().join(store::MERGE_FILE), m).unwrap();
+        }
+        if let Some(t) = tmp {
+            std::fs::write(dirs.home().join(store::TMP_FILE), t).unwrap();
+        }
+        let st = State::load(&dirs.home(), &compiled).unwrap();
+        assert!(!dirs.home().join(store::TMP_FILE).exists() && !dirs.home().join(store::MERGE_FILE).exists());
+        st
+    };
+    let sha12 = pocold::node::presence::admin::document_sha256(&c12);
+    let check = |st: &State, id: u8, prev: u8, held: bool, keys: &[u64]| {
+        assert_eq!(st.beacon().admin().1, [id; 32], "the last request is kept");
+        assert_eq!(st.beacon().admin_prev(), [prev; 32], "the one before it is kept");
+        assert_eq!(st.beacon().held(), held, "held exactly when either write held");
+        for k in keys {
+            assert!(st.revoked().contains_key(&junk_key(700 + k)), "revocation {k} kept");
+        }
+    };
+    // 1. Equal cursors: the main file's section is kept for the cursor; the write's record still wins.
+    let t1 = derive(&base, &end(c12.clone(), now - 30, 0x11));
+    let mut st = recover(&base, None, Some(&t1));
+    check(&st, 0x11, 0, true, &[0]);
+    assert_eq!((st.sequence(), st.beacon().admin_outcome()), (12, (12, sha12)));
+    assert_eq!(st.end_hold(&c12, now, 0, (now - 1, [0x11; 32])).unwrap_err().code, "replay", "the recorded request is refused again");
+    // 2. The main cursor lower than the write's (the main file's section is kept), and the reverse.
+    let low = derive(&base, &walk(3));
+    let high_end = derive(&derive(&base, &walk(8)), &end(c12.clone(), now - 30, 0x12));
+    let st = recover(&low, None, Some(&high_end));
+    check(&st, 0x12, 0, true, &[0]);
+    assert_eq!(st.beacon().cursor().map(|c| c.0), Some(3), "the lower cursor is kept");
+    let high = derive(&base, &walk(8));
+    let low_end = derive(&derive(&base, &walk(3)), &end(c12.clone(), now - 30, 0x13));
+    let st = recover(&high, None, Some(&low_end));
+    check(&st, 0x13, 0, true, &[0]);
+    // 3. Several unfinished writes, each with its own revocation; the later request wins, the earlier one is kept
+    //    as the one before it, in either file order.
+    let w1 = derive(&derive(&base, &revoke(1)), &end(c12.clone(), now - 40, 0x21));
+    let w2 = derive(&derive(&w1, &revoke(2)), &end(c13.clone(), now - 20, 0x22));
+    for (m, t) in [(&w1, &w2), (&w2, &w1)] {
+        let st = recover(&base, Some(m), Some(t));
+        check(&st, 0x22, 0x21, true, &[0, 1, 2]);
+        assert_eq!(st.sequence(), 13, "the successor's sequence, never an older one");
+    }
+    // 4. An older write (lower sequence) after a newer main file: its record and revocation count, its authority
+    //    does not (no rollback).
+    let older = derive(&derive(&base, &revoke(3)), &end(c12.clone(), now - 50, 0x31));
+    let newer = derive(&base, &end(c13.clone(), now - 25, 0x32));
+    let st = recover(&newer, None, Some(&older));
+    check(&st, 0x32, 0x31, false, &[0, 3]);
+    assert_eq!(st.sequence(), 13);
+    // 5. Conflicting records and a clock that was ahead: the higher creation time wins, the other stays refused.
+    let ahead = derive(&base, &end(c12.clone(), now + 7200, 0x41));
+    let behind = derive(&base, &end(c12.clone(), now - 50, 0x42));
+    let mut st = recover(&behind, None, Some(&ahead));
+    check(&st, 0x41, 0x42, false, &[0]);
+    st.beacon_mut().set_held(true);
+    assert_eq!(st.end_hold(&c12, now, 0, (now - 50, [0x42; 32])).unwrap_err().code, "replay", "the other record's request stays refused");
+    assert_eq!(st.end_hold(&c12, now, 0, (now - 10, [0x43; 32])).unwrap(), (12, false), "a new request passes after the clock correction");
+    // Equal creation times, different ids: the higher id wins, the other stays refused.
+    let x = derive(&base, &end(c12.clone(), now - 60, 0x51));
+    let y = derive(&base, &end(c12.clone(), now - 60, 0x52));
+    let mut st = recover(&x, None, Some(&y));
+    check(&st, 0x52, 0x51, false, &[0]);
+    st.beacon_mut().set_held(true);
+    assert_eq!(st.end_hold(&c12, now, 0, (now - 5, [0x51; 32])).unwrap_err().code, "replay");
+}
+
+/// The worker after such a recovery (Codex review, PR #132): the request left behind is answered
+/// `processed-but-held`, the hold stays on, and a new request ends it.
+#[test]
+fn a_request_left_behind_by_a_recovery_that_rearmed_the_hold_is_reported_and_not_applied_again() {
+    use pocold::node::presence::admin;
+    let (spec, c) = spec();
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("admin-rec-worker");
+    let roots = d.roots(&ROOTS);
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, roots.clone(), Some(&d.config(11, &SIGNERS, |_| {}))).unwrap();
+    let c12 = d.config(12, &SIGNERS, |_| {});
+    let now = pocold::node::now_s();
+    let mut st = State::load(&dirs.home(), &compiled).unwrap();
+    let base = std::fs::read(dirs.state()).unwrap();
+    st.end_hold(&c12, now, 0, (now - 5, [0x61; 32])).unwrap();
+    drop(st);
+    // The end-hold write never replaced the main file (a stop before the rename), and its request is still there.
+    std::fs::rename(dirs.state(), dirs.home().join(store::TMP_FILE)).unwrap();
+    std::fs::write(dirs.state(), &base).unwrap();
+    admin::submit(&dirs.home(), &admin::Request { created_at: now - 5, id: [0x61; 32], document: c12.clone() }).unwrap();
+    let mut node = open(&c, &dirs, Some(compiled), 1);
+    let by = Instant::now() + Duration::from_secs(30);
+    let s = loop {
+        node.handle_queued();
+        let s = status(&node);
+        if s["admin"]["result"].is_string() {
+            break s;
+        }
+        assert!(Instant::now() < by, "{s}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(s["admin"]["result"], "processed-but-held", "{s}");
+    let s = settle(&mut node);
+    assert_eq!((s["held"].as_bool(), s["sequence"].as_u64()), (Some(true), Some(12)), "applied once, the hold stays re-armed: {s}");
+    admin::submit(&dirs.home(), &admin::Request { created_at: pocold::node::now_s(), id: [0x62; 32], document: c12 }).unwrap();
+    let s = settle_until(&mut node, |s| s["admin"]["result"] == "ok");
+    assert_eq!((s["held"].as_bool(), s["sequence"].as_u64(), s["admin"]["adopted"].as_bool()), (Some(false), Some(12), Some(false)), "{s}");
+}

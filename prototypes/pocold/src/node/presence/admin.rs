@@ -72,7 +72,8 @@ impl Request {
         }
         let document = v.get("document").and_then(Json::str).and_then(unhex).filter(|d| !d.is_empty() && d.len() <= json::MAX_DOCUMENT);
         match (v.get("createdAt").and_then(Json::int), v.get("requestId").and_then(hex_of::<32>), document) {
-            (Some(created_at), Some(id), Some(document)) => Ok(Request { created_at, id, document }),
+            // An all-zero id is the empty record's: never a request's.
+            (Some(created_at), Some(id), Some(document)) if id != [0; 32] => Ok(Request { created_at, id, document }),
             _ => Err("a field is malformed".into()),
         }
     }
@@ -184,6 +185,7 @@ mod tests {
             text.replace("\"createdAt\"", "\"created\""),
             text.replace(&hex(&r.document), "0x"),
             text.replace(&hex(&r.id), "0x07"),
+            text.replace(&hex(&r.id), &hex(&[0u8; 32])),
         ] {
             assert!(Request::decode(bad.as_bytes()).is_err(), "{bad}");
         }
