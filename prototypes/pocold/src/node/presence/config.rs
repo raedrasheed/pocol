@@ -245,7 +245,7 @@ pub struct Revocation {
 // Field grammar.
 // ---------------------------------------------------------------------------------------------------------------
 
-fn id_ok(v: &str) -> bool {
+pub fn id_ok(v: &str) -> bool {
     (1..=32).contains(&v.len())
         && v.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         && !v.starts_with('-')
