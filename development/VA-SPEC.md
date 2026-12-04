@@ -1382,3 +1382,75 @@ in-process devnet node) and the A13 test in `tests/network_budget.rs`; B2's verd
 13. **Gates kept** (owner decision 2026-12-03): the G1 power-loss drill and the full-pool emergency revocation drill
     stay mandatory before production enablement, and G2 measures the memory on Android devices.
 
+
+### 8.20 The B4 implementation and its choices (for review)
+`pocold::node::geoip` is the observer's GeoIP reader (revision 4 §8, revision 5 §2.6). It reads the existing
+`POCOLGEO` database, format version 1, that `deploy/rewards/pocol_geoip.py build` makes from DB-IP "IP to Country
+Lite". It is node-local and nothing calls it until the observer (B5), so merging B4 changes no running node. Tests:
+`tests/geoip.rs`, against `tests/data/geoip-vectors.json`, which `tests/geoip_vectors.py` regenerates from the Python
+reader itself (CI checks it byte for byte).
+1. **Format** (the Python reader's, unchanged).
+   - A 96-byte header: the magic `POCOLGEO`; u16 version 1; u16 flags 0; the release `YYYY-MM` and one NUL (2000 to
+     2099, months 01 to 12); the SHA-256 of the source CSV; the SHA-256 of the records; u32 IPv4 and IPv6 counts; 4
+     zero bytes.
+   - Then IPv4 records (u32 first, u32 last, 2-letter country; 10 bytes each) and IPv6 records (16 + 16 + 2 bytes).
+   - All integers are big-endian.
+2. **Validation when opened.** A lookup never meets a record that was not checked. Codes:
+   - `io`: the file cannot be read.
+   - `size`: the file is above `MAX_BYTES` (64 MiB, checked before reading), shorter than the header, or not exactly
+     the size its counts give.
+   - `magic`.
+   - `version`: another version, flags or reserved bytes.
+   - `release`.
+   - `digest`: the records do not match the header's SHA-256.
+   - `record`: in either family, a record whose first address is above its last, that does not start strictly after
+     the previous record, or whose country is not two upper-case ASCII letters or is `ZZ`.
+
+   The Python reader checks the records only in `verify()`. The Rust reader accepts exactly what the Python reader's
+   open followed by `verify()` accepts (the vectors' 29 damaged databases).
+   - The source SHA-256 is informational, as in Python: the Stage 3 tools check the DB-IP file against its published
+     hash.
+   - The records digest sits in the same file. It detects damage, not deliberate tampering by someone who can write
+     the file: the database is trusted to the same extent as the observer host's filesystem.
+3. **Memory and speed.** The validated file is held in one buffer of its own size. Opening allocates nothing else;
+   a lookup allocates nothing, and is a binary search on that buffer. The Python reader memory-maps the file; the Rust
+   reader adds no crate, and a file replaced on disk is seen only on the next open (B5's reload policy). Measured at a
+   DB-IP Lite size (300,000 IPv4 and 350,000 IPv6 ranges, 14,900,096 bytes) on this repository's CI-class Linux
+   container, release build:
+   - opening (read, SHA-256, every record checked) takes about 23 ms;
+   - the heap peaks at the file size plus 7 bytes;
+   - 1,000,000 mixed lookups average about 120 to 130 ns.
+
+   B5 adds the database to A13: at most `MAX_BYTES`, and about 15 MB for a DB-IP Lite release.
+4. **Lookups.** These are the Python reader's own rules.
+   - `lookup` returns the country of the last record whose first address is at or below the address, if that
+     record's last address is at or above it. An IPv4-mapped IPv6 address is searched as IPv4. Otherwise it returns
+     nothing.
+   - `public` is the Python reader's `public_address` filter, with the same tables:
+     - IPv4 outside the special ranges;
+     - IPv6 inside 2000::/3 and outside the IETF assignments (Teredo included), 2001:db8::/32, 2002::/16 and
+       3fff::/20.
+   - `locate` applies the filter and then the lookup: nothing for an address that is not public (never looked up);
+     otherwise the country, or "not locatable".
+   - The vectors cover every record edge, every edge of the filter's tables, IPv4-mapped forms, and random addresses
+     in both families. A table changed in one language and not the other fails `--check` or the Rust test.
+5. **Country only, no address kept.** A lookup returns a two-letter code or nothing.
+   - The reader keeps, formats and logs no address.
+   - Refusals name the file and a record index, never an address.
+   - `Debug` shows only the release and the counts.
+
+   The check-in path that will hold the address for about 3 s (revision 4 §8) is B5's.
+6. **The release** (revision 5 §2.6). `check_release` applies the observer's side:
+   - at least `geoip.minRelease` (`db-below-min`);
+   - at most two calendar months older than the current UTC month (`db-too-old`);
+   - not later than the current UTC month (`db-future`).
+
+   These are the aggregator's codes of §8.12. A `minRelease` that is not `YYYY-MM` gives `db-format`.
+7. **Adversarial inputs.** 30,000 random mutations of the vectors' databases were tested: bytes changed, inserted or
+   removed, files cut or extended, header fields rewritten, half of them with the records digest recomputed so that
+   the record checks are reached. The reader never panics, and whatever it accepts answers every lookup as a linear
+   scan does.
+8. **Residuals.**
+   - Country codes are not checked against the ISO list: any two upper-case letters other than `ZZ` pass, as in
+     Python.
+   - The bound applies to one open database; B5 decides how many it holds during a release changeover.

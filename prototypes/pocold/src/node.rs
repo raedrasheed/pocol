@@ -18,6 +18,7 @@ pub mod canon;
 pub mod presence;
 /// Stage 4 PR B3: the chain beacon reader (VA-SPEC §8.7, §8.19); off unless `Limits::beacon` is set.
 pub mod beacon;
+pub mod geoip;
 
 /// D-REORG-REDB: the journal is the off-heap block store. `record_at` reads a block record back by
 /// its frame offset for on-demand body fetch (fork choice and retention stay on resident metadata).
