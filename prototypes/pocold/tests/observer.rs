@@ -1,0 +1,1218 @@
+//! PR B5: observer mode (`pocold::node::observer`, VA-SPEC §8.10–§8.12, §8.21) on an in-process devnet node with the
+//! B3 beacon reader: a miner checking in end to end over TCP (Challenge checked as a miner checks it, Presence,
+//! Result and ticket), attestations batched by `pocol_presence` with the acknowledgement rules of D2 and verified by
+//! `pocol_presenceVerify` (D3), replay, relay and impersonation, revocation races, the GeoIP manager (provenance,
+//! stale and replaced databases, D5 and D6), the notice archive (D7), admission under floods (places, groups, budget,
+//! tickets), privacy, restarts and isolation, with measurements of CPU, memory, threads, fairness and latency.
+//! Test keys only (the B1 vectors' public labels).
+#![cfg(unix)]
+#[path = "support/members.rs"]
+mod members_sweep;
+
+use pocol_lp4_execution::devnet::{self, DevnetConfig};
+use pocol_lp4_execution::txsign::{Key, Tx};
+use pocold::chain::{Chain, Spec};
+use pocold::node::beacon::{self, Settings as BeaconSettings};
+use pocold::node::observer::{self, wire, wire::Msg, Settings, Tune};
+use pocold::node::presence::config::{self, Roots};
+use pocold::node::presence::json::{self, cjson, hex, Json};
+use pocold::node::presence::store::Compiled;
+use pocold::node::{Config, Limits, Node};
+use pocold::types::Block;
+use revm::primitives::{Address, B256, U256};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::io::FromRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------------------------------------------
+// A13 measurement: a process-wide allocation counter (the observer's threads allocate, not the test's).
+// ---------------------------------------------------------------------------------------------------------------
+
+struct Counting;
+static CUR: AtomicI64 = AtomicI64::new(0);
+static PEAK: AtomicI64 = AtomicI64::new(0);
+fn track(d: i64) {
+    let c = CUR.fetch_add(d, Ordering::Relaxed) + d;
+    PEAK.fetch_max(c, Ordering::Relaxed);
+}
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        track(l.size() as i64);
+        std::alloc::System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        track(-(l.size() as i64));
+        std::alloc::System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        track(n as i64 - l.size() as i64);
+        std::alloc::System.realloc(p, l, n)
+    }
+}
+#[global_allocator]
+static A: Counting = Counting;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Documents signed with the vectors' public test keys, for this devnet.
+// ---------------------------------------------------------------------------------------------------------------
+
+const FILE: &str = include_str!("data/presence-vectors.json");
+const CHAIN: u64 = 777_962;
+const DAY: u64 = 86_400;
+const ROOTS: [&str; 3] = ["root-a", "root-b", "root-c"];
+const SIGNERS: [&str; 2] = ["root-a", "root-b"];
+const MINER: &str = "observed";
+
+fn h32(s: &str) -> [u8; 32] {
+    json::unhex_exact::<32>(s).unwrap()
+}
+fn a20(s: &str) -> [u8; 20] {
+    json::unhex_exact::<20>(s).unwrap()
+}
+fn set(v: &mut Json, k: &str, x: Json) {
+    if let Json::Obj(m) = v {
+        m.insert(k.to_string(), x);
+    }
+}
+fn now() -> u64 {
+    pocold::node::now_s()
+}
+
+struct Docs {
+    keys: BTreeMap<String, ([u8; 32], [u8; 20])>,
+    base: Json,
+    genesis: [u8; 32],
+}
+
+impl Docs {
+    fn new(genesis: [u8; 32]) -> Docs {
+        let v: Value = serde_json::from_str(FILE).unwrap();
+        let keys = v["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["name"].as_str().unwrap().to_string(), (h32(k["secret"].as_str().unwrap()), a20(k["address"].as_str().unwrap()))))
+            .collect();
+        let valid = v["configs"].as_array().unwrap().iter().find(|e| e["name"] == "valid").unwrap();
+        let (body, _) = json::parse_envelope(valid["document"].as_str().unwrap().as_bytes()).unwrap();
+        let mut base = json::parse(&body).unwrap();
+        let t = now();
+        set(&mut base, "chainId", Json::Int(CHAIN));
+        set(&mut base, "genesisHash", Json::Str(hex(&genesis)));
+        set(&mut base, "issuedAt", Json::Int(t - DAY));
+        set(&mut base, "notAfter", Json::Int(t + 150 * DAY));
+        // Six months back as the minimum release (the base's 2026-11 may be long ago when this runs; a database three
+        // months old is then refused as db-too-old, not as below the minimum).
+        let month = month_back(t, 6);
+        set(&mut base, "geoip", Json::Obj([("minRelease".to_string(), Json::Str(month))].into()));
+        Docs { keys, base, genesis }
+    }
+    fn key(&self, n: &str) -> Key {
+        Key::from_secret(&self.keys[n].0).unwrap()
+    }
+    fn addr(&self, n: &str) -> [u8; 20] {
+        self.keys[n].1
+    }
+    fn roots(&self) -> Roots {
+        let mut keys: Vec<_> = ROOTS.iter().map(|n| self.addr(n)).collect();
+        keys.sort();
+        Roots { keys, threshold: 2 }
+    }
+    fn envelope(&self, tag: &str, body: &Json) -> Vec<u8> {
+        let raw = cjson(body).unwrap();
+        let d = config::digest(tag, &raw);
+        let mut sigs: Vec<_> = SIGNERS.iter().map(|n| (self.keys[*n].1, self.key(n).sign_hash(&B256::from(d)))).collect();
+        sigs.sort();
+        json::envelope_bytes(&raw, &sigs)
+    }
+    fn config(&self, sequence: u64) -> Vec<u8> {
+        let mut b = self.base.clone();
+        set(&mut b, "sequence", Json::Int(sequence));
+        self.envelope(config::TAG_CONFIG, &b)
+    }
+    fn notice(&self, key: [u8; 20]) -> Vec<u8> {
+        let v = Json::Obj(
+            [
+                ("chainId".to_string(), Json::Int(CHAIN)),
+                ("genesisHash".to_string(), Json::Str(hex(&self.genesis))),
+                ("key".to_string(), Json::Str(hex(&key))),
+                ("rootEpoch".to_string(), Json::Int(1)),
+                ("rootSetHash".to_string(), Json::Str(hex(&self.roots().hash()))),
+                ("schema".to_string(), Json::Str(config::SCHEMA_REVOCATION.into())),
+            ]
+            .into(),
+        );
+        self.envelope(config::TAG_REVOCATION, &v)
+    }
+    fn entry(&self) -> config::Observer {
+        config::check_structure(&self.base).unwrap().observers[0].clone()
+    }
+}
+
+fn month_text(t: u64) -> String {
+    let m = pocold::node::geoip::utc_month_index(t);
+    format!("{}-{:02}", m / 12, m % 12 + 1)
+}
+fn month_back(t: u64, back: u64) -> String {
+    let m = pocold::node::geoip::utc_month_index(t) - back;
+    format!("{}-{:02}", m / 12, m % 12 + 1)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GeoIP databases (POCOLGEO, B4).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// 1.1.1.0/24 AU, 8.8.8.0/24 US, 2001:4860::/32 US; `filler` pads to a size (more AU ranges above 100.0.0.0).
+fn geodb(release: &str, filler: u32) -> Vec<u8> {
+    geodb_v6(release, filler, *b"US")
+}
+fn geodb_v6(release: &str, filler: u32, v6: [u8; 2]) -> Vec<u8> {
+    let mut v4: Vec<(u32, u32, [u8; 2])> = vec![(0x0101_0100, 0x0101_01ff, *b"AU"), (0x0808_0800, 0x0808_08ff, *b"US")];
+    for i in 0..filler {
+        let f = 0x6400_0000 + i * 16;
+        v4.push((f, f + 15, *b"AU"));
+    }
+    let mut body = Vec::new();
+    for (f, l, c) in &v4 {
+        body.extend_from_slice(&f.to_be_bytes());
+        body.extend_from_slice(&l.to_be_bytes());
+        body.extend_from_slice(c);
+    }
+    let f6: u128 = 0x2001_4860u128 << 96;
+    body.extend_from_slice(&f6.to_be_bytes());
+    body.extend_from_slice(&(f6 | ((1u128 << 96) - 1)).to_be_bytes());
+    body.extend_from_slice(&v6);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"POCOLGEO\x00\x01\x00\x00");
+    raw.extend_from_slice(release.as_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&[0x5a; 32]);
+    raw.extend_from_slice(&Sha256::digest(&body));
+    raw.extend_from_slice(&(v4.len() as u32).to_be_bytes());
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(&[0; 4]);
+    raw.extend_from_slice(&body);
+    raw
+}
+
+/// Replaces `path` atomically (a new inode) with `raw` at `mode`.
+fn publish(path: &Path, raw: &[u8], mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, raw).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The devnet, a branch built on a bare chain, and the node under test.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn devnet_cfg() -> DevnetConfig {
+    members_sweep::oracle();
+    let mut c = DevnetConfig::new(CHAIN, now() - 60, &[MINER]);
+    c.nonce_mode = 1;
+    c.hash_rate = 16;
+    c.c = 8;
+    c.d_att = 91;
+    c.r_max = 1;
+    c
+}
+fn spec_of(c: &DevnetConfig) -> Spec {
+    Spec::new(devnet::build(c).unwrap().admit(&pocold::single_host_local()).unwrap().0)
+}
+
+struct Branch {
+    chain: Chain,
+    nonce: u64,
+    ts: u64,
+}
+
+impl Branch {
+    fn new(c: &DevnetConfig) -> Branch {
+        Branch { chain: Chain::new(spec_of(c)), nonce: 0, ts: c.g_ts }
+    }
+    fn beacon(&mut self, kind: u8, doc: &[u8]) -> Vec<u8> {
+        let data = config::beacon_calldata(kind, doc);
+        let head = self.chain.full_entry(&self.chain.head).unwrap();
+        let base = self.chain.child_ctx(&head, 0).unwrap().base_fee;
+        let tx = Tx {
+            chain_id: CHAIN,
+            nonce: self.nonce,
+            max_priority: U256::from(7),
+            max_fee: base * U256::from(2) + U256::from(7),
+            gas: config::intrinsic_gas(&data),
+            to: Some(Address::from(*beacon::address())),
+            value: U256::ZERO,
+            data: data.into(),
+        }
+        .sign_1559(&devnet::account_key("alice"));
+        self.nonce += 1;
+        tx
+    }
+    /// A block as recent as the signed proposer's window allows (parent + 1 ..= parent + d_att): a few seconds old
+    /// when the branch is current, so the head is a fresh anchor.
+    fn extend(&mut self, txs: Vec<Vec<u8>>) -> Block {
+        use pocold::types::*;
+        while self.ts + 2 > now() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.ts = (self.ts + 90).min(now() - 1);
+        let p = self.chain.full_entry(&self.chain.head).unwrap();
+        let key = devnet::miner_identity(MINER).key;
+        let body = Body { txs, evidence: vec![] };
+        let (mut h, _, ctx) = self.chain.build_signed(&p, &key, self.ts, body.clone(), vec![]).unwrap();
+        let tid = template_id(&h.ut_raw);
+        let (lo, hi) = pocold::chain::assignment_range(&ctx, key.address()).unwrap();
+        for nonce in lo..=hi.min(lo.saturating_add(1_000_000)) {
+            if le_target(&pow_hash(&tid, nonce), &ctx.target) {
+                h.nonce = nonce;
+                reseal(&mut h);
+                h.winner_sig = key.sign_hash(&B256::from(pocold::hashes::win_msg(&tid, nonce, &share_root(&h))));
+                reseal(&mut h);
+                let b = Block { header: h, body };
+                let (e, _) = self.chain.validate(&b, None, 0).unwrap();
+                self.chain.insert(e);
+                return b;
+            }
+        }
+        panic!("no solution");
+    }
+}
+
+struct Dirs(PathBuf);
+impl Dirs {
+    fn new(tag: &str) -> Dirs {
+        let d = std::env::temp_dir().join(format!("pocol-observer-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("home")).unwrap();
+        std::fs::create_dir_all(d.join("geo")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for p in [d.clone(), d.join("home"), d.join("geo")] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Dirs(d)
+    }
+    fn home(&self) -> PathBuf {
+        self.0.join("home")
+    }
+    fn geo(&self) -> PathBuf {
+        self.0.join("geo").join("country.bin")
+    }
+}
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The tests run one at a time: the measurements count the observer's threads in the process, and each node's
+/// listener and timings are clearer alone.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+struct World {
+    c: DevnetConfig,
+    dirs: Dirs,
+    d: Docs,
+    br: Branch,
+    n: Node,
+    compiled: Compiled,
+    port: u16,
+    x: [u8; 18],
+    miner: Key,
+    obs_key: Key,
+    tune: Tune,
+    _serial: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+fn settings(w_port: u16, d: &Docs, dirs: &Dirs, c: &DevnetConfig, genesis: [u8; 32], tune: Tune) -> Settings {
+    let a: SocketAddr = format!("127.0.0.1:{w_port}").parse().unwrap();
+    let _ = c;
+    Settings {
+        home: dirs.home(),
+        key: std::sync::Arc::new(d.key("obs-1-active")),
+        id: "obs-1".into(),
+        listen: a,
+        public: vec![a],
+        geoip: dirs.geo(),
+        chain_id: CHAIN,
+        genesis_hash: genesis,
+        tune,
+    }
+}
+
+fn open_node(c: &DevnetConfig, dirs: &Dirs, compiled: &Compiled, obs: Option<Settings>, work: Option<SocketAddr>) -> Node {
+    open_node_rpc(c, dirs, compiled, obs, work, None)
+}
+fn open_node_rpc(c: &DevnetConfig, dirs: &Dirs, compiled: &Compiled, obs: Option<Settings>, work: Option<SocketAddr>, rpc: Option<SocketAddr>) -> Node {
+    let cfg = Config {
+        dir: dirs.0.join("data"),
+        name: "observer-test".into(),
+        miner: None,
+        listen: None,
+        rpc,
+        peers: vec![],
+        stop_at: None,
+        log: false,
+        limits: Limits {
+            r_keep: 8,
+            side_cap: 8,
+            history_window: Some(2),
+            slim_depth: Some(4),
+            beacon: Some(BeaconSettings { home: dirs.home(), compiled: compiled.clone(), start_height: 1 }),
+            observer: obs,
+            work_rpc: work,
+            ..Default::default()
+        },
+    };
+    Node::open(cfg, spec_of(c)).unwrap()
+}
+
+/// Serves the beacon reader until `want` holds of its view.
+fn settle(n: &mut Node, want: impl Fn(&beacon::View) -> bool) {
+    let by = Instant::now() + Duration::from_secs(60);
+    loop {
+        n.handle_queued();
+        if n.beacon().unwrap().view().is_some_and(|v| want(&v)) && n.beacon().unwrap().at_head() {
+            return;
+        }
+        assert!(Instant::now() < by, "the reader did not settle: {}", n.beacon().unwrap().status());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn obs_status(n: &Node) -> Value {
+    n.observer().unwrap().status()
+}
+
+/// Waits (serving the node) until the observer's status satisfies `want`.
+fn wait_status(n: &mut Node, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+    let by = Instant::now() + Duration::from_secs(30);
+    loop {
+        n.handle_queued();
+        let s = obs_status(n);
+        if want(&s) {
+            return s;
+        }
+        assert!(Instant::now() < by, "{what}: {s}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A node with an adopted configuration (sequence 12 through the beacon, the hold ended by a round), a fresh head,
+/// an eligible current-month GeoIP database and the observer listening.
+fn world(tag: &str, edit: impl FnOnce(&mut Tune), db: bool) -> World {
+    world_with(tag, edit, db, None, None)
+}
+fn world_with(tag: &str, edit: impl FnOnce(&mut Tune), db: bool, work: Option<SocketAddr>, rpc: Option<SocketAddr>) -> World {
+    let guard = serial();
+    let c = devnet_cfg();
+    let spec = spec_of(&c);
+    let genesis = spec.genesis_hash();
+    let d = Docs::new(genesis);
+    let dirs = Dirs::new(tag);
+    if db {
+        publish(&dirs.geo(), &geodb(&month_text(now()), 0), 0o644);
+    }
+    let compiled = Compiled::new(CHAIN, genesis, 1, d.roots(), Some(&d.config(11))).unwrap();
+    let port = free_port();
+    let mut tune = Tune { allow_local: true, reload: Duration::from_millis(200), ..Default::default() };
+    edit(&mut tune);
+    let s = settings(port, &d, &dirs, &c, genesis, tune.clone());
+    let mut n = open_node_rpc(&c, &dirs, &compiled, Some(s), work, rpc);
+    let mut br = Branch::new(&c);
+    let call = br.beacon(config::KIND_CONFIG, &d.config(12));
+    let b = br.extend(vec![call]);
+    n.import(b, None).unwrap();
+    settle(&mut n, |_| true);
+    n.beacon().unwrap().round_succeeded();
+    settle(&mut n, |v| v.adopted.as_ref().is_some_and(|a| a.sequence == 12));
+    let b = br.extend(vec![]);
+    n.import(b, None).unwrap();
+    let x = wire::x_bytes(&format!("127.0.0.1:{port}").parse().unwrap());
+    let miner = devnet::miner_identity(MINER).key;
+    let obs_key = d.key("obs-1-active");
+    let mut w = World { c, dirs, d, br, n, compiled, port, x, miner, obs_key, tune, _serial: Some(guard) };
+    wait_status(&mut w.n, "listening", |s| s["state"] == "listening" && s["keyRole"] == "active");
+    if db {
+        wait_status(&mut w.n, "eligible database", |s| s["geoip"]["state"] == "eligible");
+    }
+    w
+}
+
+/// Stops the node, runs `edit` on the directories, and opens it again on a new check-in port (same branch, keys and
+/// knobs); the beacon state is settled, the observer's own state is not waited for.
+fn restart(w: World, edit: impl FnOnce(&Dirs)) -> World {
+    let World { c, dirs, d, br, n, compiled, miner, obs_key, tune, _serial, .. } = w;
+    drop(n);
+    edit(&dirs);
+    let port = free_port();
+    let s = settings(port, &d, &dirs, &c, d.genesis, tune.clone());
+    let mut n = open_node(&c, &dirs, &compiled, Some(s), None);
+    settle(&mut n, |v| v.sequence >= 12);
+    let x = wire::x_bytes(&format!("127.0.0.1:{port}").parse().unwrap());
+    World { c, dirs, d, br, n, compiled, port, x, miner, obs_key, tune, _serial }
+}
+
+impl World {
+    /// A fresh head (the anchor must be younger than about 238 s): blocks until the head is at most 30 s old.
+    fn tick(&mut self) {
+        loop {
+            let b = self.br.extend(vec![]);
+            self.n.import(b, None).unwrap();
+            if self.br.ts + 30 >= now() {
+                return;
+            }
+        }
+    }
+    fn rpc(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        observer::rpc(&self.n.observer().unwrap().handle(), method, &params)
+    }
+    fn poll(&self, ack: Option<u64>) -> Value {
+        self.rpc("pocol_presence", ack.map_or(json!({}), |a| json!({ "ackThrough": a }))).unwrap()
+    }
+    fn verify(&self, batch: &str, last: Option<u64>, accepted: &[String]) -> Value {
+        self.rpc("pocol_presenceVerify", json!({"batch":batch,"lastBatchSeq":last,"acceptedSNonces":accepted})).unwrap()
+    }
+    fn import_notice(&mut self, key: [u8; 20]) {
+        let call = self.br.beacon(config::KIND_REVOCATION, &self.d.notice(key));
+        let b = self.br.extend(vec![call]);
+        self.n.import(b, None).unwrap();
+        settle(&mut self.n, |v| v.revoked.contains_key(&key));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A miner client (what B6 will do), over TCP.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A connection from `from` (any 127.x.y.z, so tests reach several source groups) to the observer.
+fn dial(port: u16, from: Option<Ipv4Addr>) -> TcpStream {
+    let s = match from {
+        None => TcpStream::connect(("127.0.0.1", port)).unwrap(),
+        Some(ip) => unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0);
+            let mut a: libc::sockaddr_in = std::mem::zeroed();
+            a.sin_family = libc::AF_INET as libc::sa_family_t;
+            a.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+            assert_eq!(libc::bind(fd, &a as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32), 0, "bind {ip}");
+            a.sin_port = port.to_be();
+            a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            assert_eq!(libc::connect(fd, &a as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32), 0, "connect");
+            TcpStream::from_raw_fd(fd)
+        },
+    };
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.set_nodelay(true).unwrap();
+    s
+}
+
+fn send(s: &mut TcpStream, m: &Msg) {
+    s.write_all(&wire::encode(m)).unwrap();
+}
+
+/// The next frame, decoded (any type); Err("closed") at EOF.
+fn recv(s: &mut TcpStream) -> Result<Msg, String> {
+    let mut len = [0u8; 4];
+    match s.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof || e.kind() == std::io::ErrorKind::ConnectionReset => return Err("closed".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let n = u32::from_be_bytes(len) as usize;
+    let mut f = len.to_vec();
+    f.resize(4 + n, 0);
+    s.read_exact(&mut f[4..]).map_err(|e| e.to_string())?;
+    // A Config frame may be longer than the 512-byte bound of the other messages (the miner expects it after
+    // GetConfig).
+    let expect: &[u64] = if n > wire::MAX_FRAME_MESSAGE { &[wire::MSG_CONFIG] } else { &[1, 2, 3, 4, 5, 6] };
+    wire::decode(&f, expect).map_err(|e| e.to_string())
+}
+
+fn hello(s: &mut TcpStream, x: [u8; 18], ticket: Vec<u8>) -> [u8; 32] {
+    let mut c_nonce = [0u8; 32];
+    getrandom::getrandom(&mut c_nonce).unwrap();
+    send(s, &Msg::Hello { c_nonce, x, ticket });
+    c_nonce
+}
+
+fn presence_sig(miner: &Key, c: &wire::Challenge) -> [u8; 65] {
+    miner.sign_hash(&B256::from(wire::presence_digest(c.chain_id, &c.genesis_hash, &c.digest(), &miner.address().0 .0)))
+}
+
+/// One check-in as a miner does it: Hello, the Challenge checked under the entry (§8.11), Presence. Returns the
+/// Challenge and the observer's Result (status, ticket).
+fn checkin(w: &World, from: Option<Ipv4Addr>, ticket: Vec<u8>) -> Result<(wire::Challenge, u64, Vec<u8>), String> {
+    let mut s = dial(w.port, from);
+    let c_nonce = hello(&mut s, w.x, ticket);
+    let c = match recv(&mut s)? {
+        Msg::Challenge(c) => *c,
+        Msg::Result { status, .. } => return Err(format!("result {status}")),
+        m => return Err(format!("{m:?}")),
+    };
+    let entry = w.d.entry();
+    let view = w.n.beacon().unwrap().view().unwrap();
+    let revoked = |k: &[u8; 20]| view.revoked.contains_key(k);
+    let mc = wire::MinerContext { chain_id: CHAIN, genesis_hash: w.d.genesis, entry: &entry, revoked: &revoked, now: now(), c_nonce, x: w.x, config_fetch_only: false };
+    wire::miner_check_challenge(&c, &mc).map_err(|e| format!("miner check: {e}"))?;
+    send(&mut s, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c) });
+    match recv(&mut s)? {
+        Msg::Result { status, ticket, .. } => Ok((c, status, ticket)),
+        m => Err(format!("{m:?}")),
+    }
+}
+
+/// The batch handed out now (hex), polling until one is outstanding.
+fn batch_of(w: &World, ack: Option<u64>) -> Value {
+    w.poll(ack)
+}
+
+fn no_ip_text(v: &str) {
+    for ip in ["127.1.0.1", "8.8.8.8", "7f010001", "08080808"] {
+        assert!(!v.contains(ip), "{ip} leaked: {}", &v[..v.len().min(400)]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// End to end.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A miner checks in over TCP (its Challenge passes the miner's checks of §8.11), gets Result 0 and a 56-byte ticket,
+/// and checks in again with it (honoured); `pocol_presence` hands out one batch whose batchSeq was persisted first;
+/// `pocol_presenceVerify` accepts it (`located`, the country from `locate`); the acknowledgement rules of D2 hold
+/// (never above what was handed out, idempotent, deletion), and D3's replay and duplicate rules come from the caller's
+/// state. No address appears in status, batches, verify answers or the observer's files.
+#[test]
+fn a_miner_checks_in_end_to_end_and_its_batch_verifies() {
+    let mut w = world("e2e", |t| t.test_source = Some("8.8.8.8".parse().unwrap()), true);
+    let s = obs_status(&w.n);
+    assert!(s["head"]["eligibleRecords"].as_u64().unwrap() >= 1, "{s}");
+    // The miner's real source is 127.1.0.1; `locate` is asked about 8.8.8.8 (test_source). Neither may appear anywhere.
+    let (c1, status, ticket) = checkin(&w, from(1, 0), vec![]).unwrap();
+    assert_eq!(status, wire::RESULT_ACCEPTED);
+    assert_eq!(ticket.len(), wire::TICKET_LEN);
+    assert_eq!(c1.key, w.obs_key.address().0 .0);
+    assert_eq!(c1.config_sequence, 12);
+    assert_eq!(c1.anchor_hash, w.n.chain.head().hash);
+    let (_, status, ticket2) = checkin(&w, from(1, 0), ticket.clone()).unwrap();
+    assert_eq!(status, wire::RESULT_ACCEPTED);
+    assert_ne!(ticket2, ticket);
+    // The same ticket again: consumed at its first Hello, so not honoured (the check-in proceeds without priority).
+    let (_, status, _) = checkin(&w, from(1, 0), ticket).unwrap();
+    assert_eq!(status, wire::RESULT_ACCEPTED);
+    let s = obs_status(&w.n);
+    assert_eq!((s["counters"]["ticketsHonoured"].as_u64(), s["counters"]["ticketsRefused"].as_u64()), (Some(1), Some(1)), "{s}");
+    assert_eq!(s["counters"]["located"], 3);
+    // The batch: three attestations, persisted before it was handed out.
+    let p = batch_of(&w, None);
+    let seq = p["batchSeq"].as_u64().unwrap();
+    assert_eq!(p["attestations"], 3, "{p}");
+    let file: Value = serde_json::from_slice(&std::fs::read(w.dirs.home().join(observer::FILE_BATCHES)).unwrap()).unwrap();
+    assert_eq!(file["lastBatchSeq"], seq);
+    assert_eq!(file["outstanding"], p["batch"]);
+    // The same batch until acknowledged (one outstanding).
+    assert_eq!(batch_of(&w, None)["batchSeq"], seq);
+    let raw = p["batch"].as_str().unwrap().to_string();
+    let v = w.verify(&raw, None, &[]);
+    assert_eq!(v["ok"], true, "{v}");
+    let verdicts: Vec<&str> = v["attestations"].as_array().unwrap().iter().map(|a| a["verdict"].as_str().unwrap()).collect();
+    assert_eq!(verdicts, ["located", "located", "located"], "{v}");
+    assert_eq!(v["attestations"][0]["country"], "US");
+    assert_eq!(v["attestations"][0]["record"], hex(&w.miner.address().0 .0));
+    // D3: the caller's state decides replay and duplicates.
+    assert_eq!(w.verify(&raw, Some(seq), &[])["code"], "batch-replay");
+    let first = v["attestations"][0]["sNonce"].as_str().unwrap().to_string();
+    let v2 = w.verify(&raw, Some(seq - 1), &[first]);
+    assert_eq!(v2["attestations"][0]["verdict"], "duplicate", "{v2}");
+    // D2: an ack above what was handed out is refused; at it, the batch goes; again, nothing changes.
+    let e = w.rpc("pocol_presence", json!({"ackThrough": seq + 1})).unwrap_err();
+    assert_eq!(e.0, -32602, "{e:?}");
+    let a = w.poll(Some(seq));
+    assert_eq!(a["batch"], Value::Null, "deleted, and no heartbeat is due yet: {a}");
+    assert_eq!(a["ackedThrough"], seq);
+    let a2 = w.poll(Some(seq));
+    assert_eq!((a2["batch"].clone(), a2["ackedThrough"].clone()), (Value::Null, json!(seq)), "idempotent");
+    assert!(w.rpc("pocol_presence", json!({"ackThrough": -1})).is_err());
+    assert!(w.rpc("pocol_presence", json!({"other": 1})).is_err());
+    let file: Value = serde_json::from_slice(&std::fs::read(w.dirs.home().join(observer::FILE_BATCHES)).unwrap()).unwrap();
+    assert_eq!((file["lastBatchSeq"].clone(), file["outstanding"].clone()), (json!(seq), Value::Null));
+    // A new check-in makes the next batch under a higher sequence.
+    w.tick();
+    checkin(&w, from(1, 0), vec![]).unwrap();
+    let p2 = batch_of(&w, None);
+    assert!(p2["batchSeq"].as_u64().unwrap() > seq);
+    // Privacy: nothing names an address.
+    let st = obs_status(&w.n).to_string();
+    no_ip_text(&st);
+    no_ip_text(&w.n.status_json().to_string());
+    no_ip_text(&String::from_utf8_lossy(&std::fs::read(w.dirs.home().join(observer::FILE_BATCHES)).unwrap()));
+    for f in std::fs::read_dir(w.dirs.home()).unwrap() {
+        let f = f.unwrap().path();
+        let b = std::fs::read(&f).unwrap();
+        assert!(!b.windows(4).any(|x| x == [8, 8, 8, 8] || x == [127, 1, 0, 1]), "raw address bytes in {}", f.display());
+        no_ip_text(&String::from_utf8_lossy(&b));
+    }
+    // The batch names the observer's own X, never the miner's address.
+    no_ip_text(p2["batch"].as_str().unwrap());
+    // The consensus path never serves the observer's methods.
+    let r: Value = serde_json::from_str(&pocold::rpc::handle(&mut w.n, br#"{"jsonrpc":"2.0","id":1,"method":"pocol_presence","params":[{}]}"#)).unwrap();
+    assert_eq!(r["error"]["code"], -32601, "{r}");
+}
+
+/// The eligible set the head hook publishes is pocol_getMiners filtered by status 1, not a tomb and bond held or
+/// accruing.
+#[test]
+fn the_eligible_snapshot_matches_the_registry() {
+    let mut w = world("eligible", |_| {}, true);
+    let r: Value = serde_json::from_str(&pocold::rpc::handle(&mut w.n, br#"{"jsonrpc":"2.0","id":1,"method":"pocol_getMiners","params":[]}"#)).unwrap();
+    let want: Vec<String> = r["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["status"] == 1 && m["tomb"] == false && (m["bondState"] == 1 || m["bondState"] == 4))
+        .map(|m| m["id"].as_str().unwrap().to_lowercase())
+        .collect();
+    assert!(!want.is_empty(), "{r}");
+    assert_eq!(obs_status(&w.n)["head"]["eligibleRecords"].as_u64(), Some(want.len() as u64));
+    assert!(want.contains(&hex(&w.miner.address().0 .0)));
+    // A record outside the set is refused not-eligible (Result 2), never attested.
+    let stranger = Key::from_secret(&[7; 32]).unwrap();
+    let mut s = dial(w.port, None);
+    hello(&mut s, w.x, vec![]);
+    let Msg::Challenge(c) = recv(&mut s).unwrap() else { panic!() };
+    send(&mut s, &Msg::Presence { record: stranger.address().0 .0, sig: presence_sig(&stranger, &c) });
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 2, .. })));
+    assert_eq!(obs_status(&w.n)["counters"]["notEligible"], 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Replay, relay, impersonation, address substitution.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// X not in S is Result 4 with no signature (a relay keeping X is refused); a relay rewriting X to the observer's
+/// breaks the miner's x-echo check; a Presence signed for another Challenge, a record mismatch, a second message after
+/// the answer, a late Presence and a Challenge checked under the wrong key or a revoked key all fail, and none is
+/// attested.
+#[test]
+fn relays_substitution_replay_and_impersonation_are_refused() {
+    let mut w = world("relay", |_| {}, true);
+    // X of another address (a relay that the miner dialled forwards its Hello): Result 4, nothing signed.
+    let mut s = dial(w.port, None);
+    let relay_x = wire::x_bytes(&"127.0.0.1:1".parse().unwrap());
+    hello(&mut s, relay_x, vec![]);
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 4, .. })), "x-not-local");
+    // NAT64 form of an S member is in S (D4): here S holds 127.0.0.1:port and its 64:ff9b:: form.
+    let mut s = dial(w.port, None);
+    let nat64 = wire::x_bytes(&format!("[64:ff9b::7f00:1]:{}", w.port).parse().unwrap());
+    hello(&mut s, nat64, vec![]);
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "the NAT64 form of a public IPv4 address is in S");
+    // A relay rewriting X to the observer's: the miner dialled the relay, so its own X differs and x-echo fails.
+    let mut s = dial(w.port, None);
+    let c_nonce = hello(&mut s, w.x, vec![]);
+    let Msg::Challenge(c) = recv(&mut s).unwrap() else { panic!() };
+    let entry = w.d.entry();
+    let none = |_: &[u8; 20]| false;
+    let mc = wire::MinerContext { chain_id: CHAIN, genesis_hash: w.d.genesis, entry: &entry, revoked: &none, now: now(), c_nonce, x: relay_x, config_fetch_only: false };
+    assert_eq!(wire::miner_check_challenge(&c, &mc), Err("x-echo"));
+    // Impersonation: a Challenge checked under an entry naming other keys fails (observer-key).
+    let mut other = entry.clone();
+    other.keys = vec![w.d.addr("obs-2-active")];
+    let mc = wire::MinerContext { entry: &other, x: w.x, ..mc };
+    assert_eq!(wire::miner_check_challenge(&c, &mc), Err("observer-key"));
+    // A Presence signed over another Challenge: refused (record-mismatch), Result 3.
+    let mut s1 = dial(w.port, None);
+    hello(&mut s1, w.x, vec![]);
+    let Msg::Challenge(c1) = recv(&mut s1).unwrap() else { panic!() };
+    send(&mut s, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c1) });
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 3, .. })));
+    // The good Presence on s1, then a replayed Presence on the same connection: nothing more is read.
+    send(&mut s1, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c1) });
+    assert!(matches!(recv(&mut s1), Ok(Msg::Result { status: 0, .. })));
+    let _ = s1.write_all(&wire::encode(&Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c1) }));
+    assert!(recv(&mut s1).is_err(), "closed after the answer");
+    // Replaying an earlier Presence on a new connection: a new Challenge (new sNonce) makes it invalid.
+    let mut s2 = dial(w.port, None);
+    hello(&mut s2, w.x, vec![]);
+    let Msg::Challenge(_) = recv(&mut s2).unwrap() else { panic!() };
+    send(&mut s2, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c1) });
+    assert!(matches!(recv(&mut s2), Ok(Msg::Result { status: 3, .. })));
+    // Late: the connection is held at most PLACE_HOLD, so a Presence after it is never answered.
+    let mut s3 = dial(w.port, None);
+    hello(&mut s3, w.x, vec![]);
+    let Msg::Challenge(c3) = recv(&mut s3).unwrap() else { panic!() };
+    std::thread::sleep(observer::PLACE_HOLD + Duration::from_millis(300));
+    let _ = s3.write_all(&wire::encode(&Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c3) }));
+    assert!(recv(&mut s3).is_err());
+    // A bad frame and an unsupported version.
+    let mut s4 = dial(w.port, None);
+    s4.write_all(&[0, 0, 0x10, 0]).unwrap();
+    assert!(recv(&mut s4).is_err(), "an oversized length closes at once");
+    let mut s5 = dial(w.port, None);
+    let mut f = wire::encode(&Msg::Hello { c_nonce: [1; 32], x: w.x, ticket: vec![] });
+    f[6] = 2; // version 2 (the list's second item)
+    s5.write_all(&f).unwrap();
+    assert!(matches!(recv(&mut s5), Ok(Msg::Result { status: 5, .. })), "unsupported version");
+    // Exactly one attestation came out of all this.
+    w.tick();
+    let p = w.poll(None);
+    assert_eq!(p["attestations"], 1, "{p}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Revocation.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Revocations apply at once (D7 aside, the B3 state is authoritative): a notice for the observer's standby key is
+/// archived and served in configuration fetches (after being verified again); a notice for its active key closes the
+/// connection that waits with a Challenge (no Result), refuses every Hello without signing, and stops batches (the
+/// outstanding one is dropped); a missing or corrupted archive after a restart never restores the revoked key.
+#[test]
+fn revocations_apply_at_once_and_the_archive_never_restores_them() {
+    let mut w = world("revoke", |_| {}, true);
+    // The standby key's notice: archived, served (the active key still answers).
+    let standby = w.d.addr("obs-1-standby");
+    w.import_notice(standby);
+    wait_status(&mut w.n, "archived", |s| s["notices"]["notices"] == 1);
+    w.tick();
+    let mut s = dial(w.port, None);
+    hello(&mut s, w.x, vec![]);
+    let Msg::Challenge(_) = recv(&mut s).unwrap() else { panic!() };
+    send(&mut s, &Msg::GetConfig { from_root_set_hash: w.d.roots().hash(), have_sequence: 12 });
+    let got = recv(&mut s);
+    let Ok(Msg::Config { kind: 2, document }) = got else { panic!("a notice: {got:?} {}", obs_status(&w.n)) };
+    assert_eq!(document, w.d.notice(standby));
+    assert!(recv(&mut s).is_err(), "then closed");
+    // With an older sequence the configuration comes first.
+    let mut s = dial(w.port, None);
+    hello(&mut s, w.x, vec![]);
+    let Msg::Challenge(_) = recv(&mut s).unwrap() else { panic!() };
+    send(&mut s, &Msg::GetConfig { from_root_set_hash: w.d.roots().hash(), have_sequence: 11 });
+    assert!(matches!(recv(&mut s), Ok(Msg::Config { kind: 1, .. })));
+    assert!(matches!(recv(&mut s), Ok(Msg::Config { kind: 2, .. })));
+    // A batch outstanding, and a miner waiting with a Challenge when the active key is revoked.
+    checkin(&w, None, vec![]).unwrap();
+    assert!(w.poll(None)["batch"].is_string());
+    let mut waiting = dial(w.port, None);
+    hello(&mut waiting, w.x, vec![]);
+    let Msg::Challenge(cw) = recv(&mut waiting).unwrap() else { panic!() };
+    let active = w.obs_key.address().0 .0;
+    w.import_notice(active);
+    let t = Instant::now();
+    send(&mut waiting, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &cw) });
+    assert!(recv(&mut waiting).is_err(), "closed without a Result once revoked");
+    assert!(t.elapsed() < Duration::from_secs(2));
+    let mut s = dial(w.port, None);
+    hello(&mut s, w.x, vec![]);
+    assert!(recv(&mut s).is_err(), "no Challenge is signed after the revocation");
+    let p = w.poll(None);
+    assert_eq!((p["batch"].clone(), p["keyRole"].clone()), (Value::Null, json!("key-revoked")), "{p}");
+    assert!(obs_status(&w.n)["counters"]["revokedClosed"].as_u64().unwrap() >= 2);
+    // Restart with the archive corrupted, then with it deleted: the archive is empty, the key stays revoked.
+    for damage in [&b"{\"version\":1,\"notices\":[\"0xzz\"]}"[..], b""] {
+        w = restart(w, |d| {
+            let f = d.home().join(observer::FILE_NOTICES);
+            if damage.is_empty() {
+                let _ = std::fs::remove_file(&f);
+            } else {
+                std::fs::write(&f, damage).unwrap();
+            }
+        });
+        settle(&mut w.n, |v| v.revoked.contains_key(&active));
+        let st = wait_status(&mut w.n, "restarted", |s| s["keyRole"] == "key-revoked");
+        assert_eq!(st["notices"]["state"], if damage.is_empty() { "empty" } else { "corrupt" }, "{st}");
+        let mut s = dial(w.port, None);
+        hello(&mut s, w.x, vec![]);
+        assert!(recv(&mut s).is_err());
+    }
+}
+
+/// The archive serves only notices that verify under the adopted state and whose key that state holds as revoked.
+#[test]
+fn archived_notices_are_verified_again_before_they_are_served() {
+    let w = world("archive", |_| {}, true);
+    let view = w.n.beacon().unwrap().view().unwrap();
+    let standby = w.d.addr("obs-1-standby");
+    let n = w.d.notice(standby);
+    assert_eq!(observer::served_notice_count(&[n.clone()], &view, CHAIN, w.d.genesis), 0, "not revoked in the state: not served");
+    let mut bad = n.clone();
+    let i = bad.len() - 10;
+    bad[i] ^= 1;
+    let mut v2 = (*view).clone();
+    v2.revoked.insert(standby, pocold::node::presence::store::RevokedKey { epoch: 1, listed: true });
+    assert_eq!(observer::served_notice_count(&[n.clone(), bad, b"junk".to_vec()], &v2, CHAIN, w.d.genesis), 1);
+    assert_eq!(observer::served_notice_count(&[n], &v2, CHAIN + 1, w.d.genesis), 0, "another chain");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GeoIP (D5, D6).
+// ---------------------------------------------------------------------------------------------------------------
+
+fn geo(n: &Node) -> Value {
+    obs_status(n)["geoip"].clone()
+}
+
+/// No database: Result 1 with the reason in status. A stale release: still none. An eligible one replacing it
+/// atomically: used. A group-writable or other-owned replacement: refused (provenance), the old one keeps serving.
+/// A replacement with the same size and modification time is still seen (a new inode). A configuration raising
+/// minRelease makes the database in use ineligible at once.
+#[test]
+fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
+    let mut w = world("geoip", |_| {}, false);
+    let st = wait_status(&mut w.n, "no database", |s| s["geoip"]["state"] == "no-eligible-database");
+    assert_eq!(st["geoip"]["reason"], "io", "{st}");
+    assert!(matches!(checkin(&w, None, vec![]), Ok((_, 1, _))), "Result 1 without a database");
+    // Too old (three months back): refused with its code.
+    publish(&w.dirs.geo(), &geodb(&month_back(now(), 3), 0), 0o644);
+    wait_status(&mut w.n, "stale", |s| s["geoip"]["reason"] == "db-too-old");
+    assert!(matches!(checkin(&w, None, vec![]), Ok((_, 1, _))));
+    // Eligible.
+    let good = geodb(&month_text(now()), 0);
+    publish(&w.dirs.geo(), &good, 0o644);
+    let st = wait_status(&mut w.n, "eligible", |s| s["geoip"]["state"] == "eligible");
+    assert_eq!(st["geoip"]["sourceSha256"], hex(&[0x5a; 32]));
+    w.tick();
+    assert!(matches!(checkin(&w, None, vec![]), Ok((_, 0, _))));
+    let loads = geo(&w.n)["loads"].as_u64().unwrap();
+    // Group-writable: provenance; the eligible one stays.
+    publish(&w.dirs.geo(), &geodb(&month_text(now()), 3), 0o664);
+    let st = wait_status(&mut w.n, "provenance", |s| s["geoip"]["lastRefusal"]["code"] == "provenance");
+    assert_eq!(st["geoip"]["state"], "eligible", "{st}");
+    assert_eq!(st["geoip"]["recordsSha256"], hex(&Sha256::digest(&good[96..])));
+    // A directory writable by others: provenance too.
+    use std::os::unix::fs::PermissionsExt;
+    publish(&w.dirs.geo(), &geodb(&month_text(now()), 4), 0o644);
+    std::fs::set_permissions(w.dirs.0.join("geo"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let before = geo(&w.n)["loads"].as_u64().unwrap();
+    wait_status(&mut w.n, "dir provenance", |s| s["geoip"]["loads"].as_u64().unwrap() > before);
+    let st = geo(&w.n);
+    assert_eq!((st["lastRefusal"]["code"].clone(), st["recordsSha256"].clone()), (json!("provenance"), json!(hex(&Sha256::digest(&good[96..])))), "{st}");
+    std::fs::set_permissions(w.dirs.0.join("geo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Same size, same modification time, new content: a new inode, seen and loaded.
+    let same = geodb_v6(&month_text(now()), 0, *b"UZ");
+    assert_eq!(same.len(), good.len());
+    let mtime = std::fs::metadata(w.dirs.geo()).unwrap().modified().unwrap();
+    publish(&w.dirs.geo(), &same, 0o644);
+    let f = std::fs::File::options().write(true).open(w.dirs.geo()).unwrap();
+    f.set_modified(mtime).unwrap();
+    drop(f);
+    let want = hex(&Sha256::digest(&same[96..]));
+    wait_status(&mut w.n, "same size and mtime", |s| s["geoip"]["recordsSha256"] == want.as_str());
+    assert!(geo(&w.n)["loads"].as_u64().unwrap() > loads);
+    // A configuration raising minRelease beyond the database: ineligible at once, Result 1.
+    let mut b = w.d.base.clone();
+    set(&mut b, "geoip", Json::Obj([("minRelease".to_string(), Json::Str(month_text(now() + 40 * DAY)))].into()));
+    set(&mut b, "sequence", Json::Int(13));
+    let doc = w.d.envelope(config::TAG_CONFIG, &b);
+    let call = w.br.beacon(config::KIND_CONFIG, &doc);
+    let blk = w.br.extend(vec![call]);
+    w.n.import(blk, None).unwrap();
+    settle(&mut w.n, |v| v.sequence == 13);
+    wait_status(&mut w.n, "below min", |s| s["geoip"]["reason"] == "db-below-min");
+    w.tick();
+    assert!(matches!(checkin(&w, None, vec![]), Ok((_, 1, _))));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Admission, floods and fairness.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn from(a: u8, b: u8) -> Option<Ipv4Addr> {
+    Some(Ipv4Addr::new(127, a, b, 1))
+}
+
+/// Places per source group: a group holding its places cannot take more, another group still checks in; idle
+/// connections leave after the pre-ticket stage. The challenge budget: without tickets one group runs dry (Result 1)
+/// while another still gets in, and ticket holders keep the reserved share when everyone else is out. A full ticket
+/// table honours no new ticket (no replay, no exclusion: the holder is served without priority).
+#[test]
+fn admission_holds_under_floods_with_fair_shares_and_reserved_tickets() {
+    let w = world(
+        "admission",
+        |t| {
+            t.places = 16;
+            t.per_group = 4;
+            t.challenge_rate = 1;
+            t.challenge_burst = 20;
+            t.group_rate = 1;
+            t.group_burst = 3;
+            t.ticket_ids = 2;
+        },
+        true,
+    );
+    // An attacker group holds its four places idle; the fifth is closed at once; another group checks in.
+    let idle: Vec<TcpStream> = (0..4).map(|_| dial(w.port, from(1, 0))).collect();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut fifth = dial(w.port, from(1, 0));
+    assert!(recv(&mut fifth).is_err(), "over the group's places");
+    let (_, st, ticket_a) = checkin(&w, from(2, 0), vec![]).unwrap();
+    assert_eq!(st, 0);
+    // The idle ones go after the pre-ticket stage.
+    std::thread::sleep(observer::PRE_TICKET + Duration::from_millis(300));
+    let s = obs_status(&w.n);
+    assert!(s["counters"]["helloTimeouts"].as_u64().unwrap() >= 4, "{s}");
+    drop(idle);
+    // The group budget (3 per group): group 3 runs dry and is refused while group 4 still gets in.
+    let mut got = vec![];
+    for _ in 0..5 {
+        got.push(checkin(&w, from(3, 0), vec![]).map(|x| x.1));
+    }
+    assert_eq!(got.iter().filter(|r| matches!(r, Ok(0))).count(), 3, "{got:?}");
+    assert!(got.iter().any(|r| matches!(r, Err(e) if e == "result 1")), "{got:?}");
+    assert!(matches!(checkin(&w, from(4, 0), vec![]), Ok((_, 0, _))), "another group is unaffected");
+    // The global budget (20, of which 5 reserved): drain it with many groups, then a ticket holder still gets in.
+    let mut refused = 0;
+    for g in 10..40 {
+        if checkin(&w, from(g, 0), vec![]).is_err() {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+    let (_, st, ticket_b) = checkin(&w, from(2, 0), ticket_a).unwrap();
+    assert_eq!(st, 0, "the reserved share admits a ticket holder");
+    // The ticket table (2 ids): fill it, then a new ticket is not honoured, and the check-in waits like any other.
+    let (_, _, ticket_c) = checkin(&w, from(2, 0), ticket_b).unwrap();
+    let r = checkin(&w, from(2, 0), ticket_c.clone());
+    let s = obs_status(&w.n);
+    assert!(s["counters"]["ticketsRefused"].as_u64().unwrap() >= 1, "a full table honours no new ticket: {s} {r:?}");
+}
+
+/// Measurements (reported): a flood of check-ins from many groups at full budget, then idle connections at every
+/// place: CPU per check-in, the latency of an honest check-in during the flood, threads, memory against the A13
+/// term, and the consensus thread's hook cost.
+#[test]
+fn measurements_under_load() {
+    let mut w = world(
+        "measure",
+        |t| {
+            t.challenge_rate = 100_000;
+            t.challenge_burst = 100_000;
+            t.group_rate = 100_000;
+            t.group_burst = 100_000;
+        },
+        true,
+    );
+    PEAK.store(CUR.load(Ordering::Relaxed), Ordering::Relaxed);
+    let base = PEAK.load(Ordering::Relaxed);
+    let cpu = || {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1e6 + ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1e6
+    };
+    // 400 check-ins from 8 client threads in 40 groups.
+    let (port, x, d_gen) = (w.port, w.x, w.d.genesis);
+    let t0 = Instant::now();
+    let c0 = cpu();
+    let lat = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let threads: Vec<_> = (0..8u8)
+        .map(|k| {
+            let lat = lat.clone();
+            std::thread::spawn(move || {
+                let miner = devnet::miner_identity(MINER).key;
+                for i in 0..50u8 {
+                    let t = Instant::now();
+                    let mut s = dial(port, Some(Ipv4Addr::new(127, 50 + (i % 5) + 5 * k, 0, 1)));
+                    let mut c_nonce = [0u8; 32];
+                    getrandom::getrandom(&mut c_nonce).unwrap();
+                    send(&mut s, &Msg::Hello { c_nonce, x, ticket: vec![] });
+                    let Ok(Msg::Challenge(c)) = recv(&mut s) else { continue };
+                    assert_eq!(c.genesis_hash, d_gen);
+                    send(&mut s, &Msg::Presence { record: miner.address().0 .0, sig: presence_sig(&miner, &c) });
+                    if let Ok(Msg::Result { status: 0, .. }) = recv(&mut s) {
+                        lat.lock().unwrap().push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let used = cpu() - c0;
+    let mut l = lat.lock().unwrap().clone();
+    l.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let ok = l.len();
+    assert!(ok >= 390, "{ok} of 400 accepted");
+    let p = |q: f64| l[((ok as f64 * q) as usize).min(ok - 1)];
+    // Every place held idle by attackers in many groups: an honest check-in still gets through once they time out.
+    let idle: Vec<TcpStream> = (0..observer::PLACES).map(|i| dial(w.port, from(100 + (i / 16) as u8, 0))).collect();
+    std::thread::sleep(Duration::from_millis(50));
+    let t1 = Instant::now();
+    let honest = loop {
+        if let Ok(r) = checkin(&w, from(200, 0), vec![]) {
+            break r;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(5), "an honest miner got in after the idle ones left");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(honest.1, 0);
+    let wait_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    drop(idle);
+    let peak = PEAK.load(Ordering::Relaxed) - base;
+    let a13 = pocold::resources::observer_memory(&Limits { observer: Some(settings(w.port, &w.d, &w.dirs, &w.c, w.d.genesis, Tune::default())), ..Default::default() }).unwrap();
+    let threads = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter(|t| std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|c| c.trim() == "observer" || c.trim() == "observer-geoip"))
+        .count();
+    w.tick();
+    let s = obs_status(&w.n);
+    let p_out = w.poll(None);
+    eprintln!(
+        "B5 MEASURE: {ok} check-ins in {wall:.2} s ({:.0}/s); process CPU {:.3} s ({:.2} ms per check-in, client side included); latency ms p50 {:.2} p99 {:.2} max {:.2}; honest check-in after a full idle flood waited {wait_ms:.0} ms; observer threads {threads}; allocation peak above start {} KiB (A13 term {} MiB); hook mean {} us max {} us; listener loop max {} us; first batch {} attestations",
+        ok as f64 / wall,
+        used,
+        used * 1000.0 / ok as f64,
+        p(0.5),
+        p(0.99),
+        l[ok - 1],
+        peak / 1024,
+        a13 >> 20,
+        s["hook"]["microsMean"],
+        s["hook"]["microsMax"],
+        s["counters"]["loopMicrosMax"],
+        p_out["attestations"]
+    );
+    assert_eq!(threads, 2, "the listener and the GeoIP manager, nothing per connection");
+    assert!((peak as u128) < a13, "within the A13 term");
+    assert!(p(0.99) < 1000.0, "p99 {}", p(0.99));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Batches across restarts, failures and isolation.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The batchSeq survives a restart and only grows; the outstanding batch is handed out again after a restart, and an
+/// ack before it was handed out in this run is refused (never delete what was not sent); an unwritable home refuses
+/// to hand out a batch (its attestations stay pending) and the node imports on; a malformed batch file stops
+/// batching, not the node.
+#[test]
+fn batches_survive_restarts_and_failures_never_reach_the_node() {
+    let mut w = world("restart", |_| {}, true);
+    checkin(&w, None, vec![]).unwrap();
+    let seq = w.poll(None)["batchSeq"].as_u64().unwrap();
+    w = restart(w, |_| {});
+    wait_status(&mut w.n, "listening", |s| s["state"] == "listening");
+    let e = w.rpc("pocol_presence", json!({"ackThrough": seq})).unwrap_err();
+    assert_eq!(e.0, -32602, "not handed out in this run yet");
+    let p = w.poll(None);
+    assert_eq!(p["batchSeq"], seq, "the outstanding batch again: {p}");
+    let a = w.poll(Some(seq));
+    assert_eq!(a["ackedThrough"], seq);
+    // A heartbeat follows at once (when the last one was made is not kept across a restart); acknowledge it.
+    let hb = a["batchSeq"].as_u64().unwrap();
+    assert!(hb > seq && a["attestations"] == 0, "{a}");
+    assert_eq!(w.poll(Some(hb))["batch"], Value::Null);
+    // A batch file that cannot be replaced (a directory in its place; the tests may run as root, which ignores
+    // permissions): no batch is handed out, nothing is lost, the node imports on.
+    w.tick();
+    wait_status(&mut w.n, "eligible", |s| s["geoip"]["state"] == "eligible");
+    checkin(&w, None, vec![]).unwrap();
+    let bf = w.dirs.home().join(observer::FILE_BATCHES);
+    std::fs::remove_file(&bf).unwrap();
+    std::fs::create_dir_all(bf.join("blocker")).unwrap();
+    let e = w.rpc("pocol_presence", json!({})).unwrap_err();
+    assert_eq!(e.0, -32000, "{e:?}");
+    let h0 = w.n.chain.head().height;
+    w.tick();
+    assert_eq!(w.n.chain.head().height, h0 + 1, "the node imports on");
+    std::fs::remove_dir_all(&bf).unwrap();
+    let p = w.poll(None);
+    assert_eq!(p["attestations"], 1, "kept pending, handed out once writable: {p}");
+    assert!(p["batchSeq"].as_u64().unwrap() > hb);
+    // A malformed batch file: batching stops (status failed), the node runs.
+    let w = restart(w, |d| std::fs::write(d.home().join(observer::FILE_BATCHES), b"{\"version\":1,\"lastBatchSeq\":\"x\"}").unwrap());
+    let s = obs_status(&w.n);
+    assert_eq!((s["state"].clone(), s["code"].clone()), (json!("failed"), json!("batch-state")), "{s}");
+    assert!(w.rpc("pocol_presence", json!({})).is_err());
+}
+
+/// Settings the observer refuses (a public address outside the filter) fail only the observer.
+#[test]
+fn refused_settings_fail_only_the_observer() {
+    let _g = serial();
+    let c = devnet_cfg();
+    let spec = spec_of(&c);
+    let d = Docs::new(spec.genesis_hash());
+    let dirs = Dirs::new("refused");
+    let compiled = Compiled::new(CHAIN, spec.genesis_hash(), 1, d.roots(), Some(&d.config(11))).unwrap();
+    let mut s = settings(free_port(), &d, &dirs, &c, spec.genesis_hash(), Tune::default());
+    s.public = vec!["127.0.0.1:1".parse().unwrap()];
+    let mut n = open_node(&c, &dirs, &compiled, Some(s), None);
+    let st = obs_status(&n);
+    assert_eq!((st["state"].clone(), st["code"].clone()), (json!("failed"), json!("settings")), "{st}");
+    let mut br = Branch::new(&c);
+    let b = br.extend(vec![]);
+    n.import(b, None).unwrap();
+    assert_eq!(n.chain.head().height, 1);
+    // Without the beacon, observer mode is refused at open.
+    let cfg = Config {
+        dir: dirs.0.join("data2"),
+        name: "x".into(),
+        miner: None,
+        listen: None,
+        rpc: None,
+        peers: vec![],
+        stop_at: None,
+        log: false,
+        limits: Limits { observer: Some(settings(free_port(), &d, &dirs, &c, spec.genesis_hash(), Tune::default())), ..Default::default() },
+    };
+    assert!(Node::open(cfg, spec_of(&c)).err().unwrap().contains("needs the presence anchors"));
+}
+
+/// Default limits allocate nothing for the observer and count nothing in A13.
+#[test]
+fn observer_mode_is_off_by_default_and_costs_nothing() {
+    let _g = serial();
+    let l = Limits::default();
+    assert!(l.observer.is_none());
+    assert_eq!(pocold::resources::observer_threads(&l), 0);
+    assert_eq!(pocold::resources::observer_memory(&l), Some(0));
+    assert!(!observer::RELEASE_HAS_ANCHORS);
+}
+
+/// The work port serves the observer's methods to loopback callers; the main RPC port refuses them (-32601).
+#[test]
+fn the_work_port_serves_the_presence_methods_and_the_main_port_does_not() {
+    let work: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let rpc: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut w = world_with("work", |_| {}, true, Some(work), Some(rpc));
+    w.n.start_network().unwrap();
+    let cfgn = &mut w.n;
+    let post = |a: SocketAddr, body: &str| -> String {
+        let mut s = TcpStream::connect(a).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(s, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let body = r#"{"jsonrpc":"2.0","id":7,"method":"pocol_presence","params":[{}]}"#;
+    let r = post(work, body);
+    assert!(r.contains("\"id\":7") && r.contains("\"result\"") && r.contains("\"observerId\":\"obs-1\""), "{r}");
+    let r = post(work, r#"{"jsonrpc":"2.0","id":8,"method":"pocol_presenceVerify","params":[{"batch":"0x00"}]}"#);
+    assert!(r.contains("\"code\":\"batch-rlp\"") || r.contains("batch-"), "{r}");
+    // The main port: the request goes to the consensus thread, which does not know the method.
+    let h = std::thread::spawn(move || post(rpc, body));
+    let by = Instant::now() + Duration::from_secs(20);
+    while !h.is_finished() {
+        cfgn.handle_queued();
+        assert!(Instant::now() < by);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let r = h.join().unwrap();
+    assert!(r.contains("-32601"), "{r}");
+}

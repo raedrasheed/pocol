@@ -83,6 +83,12 @@ impl Database {
     /// be replaced in between, it is opened without blocking (Unix: `O_NONBLOCK`, so a FIFO raced in cannot block the
     /// open) and the opened descriptor itself is checked before anything is read (Codex review, PR #133).
     pub fn open(path: &Path) -> Result<Database, Refused> {
+        Database::open_checked(path, &|_| Ok(()))
+    }
+
+    /// [`Database::open`], with `trusted` also applied to the opened descriptor's metadata before anything is read
+    /// (B5: the observer's provenance rule, D5); a refusal is code `provenance`.
+    pub fn open_checked(path: &Path, trusted: &dyn Fn(&std::fs::Metadata) -> Result<(), String>) -> Result<Database, Refused> {
         let name = path.display();
         let io = |e: std::io::Error| refused("io", format!("{name}: {e}"));
         let regular = |m: &std::fs::Metadata| {
@@ -96,7 +102,9 @@ impl Database {
         };
         regular(&std::fs::metadata(path).map_err(io)?)?;
         let file = open_nonblocking(path).map_err(io)?;
-        let len = regular(&file.metadata().map_err(io)?)?;
+        let meta = file.metadata().map_err(io)?;
+        let len = regular(&meta)?;
+        trusted(&meta).map_err(|e| refused("provenance", format!("{name}: {e}")))?;
         let mut raw = Vec::with_capacity(len as usize);
         file.take(len).read_to_end(&mut raw).map_err(io)?;
         if raw.len() as u64 != len {

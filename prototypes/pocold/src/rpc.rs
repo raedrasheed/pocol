@@ -622,22 +622,27 @@ impl Server{
 }
 /// Connection threads are joined by the acceptor before their slot is reused, so at most
 /// conn_max connection threads exist, exiting ones included (A13 thread inventory).
-pub fn serve(addr:SocketAddr,node:SyncSender<Event>,light:LightLane,limits:Limits)->Result<(),String>{serve_all(Some(addr),None,node,light,limits)}
+pub fn serve(addr:SocketAddr,node:SyncSender<Event>,light:LightLane,limits:Limits)->Result<(),String>{serve_all(Some(addr),None,node,light,limits,None)}
 /// The main RPC port (`main`) and the V3-30 work port (`work`, WORK_METHODS only), each with its acceptor thread; both
 /// bind loopback only and are bound before either acceptor starts. Their connection threads, exiting ones included,
 /// are at most conn_max in all (`Server::conns`), the work port's at most WORK_CONN_MAX of them. Each acceptor joins the
 /// finished connection threads of both ports before it counts, so a finished thread holds a place only until the next
 /// client of either port arrives.
-pub fn serve_all(main:Option<SocketAddr>,work:Option<SocketAddr>,node:SyncSender<Event>,light:LightLane,limits:Limits)->Result<(),String>{
+///
+/// Stage 4 PR B5 (D2, D3): with observer mode (`presence`), the work port also serves pocol_presence and
+/// pocol_presenceVerify (`node::observer::RPC_METHODS`), answered on the connection thread itself, never on the
+/// consensus thread; the main port never serves them (-32601), so neither a reverse proxy nor a gateway allowlist in
+/// front of it reaches them.
+pub fn serve_all(main:Option<SocketAddr>,work:Option<SocketAddr>,node:SyncSender<Event>,light:LightLane,limits:Limits,presence:Option<crate::node::observer::Handle>)->Result<(),String>{
     for a in [main,work].into_iter().flatten(){if !a.ip().is_loopback(){return Err("RPC binds loopback only".into())}}
     let bind=|a:SocketAddr|TcpListener::bind(a).map_err(|e|format!("rpc bind {a}: {e}"));
     let (lm,lw)=(main.map(bind).transpose()?,work.map(bind).transpose()?);
     let srv=Arc::new(Server::new());
-    if let Some(l)=lm{accept(l,false,node.clone(),light.clone(),limits.clone(),srv.clone())?;}
-    if let Some(l)=lw{accept(l,true,node,light,limits,srv)?;}
+    if let Some(l)=lm{accept(l,false,node.clone(),light.clone(),limits.clone(),srv.clone(),None)?;}
+    if let Some(l)=lw{accept(l,true,node,light,limits,srv,presence)?;}
     Ok(())
 }
-fn accept(l:TcpListener,work:bool,node:SyncSender<Event>,light:LightLane,limits:Limits,srv:Arc<Server>)->Result<(),String>{
+fn accept(l:TcpListener,work:bool,node:SyncSender<Event>,light:LightLane,limits:Limits,srv:Arc<Server>,presence:Option<crate::node::observer::Handle>)->Result<(),String>{
     let (name,own_max)=if work{("rpc-work",WORK_CONN_MAX)}else{("rpc",limits.conn_max)};
     crate::threads::spawn(name,crate::threads::IO_STACK,move||{
         let mut next=0u64;
@@ -663,9 +668,9 @@ fn accept(l:TcpListener,work:bool,node:SyncSender<Event>,light:LightLane,limits:
                 // Closed without reading or lingering: the acceptor never waits on a refused client.
                 let _=s.set_write_timeout(Some(Duration::from_millis(100)));let _=write_reply(&mut s,503,"{}");continue
             }
-            let (n,lt,lim,srv2)=(node.clone(),light.clone(),limits.clone(),srv.clone());
+            let (n,lt,lim,srv2,pr)=(node.clone(),light.clone(),limits.clone(),srv.clone(),presence.clone());
             COUNTERS.active.fetch_add(1,Ordering::SeqCst);
-            match crate::threads::spawn(format!("{name}-{id}"),crate::threads::IO_STACK,move||{let _=conn(s,n,lt,&lim,&srv2,work);COUNTERS.active.fetch_sub(1,Ordering::SeqCst);}){
+            match crate::threads::spawn(format!("{name}-{id}"),crate::threads::IO_STACK,move||{let _=conn(s,n,lt,&lim,&srv2,work,pr.as_ref());COUNTERS.active.fetch_sub(1,Ordering::SeqCst);}){
                 Ok(h)=>conns.push((h,work)),Err(_)=>{COUNTERS.active.fetch_sub(1,Ordering::SeqCst);}
             }
         }
@@ -685,7 +690,7 @@ fn read_until(s:&mut TcpStream,tmp:&mut [u8],deadline:Instant)->std::io::Result<
 thread_local!{static LATE_WAKE:std::cell::RefCell<Option<(Sender<u8>,mpsc::Receiver<()>)>>=const{std::cell::RefCell::new(None)};}
 #[cfg(test)]
 fn late_wake(point:u8){LATE_WAKE.with(|h|if let Some((at,go))=&*h.borrow(){let _=at.send(point);let _=go.recv();})}
-fn conn(mut s:TcpStream,node:SyncSender<Event>,light:LightLane,l:&Limits,srv:&Server,work:bool)->std::io::Result<()>{
+fn conn(mut s:TcpStream,node:SyncSender<Event>,light:LightLane,l:&Limits,srv:&Server,work:bool,presence:Option<&crate::node::observer::Handle>)->std::io::Result<()>{
     // SO_SNDBUF (network.md:190) is SEND_SOCK_BUF, set by the acceptor (`serve`) before this thread
     // starts, and the SendPacer writes at most SEND_SOCK_BUF per call: A, the bytes the socket has
     // accepted, runs at most the send buffer plus the client's receive window ahead of its reads.
@@ -725,6 +730,9 @@ fn conn(mut s:TcpStream,node:SyncSender<Event>,light:LightLane,l:&Limits,srv:&Se
     }
     let mut body=Vec::with_capacity(len);body.extend_from_slice(&buf[head_end..buf.len().min(head_end+len)]);drop(buf);
     while body.len()<len{let want=(len-body.len()).min(READ_CHUNK);let n=read_until(&mut s,&mut tmp[..want],deadline)?;if n==0{break}body.extend_from_slice(&tmp[..n]);}
+    // B5: the observer's methods on the work port (loopback peers without Origin, checked above), here on this
+    // connection thread; a request for another method continues as before.
+    if let (true,Some(h))=(work,presence){if let Some(answer)=presence_call(h,&body){return respond(&mut s,200,&answer)}}
     // Stage 2 (network.md:231): the per-connection token bucket on this connection's one request (k
     // tokens; a batch over BATCH_MAX is left to its -32600 check). Insufficient is -32021 {rate,
     // retryAfterMs} without admission or run. ORIGIN_DENY (A10) applies to the request and to every
@@ -778,6 +786,20 @@ fn conn(mut s:TcpStream,node:SyncSender<Event>,light:LightLane,l:&Limits,srv:&Se
     // reservation beyond SEND_MAX(size); `r` stays alive across the write, holding the reservation.
     // A BATCH_WALL close is immediate (network.md:282); an answer that was sent ends with `linger`.
     match r{Some(r) if r.close=>Ok(()),Some(r)=>{pace_write(&mut s,r.body.as_bytes(),l,r.batch_from)?;linger(&mut s);Ok(())},None=>respond(&mut s,504,"{}")}
+}
+/// B5: a single JSON-RPC request for one of `node::observer::RPC_METHODS`, answered; None for anything else (a
+/// batch, another method, or a body that is not one JSON object), which the work port handles as before.
+fn presence_call(h:&crate::node::observer::Handle,body:&[u8])->Option<String>{
+    if json_values(body)>JSON_VALUES_MAX{return None}
+    let v:Value=serde_json::from_slice(body).ok()?;
+    let m=v.get("method")?.as_str()?;
+    if !crate::node::observer::RPC_METHODS.contains(&m){return None}
+    let id=id_of(&v);
+    let params=v.get("params").cloned().unwrap_or(Value::Null);
+    Some(match crate::node::observer::rpc(h,m,&params){
+        Ok(r)=>json!({"jsonrpc":"2.0","id":id,"result":r}).to_string(),
+        Err((code,message))=>json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}).to_string(),
+    })
 }
 /// How long, at most, a connection drains unread input after its answer before it is closed.
 pub const LINGER:Duration=Duration::from_millis(500);
@@ -1449,7 +1471,7 @@ mod tests{
             let (events,backend)=mpsc::sync_channel(1);let (light,_light_rx)=mpsc::sync_channel(1);
             let queued=Arc::new(AtomicUsize::new(0));let held=queued.clone();
             let limits=Limits{work_deadline:Duration::from_secs(1),queue_wait:Duration::from_secs(30),..Default::default()};let queue_wait=limits.queue_wait;
-            let connection=std::thread::spawn(move||conn(socket,events,LightLane{tx:light,wake:Arc::new(AtomicBool::new(false))},&limits,&Server{queued:held,..Server::new()},false));
+            let connection=std::thread::spawn(move||conn(socket,events,LightLane{tx:light,wake:Arc::new(AtomicBool::new(false))},&limits,&Server{queued:held,..Server::new()},false,None));
             let request=match backend.recv_timeout(Duration::from_secs(5)).unwrap(){Event::Rpc(q)=>q,_=>panic!("expected RPC work")};
             assert!(!request.light);assert!(request.admit(queue_wait).is_ok(),"backend takes the request before its deadline");
             // Do not send a backend reply or release its body before observing
@@ -1488,7 +1510,7 @@ mod tests{
             let (at_tx,at)=mpsc::channel();let (go,go_rx)=mpsc::channel();
             let connection=std::thread::spawn(move||{
                 LATE_WAKE.with(|h|*h.borrow_mut()=Some((at_tx,go_rx)));
-                conn(socket,events,LightLane{tx:light,wake:Arc::new(AtomicBool::new(false))},&limits,&Server::new(),false)
+                conn(socket,events,LightLane{tx:light,wake:Arc::new(AtomicBool::new(false))},&limits,&Server::new(),false,None)
             });
             let request=match backend.recv_timeout(Duration::from_secs(10)).unwrap(){Event::Rpc(q)=>q,_=>panic!("expected RPC work")};
             assert!(request.admit(queue_wait).is_ok(),"the node takes the request at once");
