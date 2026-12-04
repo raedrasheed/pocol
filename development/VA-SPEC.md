@@ -1495,12 +1495,13 @@ B3 beacon reader, miners checking in over TCP).
      answer; no adopted configuration, no entry or an unlisted key answers Result 1;
    - the anchor (the newest canonical block; a Challenge is never issued when now + 2 s would pass `notAfter` =
      anchor time + 240 s), else Result 1;
-   - room for the attestation (2,000 waiting at most) and for the answered sNonces, else Result 1;
+   - room for the attestation (2,000 waiting at most, plus up to 200 of a stale batch put back for re-signing) and
+     for the answered sNonces, else Result 1;
    - a ticket, if any, checked (macA, expiry, an id not seen); it is consumed only when its Challenge is granted;
    - the challenge budget: a global bucket (128 a second, 256 deep) of which 25% is reserved for ticket holders (C),
      and two buckets per source group (4 a second, 16 deep each): one for its Hellos without a ticket, one for its
-     ticket holders, so a group gets at most 4 Challenges a second of each kind; else Result 1 with a retry of 5 to
-     30 s. A Hello refused for budget costs nothing, so an honest group above its rate (a carrier-grade NAT) is still
+     ticket holders, so a group gets at most 4 Challenges a second of each kind after a burst of 16; else Result 1
+     with a retry of 5 to 30 s. A Hello refused for budget costs nothing, so an honest group above its rate (a carrier-grade NAT) is still
      served at its rate.
 
    Failures are charged to the source group, never to a record: a bad frame, a late Hello, X not in S, a Challenge
@@ -1510,9 +1511,12 @@ B3 beacon reader, miners checking in over TCP).
    bucket goes no lower than minus its depth. A Challenge an attacker wastes thus costs its group two tokens. A
    connection is held at most 3 s
    (a configuration fetch 15 s); a frame longer than 512 bytes closes it; nothing more is read after the observer
-   answered. Unsupported versions get Result 5. The secrets (group key, ticket key) and every sNonce and ticket id
-   come from the OS generator; if it fails the listener does not start (`randomness`), or answers Result 1 without
-   charging anyone. A group may be served at most 2 of the 16 configuration fetches at once.
+   answered (its last frame may take another 0.5 s to leave). Unsupported versions get Result 5. The secrets (group
+   key, ticket key) and every sNonce and ticket id come from the OS generator: if it fails at start the listener does
+   not start (`randomness`); for an sNonce it answers Result 1 without charging anyone; for a ticket id the answer
+   carries no ticket; at the hourly rotation the previous key is kept. A group may be served at most 2 of the 16
+   configuration fetches at once (connections accepted under the previous hour's key, at most 3 s old at the
+   rotation, are counted only globally).
 4. **Presence.** Only under the entry's active key, with an unexpired configuration and the entry inside its window
    (else Result 3), and with the Challenge's `configSequence` still the adopted one. `late` is measured on the
    monotonic clock from the moment the Challenge was written (more than 2 s: Result 3), then the checks of §8.11 in
@@ -1596,18 +1600,20 @@ B3 beacon reader, miners checking in over TCP).
 11. **A13** (`resources::observer_memory`, with `Limits::observer` only): two GeoIP buffers of 64 MiB and the
     validation overhead; the listener's places, frame buffers and configuration fetches; the group, ticket and
     sNonce tables; the waiting attestations, one outstanding batch and the one being made; the eligible snapshot
-    (twice) and the anchor ring; the records within the record gap; two verify calls. About 176 MiB in all at the
+    (twice) and the anchor ring; the records within the record gap; one frame set per configuration fetch; two
+    verify calls. About 193 MiB in all at the
     defaults, 128 MiB of it the two database buffers; two threads of 1 MiB stack.
-12. **Measurements** (`tests/observer.rs`, one 4-core host, release build, three runs):
-    - 400 check-ins from 8 client threads in 40 source groups: 0.07–0.08 s (4,900–6,100 a second), 0.27–0.32 ms of
-      process CPU per check-in (client side included), latency p50 1.1–1.6 ms, p99 2.6–3.4 ms; the listener's longest
-      turn 19–32 ms (a turn that serves many ready connections, each with one signature or recovery);
-    - all 256 places held by idle connections from 16 groups: an honest check-in got in after 364–378 ms (the
+12. **Measurements** (`tests/observer.rs`, one 4-core host, release build, three runs on the final code):
+    - 400 check-ins from 8 client threads in 40 source groups: 0.05–0.06 s (7,000–7,500 a second), 0.22–0.24 ms of
+      process CPU per check-in (client side included), latency p50 1.0 ms, p99 1.9–3.3 ms, at most 5.0 ms; the
+      listener's longest turn 15–24 ms (a turn that serves many ready connections, each with one signature or
+      recovery);
+    - all 256 places held by idle connections from 16 groups: an honest check-in got in after 389–403 ms (the
       pre-ticket stage);
     - threads: exactly the two observer threads, none per connection; allocation peak during the flood about
-      0.3 MiB above the node's (against the 176 MiB term, which is dominated by the GeoIP buffers);
-    - the consensus thread's head hook: about 8 µs with one member; on a 256-member registry, 207 µs on average and
-      333 µs at most per new head (about 1 µs per member).
+      0.3 MiB above the node's (against the 193 MiB term, which is dominated by the GeoIP buffers);
+    - the consensus thread's head hook: 5–7 µs with one member; on a 256-member registry, 166–191 µs on average and
+      205–335 µs at most per new head (about 1 µs per member).
 13. **Independent review.** Three reviewers (protocol and revocation; denial of service and bounds; interfaces,
     storage, GeoIP and privacy), then two adversarial verification rounds of the fixes (seven and five agents). The
     first round of fixes overreached (a token charged for every refused Hello made a busy shared group collapse; a
