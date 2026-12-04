@@ -150,7 +150,9 @@ impl Groups {
 }
 
 /// Tickets (§8.11, the recommended format): a secret made at start (so a restart lapses every ticket: their holders
-/// are admitted as new miners), ids consumed at Hello and remembered until their expiry.
+/// are admitted as new miners). An id is consumed when the Hello that carries it is granted its Challenge (§8.11's
+/// "at Hello", owner decision 2026-12-04 C) and remembered until its expiry; it is forgotten again when the Challenge
+/// ends in a configuration fetch or in a refusal for the observer's own reasons (`restore`).
 struct Tickets {
     secret: [u8; 32],
     consumed: HashMap<[u8; 16], u64>,
@@ -356,6 +358,14 @@ impl Loop {
         // frees, at most PLACE_HOLD later.
     }
 
+    /// A bad frame: one token, charged once (close charges it for a connection holding a Challenge).
+    fn bad_frame(&mut self, i: usize) {
+        if !matches!(self.conns[i].stage, Stage::Challenged { .. }) {
+            self.charge(i, 1.0);
+        }
+        self.close(i);
+    }
+
     /// Closes a connection; a Challenge left unanswered costs its group one token (see the module doc).
     fn close(&mut self, i: usize) {
         if matches!(self.conns[i].stage, Stage::Challenged { .. }) {
@@ -456,8 +466,7 @@ impl Loop {
             let len = u32::from_be_bytes(c.rbuf[..4].try_into().unwrap()) as usize;
             if len > IN_FRAME_MAX {
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-                self.charge(i, 1.0);
-                self.close(i);
+                self.bad_frame(i);
                 return;
             }
             4 + len - c.rbuf.len()
@@ -482,8 +491,7 @@ impl Loop {
         let len = u32::from_be_bytes(c.rbuf[..4].try_into().unwrap()) as usize;
         if len > IN_FRAME_MAX {
             self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-            self.charge(i, 1.0);
-            self.close(i);
+            self.bad_frame(i);
             return;
         }
         if c.rbuf.len() < 4 + len {
@@ -626,7 +634,11 @@ impl Loop {
     fn on_answer(&mut self, i: usize, frame: &[u8]) {
         let msg = match wire::decode(frame, &[wire::MSG_PRESENCE, wire::MSG_GETCONFIG]) {
             Ok(m) => m,
-            Err("version") => return self.send_then_close(i, result(wire::RESULT_UNSUPPORTED, 0, vec![])),
+            // An unsupported version after a Challenge (this observer just spoke version 1 to it): a bad frame.
+            Err("version") => {
+                self.charge(i, 1.0);
+                return self.send_then_close(i, result(wire::RESULT_UNSUPPORTED, 0, vec![]));
+            }
             Err(_) => {
                 // A bad frame after the Challenge: one token (charged by close, as for an unanswered Challenge).
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
@@ -656,6 +668,9 @@ impl Loop {
         match msg {
             Msg::Presence { record, sig } => self.on_presence(i, &view, role, &c, (sent_at, sent), ticket, record, sig, now),
             Msg::GetConfig { from_root_set_hash: _, have_sequence } => {
+                // A configuration fetch issues no ticket, so the one consumed at Hello is given back (forgotten): the
+                // holder still has it.
+                let _ = self.tickets.restore(&sh, ticket);
                 let g = self.conns[i].group;
                 // A connection of the previous hour's key is counted only globally.
                 let group_configs = if g.1 == self.groups.generation { self.groups.map.get(&g.0).map_or(0, |x| x.configs) } else { 0 };

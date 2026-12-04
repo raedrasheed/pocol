@@ -926,20 +926,24 @@ fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
         std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
         publish(&elsewhere.join("country.bin"), &geodb(&month_text(now()), 6), 0o644);
         let geo_dir = w.dirs.0.join("geo");
+        // Writable by others first, so no check ever sees the symlink through a trusted directory.
+        std::fs::set_permissions(&w.dirs.0, std::fs::Permissions::from_mode(0o777)).unwrap();
         std::fs::rename(&geo_dir, w.dirs.0.join("geo-old")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &geo_dir).unwrap();
-        std::fs::set_permissions(&w.dirs.0, std::fs::Permissions::from_mode(0o777)).unwrap();
         let before = geo(&w.n)["loads"].as_u64().unwrap();
         wait_status(&mut w.n, "literal path provenance", |s| s["geoip"]["loads"].as_u64().unwrap() > before);
         let st = geo(&w.n);
         assert_eq!(st["lastRefusal"]["code"], "provenance", "{st}");
-        assert!(st["lastRefusal"]["detail"].as_str().unwrap().contains(w.dirs.0.to_str().unwrap()), "{st}");
+        assert!(st["lastRefusal"]["detail"].as_str().unwrap().contains(&format!("directory {}:", w.dirs.0.display())), "{st}");
         assert_eq!(st["recordsSha256"], hex(&Sha256::digest(&good[96..])), "the trusted database stays: {st}");
-        std::fs::set_permissions(&w.dirs.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Restored: the file of the directory step is trusted again and loads.
         std::fs::remove_file(&geo_dir).unwrap();
         std::fs::rename(w.dirs.0.join("geo-old"), &geo_dir).unwrap();
+        std::fs::set_permissions(&w.dirs.0, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&elsewhere);
     }
+    let restored = hex(&Sha256::digest(&geodb(&month_text(now()), 4)[96..]));
+    wait_status(&mut w.n, "restored path loads", |s| s["geoip"]["recordsSha256"] == restored.as_str());
     // A symlink on the path owned by another user: provenance (its owner could repoint it). Tests run as root here,
     // so the link is given to another uid; elsewhere this step is skipped.
     if unsafe { libc::geteuid() } == 0 {
@@ -947,16 +951,19 @@ fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
         std::fs::create_dir_all(&real).unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
         publish(&real.join("country.bin"), &geodb(&month_text(now()), 5), 0o644);
+        // The link is made and given away under a temporary name, then renamed into place in one step.
         let geo_dir = w.dirs.0.join("geo");
-        std::fs::rename(&geo_dir, w.dirs.0.join("geo-old")).unwrap();
-        std::os::unix::fs::symlink(&real, &geo_dir).unwrap();
-        let c = std::ffi::CString::new(geo_dir.to_str().unwrap()).unwrap();
+        let tmp_link = w.dirs.0.join("geo-link");
+        std::os::unix::fs::symlink(&real, &tmp_link).unwrap();
+        let c = std::ffi::CString::new(tmp_link.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::lchown(c.as_ptr(), 4242, 4242) }, 0);
+        std::fs::rename(&geo_dir, w.dirs.0.join("geo-old")).unwrap();
+        std::fs::rename(&tmp_link, &geo_dir).unwrap();
         let before = geo(&w.n)["loads"].as_u64().unwrap();
         wait_status(&mut w.n, "symlink provenance", |s| s["geoip"]["loads"].as_u64().unwrap() > before);
         let st = geo(&w.n);
         assert!(st["lastRefusal"]["detail"].as_str().unwrap().contains("symlink"), "{st}");
-        assert_eq!(st["recordsSha256"], hex(&Sha256::digest(&good[96..])), "the trusted database stays: {st}");
+        assert_eq!(st["recordsSha256"], restored.as_str(), "the trusted database stays: {st}");
         std::fs::remove_file(&geo_dir).unwrap();
         std::fs::rename(w.dirs.0.join("geo-old"), &geo_dir).unwrap();
     }
@@ -1349,8 +1356,10 @@ fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
     let mut s = dial(w.port, from(8, 0));
     hello(&mut s, w.x, vec![]);
     assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })), "a group whose Presences are forged runs dry");
-    // Group 9: two Challenges left unanswered cost one token more each (8 − 2 − 2): it still gets Challenges.
-    for _ in 0..2 {
+    // Group 9: an unanswered Challenge costs exactly one token more (not zero, not FAIL_PENALTY). Three of them leave
+    // 8 − 3 − 3 = 2 (with FAIL_PENALTY it would be below zero): a fourth Challenge is granted. Left unanswered too,
+    // that leaves 2 − 1 − 1 = 0 (without the charge it would be 4): the fifth Hello is refused.
+    for _ in 0..3 {
         let mut s = dial(w.port, from(9, 0));
         hello(&mut s, w.x, vec![]);
         assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
@@ -1358,7 +1367,12 @@ fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
     std::thread::sleep(Duration::from_millis(100));
     let mut s = dial(w.port, from(9, 0));
     hello(&mut s, w.x, vec![]);
-    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "unanswered Challenges cost one token, not FAIL_PENALTY");
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "unanswered Challenges do not cost FAIL_PENALTY");
+    drop(s);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut s = dial(w.port, from(9, 0));
+    hello(&mut s, w.x, vec![]);
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })), "each unanswered Challenge costs one token");
     // Group 10 above its rate: refused Hellos cost nothing, so it is served again once a token refills (1 a second).
     let mut refused = 0;
     for _ in 0..12 {

@@ -1508,8 +1508,9 @@ B3 beacon reader, miners checking in over TCP).
    closed without an answer (an honest miner does so only when its own checks fail, §8.11), a late, expired or
    `not-eligible` Presence (this node's head may lag a new bond) one token each; a Presence that is provably not the
    miner's (a bad signature, another record, a replayed sNonce, another record's ticket) three (`FAIL_PENALTY`); a
-   bucket goes no lower than minus its depth. A Challenge an attacker wastes thus costs its group two tokens. A
-   connection is held at most 3 s
+   bucket goes no lower than minus its depth. A bad frame is charged once (an unsupported version answering a
+   Challenge counts as one). A Challenge answered with GetConfig costs only its grant token: a configuration fetch is
+   legitimate and needs no record. A connection is held at most 3 s
    (a configuration fetch 15 s); a frame longer than 512 bytes closes it; nothing more is read after the observer
    answered (its last frame may take another 0.5 s to leave). Unsupported versions get Result 5. The secrets (group
    key, ticket key) and every sNonce and ticket id come from the OS generator: if it fails at start the listener does
@@ -1526,8 +1527,10 @@ B3 beacon reader, miners checking in over TCP).
    in once per `intervalSec`) gets Result 1 with the remaining wait, no attestation and no ticket, so one bonded
    record can fill neither the attestation queue nor the ticket table (it still spends challenge tokens of its
    groups, as any Hello does). When the observer refuses a Presence for its own reasons (its standing, its database,
-   a full queue or record table, no view), the ticket consumed at Hello is given back unchanged (its id forgotten),
-   so its holder keeps the reserved share. The queue's bound is checked under the queue's lock. Then the GeoIP database must be
+   a full queue or record table, no view) or the Challenge ends in a configuration fetch (which issues no ticket), the
+   ticket consumed at Hello is given back unchanged (its id forgotten), so its holder keeps the reserved share. (§8.11
+   says an id is consumed "at Hello"; B5 consumes it when that Hello is granted its Challenge, owner decision C.) The
+   queue's bound is checked under the queue's lock. Then the GeoIP database must be
    eligible now (else Result 1), and the country is `locate(address)`: an address that is not public unicast is never
    looked up and is attested `not-locatable`. The attestation carries the observer's own X, never the miner's
    address. Result 0 carries a new ticket.
@@ -1621,11 +1624,19 @@ B3 beacon reader, miners checking in over TCP).
     this section describes. Every finding is fixed as described above, except those listed below.
 14. **Residuals.**
     - Challenges are unauthenticated by design (the record is proven only by the Presence, and a configuration fetch
-      needs none). Each wasted Challenge costs its group two tokens, so an attacker needs about 64 source groups
-      (/16 or /32) to keep the non-ticket share of the global budget (128 a second ÷ 2 a group) and delay miners
-      without a ticket; ticket holders keep the reserved share. Eight groups can hold the 16 configuration-fetch slots
-      (each held up to 15 s by a reader that does not read), delaying configuration fetches (miners fall back to
-      HTTPS).
+      needs none). A Challenge answered with GetConfig costs its group one token, so an attacker controlling about
+      32 source groups (/16 or /32) can keep the non-ticket share of the global budget (128 a second ÷ 4 a group) and
+      delay miners without a ticket; ticket holders keep the reserved part of the bucket. Eight groups can hold the 16
+      configuration-fetch slots (each held up to 15 s by a reader that does not read), delaying configuration fetches
+      (miners fall back to HTTPS).
+    - **Ticket table under adversarial load (for the owner):** each accepted attestation mints one ticket and a
+      record is accepted at most once a minute, so about 23 bonded records checking in every minute fill the
+      32,768-id table within a day; while that lasts no ticket is honoured at this observer (nobody is excluded, the
+      reserved share is lost). A per-record cap on minted tickets, or a shorter lifetime, would bound it; both touch
+      the owner's constants.
+    - A ticket given back on the observer's own refusals (its standing, no view) is returned before the Presence is
+      verified; while an observer's key answers Hellos but may not attest (standby, outside its window), a ticket
+      holder can cycle Challenges on the reserved share without a charge (bounded by the group rates).
     - A group's failures (late Hellos, bad frames) are charged to everyone in it, so an attacker inside a shared /16
       or /32 can reduce that group's Challenges (§8.11's design: failures are charged to the source group).
     - **Ticket constants under honest load (for the owner):** a consumed ticket id is remembered until its expiry, 24 h
