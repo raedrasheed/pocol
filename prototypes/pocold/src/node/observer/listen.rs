@@ -1,11 +1,15 @@
 //! The check-in listener (Unix): one `poll` loop over non-blocking sockets (VA-SPEC §8.10, §8.11; B5).
 //!
-//! Admission, in order: a place (at most `Tune::places`), a place of the source group (at most `Tune::per_group`;
-//! groups are IPv4 /16 and IPv6 /32, kept only as an 8-byte keyed hash under a key replaced every hour), a Hello
-//! within PRE_TICKET, and a challenge from the budget: the global bucket (CHALLENGE_RATE, CHALLENGE_BURST) of which
-//! TICKET_SHARE_PCT is reserved for ticket holders, and, without a ticket, the group's bucket (GROUP_RATE,
-//! GROUP_BURST). Failures are charged to the source group, never to a record. The peer's address lives only in the
-//! connection (for the group hash and `locate`) and is dropped with it: it is never logged, stored or answered.
+//! Admission, in order: a place (at most `Tune::places`), a place of the source group (at most `Tune::per_group`, or
+//! PENALIZED_PLACES while the group's bucket is below zero; groups are IPv4 /16 and IPv6 /32, kept only as an 8-byte
+//! keyed hash under a key replaced every hour), a Hello within PRE_TICKET, and a challenge from the budget: the global
+//! bucket (CHALLENGE_RATE, CHALLENGE_BURST) of which TICKET_SHARE_PCT is reserved for ticket holders, and the group's
+//! own bucket (GROUP_RATE, GROUP_BURST; a ticket holder draws on a second bucket of the group of the same size, so
+//! tickets cannot lift one group above its rate). Failures are charged to the source group, never to a record: a
+//! refused Hello one token, a late Hello one, a Challenge left unanswered or answered with an invalid Presence
+//! FAIL_PENALTY, so a group that keeps failing runs dry and is held to PENALIZED_PLACES. An accepted record is not
+//! attested again within `Tune::record_gap`. The peer's address lives only in the connection (for the group hash and
+//! `locate`) and is dropped with it: it is never logged, stored or answered.
 use super::wire::{self, Challenge, Msg};
 use super::*;
 use std::io::{Read, Write};
@@ -20,7 +24,8 @@ const TICK: Duration = Duration::from_millis(100);
 
 enum Stage {
     Hello,
-    Challenged { c: Box<Challenge>, sent_at: u64, ticket: Option<([u8; 16], u64, [u8; 16])> },
+    /// `sent`: when the Challenge was written (the 2-second rule is measured on it, not in whole seconds).
+    Challenged { c: Box<Challenge>, sent_at: u64, sent: Instant, ticket: Option<([u8; 16], u64, [u8; 16])> },
     /// Writing the last frame, then closing.
     Closing,
     /// Serving configuration frames, then closing.
@@ -59,7 +64,11 @@ impl Bucket {
 
 struct Group {
     conns: usize,
+    /// Configuration fetches the group is being served.
+    configs: usize,
     bucket: Bucket,
+    /// Challenges to ticket holders of this group.
+    tickets: Bucket,
 }
 
 /// Source groups under an hourly key.
@@ -70,12 +79,11 @@ struct Groups {
     map: HashMap<u64, Group>,
 }
 
-fn random<const N: usize>() -> [u8; N] {
+/// Bytes from the OS generator; None if it fails (the listener then refuses to start, or answers retry, never using
+/// a predictable secret or nonce).
+fn random<const N: usize>() -> Option<[u8; N]> {
     let mut b = [0u8; N];
-    // A failure of the OS generator leaves zeros only in a hash key or a nonce; a check-in then fails closed at
-    // the miner (a repeated sNonce is refused by the aggregator as duplicate). It is reported by the start check.
-    let _ = getrandom::getrandom(&mut b);
-    b
+    getrandom::getrandom(&mut b).ok().map(|_| b)
 }
 
 /// The group's bytes: IPv4 /16, IPv6 /32 (a mapped address as IPv4). For an address with no public group (tests
@@ -92,14 +100,17 @@ fn group_bytes(ip: IpAddr) -> Vec<u8> {
 }
 
 impl Groups {
-    fn new() -> Groups {
-        Groups { secret: random(), hour: now_s() / 3600, generation: 1, map: HashMap::new() }
+    fn new(secret: [u8; 32]) -> Groups {
+        Groups { secret, hour: now_s() / 3600, generation: 1, map: HashMap::new() }
     }
-    /// A new key every hour: the table starts over (connections of the old hour are no longer counted).
+    /// A new key every hour: the table starts over (connections of the old hour are no longer counted). If the
+    /// generator fails, the old key stays (the table still starts over).
     fn rotate(&mut self) {
         let hour = now_s() / 3600;
         if hour != self.hour {
-            self.secret = random();
+            if let Some(k) = random() {
+                self.secret = k;
+            }
             self.hour = hour;
             self.generation += 1;
             self.map.clear();
@@ -112,20 +123,24 @@ impl Groups {
     }
     fn entry(&mut self, k: u64, burst: u64) -> &mut Group {
         let k = if self.map.contains_key(&k) || self.map.len() < GROUPS_MAX { k } else { 0 };
-        self.map.entry(k).or_insert_with(|| Group { conns: 0, bucket: Bucket::full(burst) })
+        self.map.entry(k).or_insert_with(|| Group { conns: 0, configs: 0, bucket: Bucket::full(burst), tickets: Bucket::full(burst) })
     }
-    fn release(&mut self, (k, generation): (u64, u64)) {
+    fn release(&mut self, (k, generation): (u64, u64), config: bool) {
         if generation == self.generation {
             if let Some(g) = self.map.get_mut(&k) {
                 g.conns = g.conns.saturating_sub(1);
+                if config {
+                    g.configs = g.configs.saturating_sub(1);
+                }
             }
         }
     }
-    /// Idle groups with a full bucket carry nothing and go.
+    /// Idle groups with full buckets carry nothing and go.
     fn prune(&mut self, rate: u64, burst: u64) {
         self.map.retain(|_, g| {
             g.bucket.refill(rate, burst);
-            g.conns > 0 || g.bucket.tokens < burst as f64
+            g.tickets.refill(rate, burst);
+            g.conns > 0 || g.bucket.tokens < burst as f64 || g.tickets.tokens < burst as f64
         });
     }
 }
@@ -141,7 +156,7 @@ struct Tickets {
 impl Tickets {
     fn issue(&self, sh: &Shared, record: &[u8; 20], now: u64) -> Vec<u8> {
         let s = sh.settings();
-        let id: [u8; 16] = random();
+        let Some(id) = random::<16>() else { return Vec::new() };
         let expiry = now + TICKET_LIFETIME;
         let (a, b) = wire::ticket_macs(&self.secret, s.chain_id, &s.genesis_hash, &s.id, record, &id, expiry);
         [&id[..], &expiry.to_be_bytes(), &a, &b].concat()
@@ -158,11 +173,9 @@ impl Tickets {
         if !wire::same(&want_a, &mac_a) {
             return None;
         }
+        // Full: no new ticket is honoured (housekeeping prunes expired ids once a second; no scan per Hello).
         if self.consumed.len() >= self.cap {
-            self.consumed.retain(|_, e| *e > now);
-            if self.consumed.len() >= self.cap {
-                return None;
-            }
+            return None;
         }
         self.consumed.insert(id, expiry);
         Some((id, expiry, mac_b))
@@ -178,10 +191,15 @@ struct Loop {
     tickets: Tickets,
     /// Answered sNonces until their Challenge's notAfter.
     used: HashMap<[u8; 32], u64>,
+    /// Records attested within `Tune::record_gap` (only eligible records enter, so the eligible set bounds it).
+    records: HashMap<[u8; 20], u64>,
     notices: NoticeCache,
     config_serving: usize,
-    view_seen: usize,
+    /// The view last seen (kept, so a new one is never mistaken for it).
+    view_seen: Option<Arc<View>>,
     last_prune: Instant,
+    /// After an accept error other than "would block" (EMFILE, ENFILE, …) the listener is not polled until then.
+    accept_pause: Option<Instant>,
 }
 
 fn frame_of(m: &Msg) -> Vec<u8> {
@@ -198,23 +216,29 @@ pub(super) fn run(sh: Arc<Shared>, l: TcpListener) {
         return;
     }
     let tune = sh.settings().tune.clone();
+    let (Some(group_secret), Some(ticket_secret)) = (random::<32>(), random::<32>()) else {
+        *lock(&sh.state) = json!({"state":"failed","code":"randomness","detail":"the OS random generator failed: no secret, so no listener"});
+        return;
+    };
     let mut lp = Loop {
         s_set: s_set(&sh.settings().public),
         conns: Vec::with_capacity(tune.places),
-        groups: Groups::new(),
+        groups: Groups::new(group_secret),
         global: Bucket::full(tune.challenge_burst),
-        tickets: Tickets { secret: random(), consumed: HashMap::new(), cap: tune.ticket_ids },
+        tickets: Tickets { secret: ticket_secret, consumed: HashMap::new(), cap: tune.ticket_ids },
         used: HashMap::new(),
+        records: HashMap::new(),
         notices: NoticeCache::new(),
         config_serving: 0,
-        view_seen: 0,
+        view_seen: None,
         last_prune: Instant::now(),
+        accept_pause: None,
         sh,
     };
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(tune.places + 1);
     while !lp.sh.stopping() {
         fds.clear();
-        let accepting = lp.conns.len() < tune.places;
+        let accepting = lp.conns.len() < tune.places && lp.accept_pause.is_none_or(|t| Instant::now() >= t);
         fds.push(libc::pollfd { fd: l.as_raw_fd(), events: if accepting { libc::POLLIN } else { 0 }, revents: 0 });
         for c in &lp.conns {
             let ev = if c.wpos < c.wbuf.len() { libc::POLLOUT } else { libc::POLLIN };
@@ -251,10 +275,21 @@ pub(super) fn run(sh: Arc<Shared>, l: TcpListener) {
 impl Loop {
     fn accept(&mut self, l: &TcpListener) {
         let tune = self.sh.settings().tune.clone();
-        while self.conns.len() < tune.places {
+        self.accept_pause = None;
+        // At most ACCEPT_BATCH per turn, so a flood of connections cannot hold the loop away from the others.
+        for _ in 0..ACCEPT_BATCH {
+            if self.conns.len() >= tune.places {
+                break;
+            }
             let (s, peer) = match l.accept() {
                 Ok(x) => x,
-                Err(_) => return,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => return,
+                Err(_) => {
+                    // The pending connection stays queued (no descriptor, or another error): pause instead of a
+                    // busy loop on its readiness.
+                    self.accept_pause = Some(Instant::now() + ACCEPT_PAUSE);
+                    return;
+                }
             };
             let ip = match peer.ip() {
                 IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
@@ -263,7 +298,10 @@ impl Loop {
             self.groups.rotate();
             let k = self.groups.key(ip);
             let g = self.groups.entry(k, tune.group_burst);
-            if g.conns >= tune.per_group {
+            g.bucket.refill(tune.group_rate, tune.group_burst);
+            // A group that keeps failing (its bucket below zero) holds only a few places.
+            let limit = if g.bucket.tokens < 0.0 { PENALIZED_PLACES.min(tune.per_group) } else { tune.per_group };
+            if g.conns >= limit {
                 self.sh.counters.refused_group.fetch_add(1, Ordering::Relaxed);
                 drop(s);
                 continue;
@@ -293,23 +331,33 @@ impl Loop {
         // frees, at most PLACE_HOLD later.
     }
 
+    /// Closes a connection; a Challenge left unanswered (no Presence, no GetConfig) is a failure of its group.
     fn close(&mut self, i: usize) {
+        if matches!(self.conns[i].stage, Stage::Challenged { .. }) {
+            self.sh.counters.unanswered.fetch_add(1, Ordering::Relaxed);
+            self.charge(i, FAIL_PENALTY);
+        }
+        self.drop_conn(i);
+    }
+
+    /// Closes a connection without charging anything (a revocation, or the observer's own refusal).
+    fn drop_conn(&mut self, i: usize) {
         let c = self.conns.swap_remove(i);
         if c.config_slot {
             self.config_serving -= 1;
         }
-        self.groups.release(c.group);
+        self.groups.release(c.group, c.config_slot);
         let _ = c.s.shutdown(std::net::Shutdown::Both);
     }
 
-    /// Charges a failure to the connection's group: one token of its bucket.
-    fn charge(&mut self, i: usize) {
+    /// Charges a failure to the connection's group: `tokens` of its bucket (down to −burst at most).
+    fn charge(&mut self, i: usize, tokens: f64) {
         let (rate, burst) = (self.sh.settings().tune.group_rate, self.sh.settings().tune.group_burst);
         let k = self.conns[i].group;
         if k.1 == self.groups.generation {
             if let Some(g) = self.groups.map.get_mut(&k.0) {
                 g.bucket.refill(rate, burst);
-                g.bucket.tokens = (g.bucket.tokens - 1.0).max(-(burst as f64));
+                g.bucket.tokens = (g.bucket.tokens - tokens).max(-(burst as f64));
             }
         }
     }
@@ -351,6 +399,7 @@ impl Loop {
                     return false;
                 }
                 Stage::Config { frames } => match frames.pop_front() {
+                    // One frame copy per connection at a time; the queue shares the cached frames.
                     Some(f) => {
                         c.wbuf = f.to_vec();
                     }
@@ -382,7 +431,7 @@ impl Loop {
             let len = u32::from_be_bytes(c.rbuf[..4].try_into().unwrap()) as usize;
             if len > IN_FRAME_MAX {
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-                self.charge(i);
+                self.charge(i, 1.0);
                 self.close(i);
                 return;
             }
@@ -408,7 +457,7 @@ impl Loop {
         let len = u32::from_be_bytes(c.rbuf[..4].try_into().unwrap()) as usize;
         if len > IN_FRAME_MAX {
             self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-            self.charge(i);
+            self.charge(i, 1.0);
             self.close(i);
             return;
         }
@@ -430,14 +479,14 @@ impl Loop {
             Err("version") => return self.send_then_close(i, result(wire::RESULT_UNSUPPORTED, 0, vec![])),
             _ => {
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-                self.charge(i);
+                self.charge(i, 1.0);
                 return self.close(i);
             }
         };
         // X must be one of S (a relay keeping X reaches another address; one rewriting X breaks the echo).
         if !self.s_set.contains(&x) {
             self.sh.counters.x_not_local.fetch_add(1, Ordering::Relaxed);
-            self.charge(i);
+            self.charge(i, 1.0);
             return self.send_then_close(i, result(wire::RESULT_WRONG_ADDRESS, 0, vec![]));
         }
         let now = now_s();
@@ -453,7 +502,7 @@ impl Loop {
             Err("key-revoked" | "entry-revoked") => {
                 // Revoked: nothing is signed, nothing answered.
                 sh.counters.revoked_closed.fetch_add(1, Ordering::Relaxed);
-                return self.close(i);
+                return self.drop_conn(i);
             }
             Err(_) => {
                 sh.counters.retry.fetch_add(1, Ordering::Relaxed);
@@ -467,8 +516,8 @@ impl Loop {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 30, vec![]));
         }
-        // The answered sNonces are bounded by the budget; a full table (unreachable under it) answers retry rather
-        // than forget one before its notAfter.
+        // The answered sNonces are bounded by the budget (SNONCES_MAX); a full table answers retry rather than forget
+        // one before its notAfter.
         if !sh.room() || self.used.len() >= SNONCES_MAX {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
@@ -488,30 +537,33 @@ impl Loop {
                 }
             }
         };
-        // The challenge budget.
+        // The challenge budget: the global bucket (its reserve for ticket holders), and the group's bucket for its
+        // ticket holders or the others.
         let tune = &s.tune;
         self.global.refill(tune.challenge_rate, tune.challenge_burst);
         let reserve = tune.challenge_burst as f64 * TICKET_SHARE_PCT as f64 / 100.0;
-        let ok = if t.is_some() {
-            self.global.tokens >= 1.0
-        } else {
-            let g = self.conns[i].group;
-            let group_ok = g.1 == self.groups.generation
-                && self.groups.map.get_mut(&g.0).is_some_and(|g| {
-                    g.bucket.refill(tune.group_rate, tune.group_burst);
-                    g.bucket.tokens >= 1.0
-                });
-            group_ok && self.global.tokens - 1.0 >= reserve
-        };
-        if !ok {
+        let g = self.conns[i].group;
+        let ticketed = t.is_some();
+        let group_ok = g.1 == self.groups.generation
+            && self.groups.map.get_mut(&g.0).is_some_and(|g| {
+                let b = if ticketed { &mut g.tickets } else { &mut g.bucket };
+                b.refill(tune.group_rate, tune.group_burst);
+                b.tokens >= 1.0
+            });
+        let ok = group_ok && if ticketed { self.global.tokens >= 1.0 } else { self.global.tokens - 1.0 >= reserve };
+        let s_nonce = random::<32>();
+        if !ok || s_nonce.is_none() {
             sh.counters.budget_refused.fetch_add(1, Ordering::Relaxed);
-            let retry = 5 + (random::<1>()[0] as u64 % 26);
+            // A refused Hello costs its group a token (one that ignores the retry runs its bucket dry).
+            self.charge(i, 1.0);
+            let retry = 5 + (random::<1>().unwrap_or([0])[0] as u64 % 26);
             return self.send_then_close(i, result(wire::RESULT_RETRY, retry, vec![]));
         }
         self.global.tokens -= 1.0;
-        if t.is_none() {
-            let g = self.conns[i].group;
-            if let Some(g) = self.groups.map.get_mut(&g.0) {
+        if let Some(g) = self.groups.map.get_mut(&g.0) {
+            if ticketed {
+                g.tickets.tokens -= 1.0;
+            } else {
                 g.bucket.tokens -= 1.0;
             }
         }
@@ -526,14 +578,14 @@ impl Loop {
             not_after,
             c_nonce,
             x,
-            s_nonce: random(),
+            s_nonce: s_nonce.unwrap_or_default(),
             sig: [0; 65],
         };
         c.sig = s.key.sign_hash(&B256::from(c.digest()));
         sh.counters.challenges.fetch_add(1, Ordering::Relaxed);
         let f = frame_of(&Msg::Challenge(Box::new(c.clone())));
         let conn = &mut self.conns[i];
-        conn.stage = Stage::Challenged { c: Box::new(c), sent_at: now, ticket: t };
+        conn.stage = Stage::Challenged { c: Box::new(c), sent_at: now, sent: Instant::now(), ticket: t };
         conn.deadline = conn.accepted + PLACE_HOLD;
         conn.wbuf = f;
         conn.wpos = 0;
@@ -546,7 +598,6 @@ impl Loop {
             Err("version") => return self.send_then_close(i, result(wire::RESULT_UNSUPPORTED, 0, vec![])),
             Err(_) => {
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-                self.charge(i);
                 return self.close(i);
             }
         };
@@ -559,29 +610,34 @@ impl Loop {
             Ok(r) => r,
             Err("key-revoked" | "entry-revoked") => {
                 sh.counters.revoked_closed.fetch_add(1, Ordering::Relaxed);
-                return self.close(i);
+                return self.drop_conn(i);
             }
             Err(_) => return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![])),
         };
-        let Stage::Challenged { c, sent_at, ticket } = std::mem::replace(&mut self.conns[i].stage, Stage::Closing) else { return self.close(i) };
+        let Stage::Challenged { c, sent_at, sent, ticket } = std::mem::replace(&mut self.conns[i].stage, Stage::Closing) else { return self.close(i) };
         match msg {
-            Msg::Presence { record, sig } => self.on_presence(i, &view, role, &c, sent_at, ticket, record, sig, now),
+            Msg::Presence { record, sig } => self.on_presence(i, &view, role, &c, (sent_at, sent), ticket, record, sig, now),
             Msg::GetConfig { from_root_set_hash: _, have_sequence } => {
-                if self.config_serving >= CONFIG_SERVING_MAX {
+                let g = self.conns[i].group;
+                let group_configs = (g.1 == self.groups.generation).then(|| self.groups.map.get(&g.0).map_or(0, |x| x.configs));
+                if self.config_serving >= CONFIG_SERVING_MAX || group_configs.is_none_or(|n| n >= CONFIG_PER_GROUP) {
                     sh.counters.retry.fetch_add(1, Ordering::Relaxed);
                     return self.send_then_close(i, result(wire::RESULT_RETRY, 30, vec![]));
                 }
                 sh.counters.config_fetches.fetch_add(1, Ordering::Relaxed);
+                self.notices.refresh(&sh, &view);
                 let mut frames: VecDeque<Arc<Vec<u8>>> = VecDeque::new();
-                if let (Some(doc), Some(cfg)) = (view.document.as_ref(), view.adopted.as_ref()) {
-                    if cfg.sequence > have_sequence {
-                        frames.push_back(Arc::new(frame_of(&Msg::Config { kind: 1, document: doc.to_vec() })));
+                if let Some((seq, f)) = &self.notices.config {
+                    if *seq > have_sequence {
+                        frames.push_back(f.clone());
                     }
                 }
-                self.notices.refresh(&sh, &view);
-                for d in &self.notices.docs {
-                    frames.push_back(Arc::new(frame_of(&Msg::Config { kind: 2, document: d.to_vec() })));
+                for f in &self.notices.frames {
+                    frames.push_back(f.clone());
                     sh.counters.notices_served.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(x) = self.groups.map.get_mut(&g.0) {
+                    x.configs += 1;
                 }
                 let conn = &mut self.conns[i];
                 conn.config_slot = true;
@@ -608,7 +664,7 @@ impl Loop {
         view: &Arc<View>,
         role: (KeyRole, Observer),
         c: &Challenge,
-        sent_at: u64,
+        (sent_at, sent): (u64, Instant),
         ticket: Option<([u8; 16], u64, [u8; 16])>,
         record: [u8; 20],
         sig: [u8; 65],
@@ -616,15 +672,22 @@ impl Loop {
     ) {
         let sh = self.sh.clone();
         let s = sh.settings();
-        let refuse = |me: &mut Loop, status: u64| {
+        let refuse = |me: &mut Loop, status: u64, tokens: f64| {
             sh.counters.presences_refused.fetch_add(1, Ordering::Relaxed);
-            me.charge(i);
+            me.charge(i, tokens);
             me.send_then_close(i, result(status, 0, vec![]))
         };
         // A Presence only under the active key, an unexpired configuration and the entry's window.
         let cfg = view.adopted.as_ref();
         if role.0 != KeyRole::Active || !cfg.is_some_and(|cfg| may_attest(cfg, &role.1, now)) || c.config_sequence != cfg.map_or(0, |c| c.sequence) {
-            return refuse(self, wire::RESULT_REFUSED);
+            // The observer's own standing changed: not the miner's failure.
+            sh.counters.presences_refused.fetch_add(1, Ordering::Relaxed);
+            return self.send_then_close(i, result(wire::RESULT_REFUSED, 0, vec![]));
+        }
+        // The 2-second rule, on the monotonic clock from the Challenge's write (§8.11 `late`).
+        if sent.elapsed() > Duration::from_secs(wire::PRESENCE_DEADLINE) {
+            sh.counters.late.fetch_add(1, Ordering::Relaxed);
+            return refuse(self, wire::RESULT_REFUSED, 1.0);
         }
         let snap = sh.snapshot();
         let used = &self.used;
@@ -632,18 +695,31 @@ impl Loop {
             Ok(_) => {}
             Err("not-eligible") => {
                 sh.counters.not_eligible.fetch_add(1, Ordering::Relaxed);
-                return refuse(self, wire::RESULT_NOT_ELIGIBLE);
+                return refuse(self, wire::RESULT_NOT_ELIGIBLE, FAIL_PENALTY);
             }
-            Err(_) => return refuse(self, wire::RESULT_REFUSED),
+            Err(_) => return refuse(self, wire::RESULT_REFUSED, FAIL_PENALTY),
         }
         // A ticket presented at Hello must be this record's.
         if let Some((id, expiry, mac_b)) = ticket {
             let (_, want_b) = wire::ticket_macs(&self.tickets.secret, s.chain_id, &s.genesis_hash, &s.id, &record, &id, expiry);
             if !wire::same(&want_b, &mac_b) {
-                return refuse(self, wire::RESULT_REFUSED);
+                return refuse(self, wire::RESULT_REFUSED, FAIL_PENALTY);
             }
         }
         self.used.insert(c.s_nonce, c.not_after);
+        // One attestation per record per `record_gap`: a record checking in again sooner gets retry (no attestation,
+        // no ticket), so one bonded record cannot fill the queue or the budget.
+        let gap = s.tune.record_gap;
+        if let Some(last) = self.records.get(&record) {
+            if now < last.saturating_add(gap) {
+                sh.counters.record_gap.fetch_add(1, Ordering::Relaxed);
+                return self.send_then_close(i, result(wire::RESULT_RETRY, last + gap - now, vec![]));
+            }
+        }
+        if self.records.len() >= ELIGIBLE_MAX && !self.records.contains_key(&record) {
+            sh.counters.retry.fetch_add(1, Ordering::Relaxed);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
+        }
         // The database must be eligible now (D6); else the miner fails over.
         let min = sh.min_release(view);
         let db = match geo_for(&sh, min.as_deref(), now) {
@@ -687,6 +763,9 @@ impl Loop {
             miner_sig: sig,
         });
         sh.counters.presences_ok.fetch_add(1, Ordering::Relaxed);
+        if gap > 0 {
+            self.records.insert(record, now);
+        }
         let t = self.tickets.issue(&sh, &record, now);
         self.send_then_close(i, result(wire::RESULT_ACCEPTED, 0, t));
     }
@@ -699,7 +778,7 @@ impl Loop {
             if now >= self.conns[i].deadline {
                 if matches!(self.conns[i].stage, Stage::Hello) {
                     self.sh.counters.hello_timeouts.fetch_add(1, Ordering::Relaxed);
-                    self.charge(i);
+                    self.charge(i, 1.0);
                 }
                 self.close(i);
                 continue;
@@ -707,17 +786,16 @@ impl Loop {
             i += 1;
         }
         if let Some(v) = self.sh.view() {
-            let p = Arc::as_ptr(&v) as usize;
-            if p != self.view_seen {
-                self.view_seen = p;
+            if !self.view_seen.as_ref().is_some_and(|s| Arc::ptr_eq(s, &v)) {
                 let key = self.sh.settings().key.address().0 .0;
                 if matches!(key_role(&v, &self.sh.settings().id, &key), Err("key-revoked" | "entry-revoked")) {
                     let n = self.conns.len() as u64;
                     while !self.conns.is_empty() {
-                        self.close(0);
+                        self.drop_conn(0);
                     }
                     self.sh.counters.revoked_closed.fetch_add(n, Ordering::Relaxed);
                 }
+                self.view_seen = Some(v);
             }
         }
         if now.duration_since(self.last_prune) >= Duration::from_secs(1) {
@@ -727,6 +805,8 @@ impl Loop {
             let tune = &self.sh.settings().tune;
             self.groups.prune(tune.group_rate, tune.group_burst);
             self.used.retain(|_, na| *na >= t);
+            let gap = tune.record_gap;
+            self.records.retain(|_, last| t < last.saturating_add(gap));
             if self.tickets.consumed.len() * 2 > self.tickets.cap {
                 self.tickets.consumed.retain(|_, e| *e > t);
             }

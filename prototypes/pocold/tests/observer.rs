@@ -429,7 +429,8 @@ fn world_with(tag: &str, edit: impl FnOnce(&mut Tune), db: bool, work: Option<So
     }
     let compiled = Compiled::new(CHAIN, genesis, 1, d.roots(), Some(&d.config(11))).unwrap();
     let port = free_port();
-    let mut tune = Tune { allow_local: true, reload: Duration::from_millis(200), ..Default::default() };
+    // No record gap by default (these tests check one record in again and again); its own test sets it.
+    let mut tune = Tune { allow_local: true, reload: Duration::from_millis(200), record_gap: 0, ..Default::default() };
     edit(&mut tune);
     let s = settings(port, &d, &dirs, &c, genesis, tune.clone());
     let mut n = open_node_rpc(&c, &dirs, &compiled, Some(s), work, rpc);
@@ -456,13 +457,18 @@ fn world_with(tag: &str, edit: impl FnOnce(&mut Tune), db: bool, work: Option<So
 /// Stops the node, runs `edit` on the directories, and opens it again on a new check-in port (same branch, keys and
 /// knobs); the beacon state is settled, the observer's own state is not waited for.
 fn restart(w: World, edit: impl FnOnce(&Dirs)) -> World {
+    restart_with(w, edit, true)
+}
+fn restart_with(w: World, edit: impl FnOnce(&Dirs), settle_beacon: bool) -> World {
     let World { c, dirs, d, br, n, compiled, miner, obs_key, tune, _serial, .. } = w;
     drop(n);
     edit(&dirs);
     let port = free_port();
     let s = settings(port, &d, &dirs, &c, d.genesis, tune.clone());
     let mut n = open_node(&c, &dirs, &compiled, Some(s), None);
-    settle(&mut n, |v| v.sequence >= 12);
+    if settle_beacon {
+        settle(&mut n, |v| v.sequence >= 12);
+    }
     let x = wire::x_bytes(&format!("127.0.0.1:{port}").parse().unwrap());
     World { c, dirs, d, br, n, compiled, port, x, miner, obs_key, tune, _serial }
 }
@@ -632,6 +638,8 @@ fn a_miner_checks_in_end_to_end_and_its_batch_verifies() {
     let verdicts: Vec<&str> = v["attestations"].as_array().unwrap().iter().map(|a| a["verdict"].as_str().unwrap()).collect();
     assert_eq!(verdicts, ["located", "located", "located"], "{v}");
     assert_eq!(v["attestations"][0]["country"], "US");
+    // Informational eligibility (owner review of D3): the entry is active, the record eligible at the head.
+    assert_eq!((v["entryActive"].clone(), v["attestations"][0]["recordEligibleAtHead"].clone()), (json!(true), json!(true)), "{v}");
     assert_eq!(v["attestations"][0]["record"], hex(&w.miner.address().0 .0));
     // D3: the caller's state decides replay and duplicates.
     assert_eq!(w.verify(&raw, Some(seq), &[])["code"], "batch-replay");
@@ -1133,8 +1141,24 @@ fn batches_survive_restarts_and_failures_never_reach_the_node() {
     let p = w.poll(None);
     assert_eq!(p["attestations"], 1, "kept pending, handed out once writable: {p}");
     assert!(p["batchSeq"].as_u64().unwrap() > hb);
+    // Without a view (the presence state unreadable, so the beacon reader never publishes) the outstanding batch is
+    // withheld, never deleted (review).
+    checkin(&w, None, vec![]).unwrap();
+    let out = w.poll(None)["batchSeq"].as_u64().unwrap();
+    let state = w.dirs.home().join(pocold::node::presence::store::STATE_FILE);
+    let good = std::fs::read(&state).unwrap();
+    w = restart_with(w, |_| std::fs::write(&state, b"{").unwrap(), false);
+    std::thread::sleep(Duration::from_millis(300));
+    w.n.handle_queued();
+    let p = w.poll(None);
+    assert_eq!((p["batch"].clone(), p["keyRole"].clone(), p["withheld"].clone()), (Value::Null, json!("no-view"), json!(out)), "{p}");
+    let file: Value = serde_json::from_slice(&std::fs::read(w.dirs.home().join(observer::FILE_BATCHES)).unwrap()).unwrap();
+    assert!(file["outstanding"].is_string(), "kept on disk: {file}");
+    let w = restart(w, |_| std::fs::write(&state, &good).unwrap());
+    assert_eq!(w.poll(None)["batchSeq"], out, "handed out again once the state loads");
     // A malformed batch file: batching stops (status failed), the node runs.
     let w = restart(w, |d| std::fs::write(d.home().join(observer::FILE_BATCHES), b"{\"version\":1,\"lastBatchSeq\":\"x\"}").unwrap());
+    let _ = &w;
     let s = obs_status(&w.n);
     assert_eq!((s["state"].clone(), s["code"].clone()), (json!("failed"), json!("batch-state")), "{s}");
     assert!(w.rpc("pocol_presence", json!({})).is_err());
@@ -1192,17 +1216,21 @@ fn the_work_port_serves_the_presence_methods_and_the_main_port_does_not() {
     let mut w = world_with("work", |_| {}, true, Some(work), Some(rpc));
     w.n.start_network().unwrap();
     let cfgn = &mut w.n;
-    let post = |a: SocketAddr, body: &str| -> String {
+    let post = |a: SocketAddr, body: &str| -> String { post_h(a, body, "") };
+    fn post_h(a: SocketAddr, body: &str, extra: &str) -> String {
         let mut s = TcpStream::connect(a).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        write!(s, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        write!(s, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Content-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out
-    };
+    }
     let body = r#"{"jsonrpc":"2.0","id":7,"method":"pocol_presence","params":[{}]}"#;
     let r = post(work, body);
     assert!(r.contains("\"id\":7") && r.contains("\"result\"") && r.contains("\"observerId\":\"obs-1\""), "{r}");
+    // A browser page's cross-origin simple POST (Origin, text/plain, no preflight) never reaches the methods.
+    let r = post_h(work, r#"{"jsonrpc":"2.0","id":9,"method":"pocol_presence","params":[{"ackThrough":0}]}"#, "Origin: https://example.test\r\n");
+    assert!(!r.contains("observerId") && !r.contains("ackedThrough"), "{r}");
     let r = post(work, r#"{"jsonrpc":"2.0","id":8,"method":"pocol_presenceVerify","params":[{"batch":"0x00"}]}"#);
     assert!(r.contains("\"code\":\"batch-rlp\"") || r.contains("batch-"), "{r}");
     // The main port: the request goes to the consensus thread, which does not know the method.
@@ -1215,4 +1243,46 @@ fn the_work_port_serves_the_presence_methods_and_the_main_port_does_not() {
     }
     let r = h.join().unwrap();
     assert!(r.contains("-32601"), "{r}");
+}
+
+/// Review fixes on the listener: one record is attested at most once per record gap (retry, no ticket); the 2-second
+/// rule runs on the monotonic clock from the Challenge's write; a group whose Challenges go unanswered pays
+/// FAIL_PENALTY each and is held to PENALIZED_PLACES.
+#[test]
+fn records_are_rate_limited_late_presences_fail_and_unanswered_challenges_cost_their_group() {
+    let mut w = world("penalty", |t| t.record_gap = 60, true);
+    let (_, st, ticket) = checkin(&w, from(5, 0), vec![]).unwrap();
+    assert_eq!(st, 0);
+    let (_, st, t2) = checkin(&w, from(6, 0), ticket).unwrap();
+    assert_eq!((st, t2.len()), (wire::RESULT_RETRY, 0), "the same record again within the gap: retry, no ticket");
+    assert_eq!(obs_status(&w.n)["counters"]["recordGap"], 1);
+    w.tick();
+    assert_eq!(w.poll(None)["attestations"], 1, "one attestation");
+    // Late on the monotonic clock: 2.3 s after the Challenge (within the 3 s place).
+    let mut s = dial(w.port, from(7, 0));
+    hello(&mut s, w.x, vec![]);
+    let Msg::Challenge(c) = recv(&mut s).unwrap() else { panic!() };
+    std::thread::sleep(Duration::from_millis(2300));
+    send(&mut s, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c) });
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 3, .. })), "late");
+    assert_eq!(obs_status(&w.n)["counters"]["late"], 1);
+    // Unanswered Challenges: four from group 8, each dropped after its Challenge, run its bucket below zero.
+    for _ in 0..4 {
+        let mut s = dial(w.port, from(8, 0));
+        hello(&mut s, w.x, vec![]);
+        assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
+        drop(s);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(obs_status(&w.n)["counters"]["unanswered"].as_u64().unwrap() >= 4);
+    // Held to two places now: a third idle connection of the group is closed at once.
+    let idle: Vec<TcpStream> = (0..2).map(|_| dial(w.port, from(8, 0))).collect();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut third = dial(w.port, from(8, 0));
+    assert!(recv(&mut third).is_err(), "penalized group: two places");
+    drop(idle);
+    // Another group is unaffected.
+    let mut s = dial(w.port, from(9, 0));
+    hello(&mut s, w.x, vec![]);
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
 }

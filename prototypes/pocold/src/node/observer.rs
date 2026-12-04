@@ -21,6 +21,8 @@
 //! the head state's active list and each member's status word, and the newly canonical (hash, time) pairs, and
 //! publishes them. Everything else runs on the observer's own threads or the work port's connection threads; every
 //! failure changes only this module's status.
+// The listener's helpers are unused where the listener is not built (observer mode is Unix only in B5).
+#![cfg_attr(not(unix), allow(dead_code))]
 pub mod wire;
 #[cfg(unix)]
 mod listen;
@@ -69,9 +71,21 @@ pub const GROUP_RATE: u64 = 4;
 pub const GROUP_BURST: u64 = 16;
 /// Source groups tracked at once; beyond, new groups share one overflow entry under the same limits.
 pub const GROUPS_MAX: usize = 8192;
-/// Answered sNonces remembered until their Challenge's notAfter: the challenge budget bounds them to
-/// CHALLENGE_BURST + CHALLENGE_RATE × CHALLENGE_LIFETIME.
-pub const SNONCES_MAX: usize = (CHALLENGE_BURST + CHALLENGE_RATE * wire::CHALLENGE_LIFETIME) as usize;
+/// Answered sNonces remembered until their Challenge's notAfter (at most CHALLENGE_LIFETIME plus the anchor's clock
+/// tolerance ahead): the challenge budget bounds them to this, plus the Presences of Challenges already out.
+pub const SNONCES_MAX: usize = (CHALLENGE_BURST + CHALLENGE_RATE * (wire::CHALLENGE_LIFETIME + wire::CLOCK_TOLERANCE)) as usize + PLACES;
+/// Tokens a group's bucket loses for a Challenge left unanswered or answered with an invalid Presence (review: an
+/// attacker without a valid record must not keep the global budget at the price of a Hello).
+pub const FAIL_PENALTY: f64 = 3.0;
+/// Places of a group whose bucket is below zero (one that keeps failing cannot hold PER_GROUP places idle).
+pub const PENALIZED_PLACES: usize = 2;
+/// Configuration fetches one group may be served at once (of CONFIG_SERVING_MAX).
+pub const CONFIG_PER_GROUP: usize = 2;
+/// Seconds before an accepted record is attested again (a miner checks in once per intervalSec, at least 60 s).
+pub const RECORD_GAP: u64 = 60;
+/// Connections accepted per turn of the loop, and the pause after an accept error (no descriptor left, …).
+pub const ACCEPT_BATCH: usize = 64;
+pub const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// Attestations waiting for a batch; beyond, check-ins are answered Result 1 (retry).
 pub const PENDING_MAX: usize = 2_000;
 /// Public check-in addresses (`--checkin-public`).
@@ -99,10 +113,12 @@ pub const FILE_BATCHES: &str = "observer-batches.json";
 pub const FILE_NOTICES: &str = "observer-notices.json";
 /// A13: one attestation held in memory (its fields, the country Vec, the queue slot and the allocator's rounding).
 pub const ATTESTATION_BYTES: usize = 512;
-/// A13: one source group's entry, one remembered ticket id, one remembered sNonce, one anchor (map and ring).
-pub const GROUP_BYTES: usize = 64;
-pub const TICKET_ID_BYTES: usize = 64;
-pub const SNONCE_BYTES: usize = 72;
+/// A13: one source group's entry, one remembered ticket id, one remembered sNonce, one anchor (map and ring); each
+/// table entry at twice its slot (a hash map's capacity runs up to twice its length, and both copies live while it
+/// grows).
+pub const GROUP_BYTES: usize = 160;
+pub const TICKET_ID_BYTES: usize = 96;
+pub const SNONCE_BYTES: usize = 192;
 pub const ANCHOR_BYTES: usize = 160;
 /// A13: one connection's state besides its frame buffers (its socket, stage, Challenge, ticket and timers).
 pub const CONN_BYTES: usize = 2_048;
@@ -132,6 +148,8 @@ pub struct Tune {
     /// Tests only: the address `locate` is asked about instead of the connection's (a loopback test has no public
     /// source). Never set outside tests; the CLI has no way to set it.
     pub test_source: Option<IpAddr>,
+    /// Seconds before an accepted record is attested again (RECORD_GAP; tests shorten it).
+    pub record_gap: u64,
 }
 
 impl Default for Tune {
@@ -148,6 +166,7 @@ impl Default for Tune {
             reload: RELOAD,
             allow_local: false,
             test_source: None,
+            record_gap: RECORD_GAP,
         }
     }
 }
@@ -368,11 +387,12 @@ impl Batches {
         Ok(b)
     }
 
-    fn persist(&mut self, last_seq: u64, outstanding: Option<&[u8]>) -> Result<(), String> {
+    /// Ok(None): written and synced; Ok(Some(note)): written, durability unconfirmed; Err: not written.
+    fn persist(&mut self, last_seq: u64, outstanding: Option<&[u8]>) -> Result<Option<String>, String> {
         match write_atomic(&self.path, &self.tmp, &batches_json(last_seq, outstanding)) {
             Ok(note) => {
-                self.write_error = note;
-                Ok(())
+                self.write_error = note.clone();
+                Ok(note)
             }
             Err(e) => {
                 self.write_error = Some(e.to_string());
@@ -545,6 +565,10 @@ pub struct Counters {
     pub hook_micros_total: AtomicU64,
     pub hook_calls: AtomicU64,
     pub loop_micros_max: AtomicU64,
+    pub unanswered: AtomicU64,
+    pub late: AtomicU64,
+    pub record_gap: AtomicU64,
+    pub withheld: AtomicU64,
 }
 
 pub(crate) struct Shared {
@@ -821,11 +845,20 @@ fn status_of(sh: &Shared) -> Value {
         Ok((KeyRole::Standby, _)) => "standby",
         Err(e) => e,
     });
-    let batches = {
-        let b = lock(&sh.batches);
+    // Never waits on the batch lock (pocol_presence holds it across a synced write; status runs on the consensus
+    // thread).
+    let batches = match sh.batches.try_lock() {
+        Err(std::sync::TryLockError::WouldBlock) => json!({"busy":true}),
+        r => {
+        let b = match r {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => unreachable!(),
+        };
         json!({"lastBatchSeq":(b.last_seq!=u64::MAX).then_some(b.last_seq),"outstanding":b.outstanding.as_ref().map(|(x,_)|x.batch_seq),
             "pending":b.pending.len()+sh.inbox_len.load(Ordering::Relaxed),"ackedThrough":b.acked_through,"created":b.created,"resigned":b.resigned,
             "droppedStale":b.dropped_stale,"writeError":b.write_error})
+        }
     };
     let snap = lock(&sh.snap).clone();
     let anchors = lock(&sh.ring).by_height.len();
@@ -852,7 +885,7 @@ fn status_of(sh: &Shared) -> Value {
                 "ticketsHonoured":l(&c.tickets_honoured),"ticketsRefused":l(&c.tickets_refused),"presencesOk":l(&c.presences_ok),"presencesRefused":l(&c.presences_refused),
                 "notEligible":l(&c.not_eligible),"located":l(&c.located),"notLocatable":l(&c.not_locatable),"configFetches":l(&c.config_fetches),
                 "noticesServed":l(&c.notices_served),"revokedClosed":l(&c.revoked_closed),"verifyCalls":l(&c.verify_calls),"verifyBusy":l(&c.verify_busy),
-                "loopMicrosMax":l(&c.loop_micros_max)}),
+                "loopMicrosMax":l(&c.loop_micros_max),"unanswered":l(&c.unanswered),"late":l(&c.late),"recordGap":l(&c.record_gap),"withheld":l(&c.withheld)}),
         );
         let calls = l(&c.hook_calls).max(1);
         m.insert("hook".into(), json!({"calls":l(&c.hook_calls),"panics":l(&c.hook_panics),"microsMax":l(&c.hook_micros_max),"microsMean":l(&c.hook_micros_total)/calls}));
@@ -898,19 +931,41 @@ fn ident(m: &std::fs::Metadata) -> [i128; 5] {
     [0, 0, m.len() as i128, 0, 0]
 }
 
-/// The directories holding the database (the given path's and, through a symlink, the target's) must be trusted
-/// too: else their owner could swap the file.
+/// Every directory on the way to the database must be trusted too, else its owner could swap the file: each
+/// ancestor of the resolved path (symlinks followed) and of the given path's parent. A directory writable by others
+/// passes only with the sticky bit and a trusted owner (as `/tmp`: others cannot rename or remove what they do not
+/// own).
 fn trusted_dirs(path: &Path) -> Result<(), String> {
-    let mut dirs = vec![path.parent().map(Path::to_path_buf)];
-    if let Ok(real) = std::fs::canonicalize(path) {
-        dirs.push(real.parent().map(Path::to_path_buf));
+    let parent = |p: &Path| p.parent().map(|d| if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() });
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for start in [parent(path), std::fs::canonicalize(path).ok().as_deref().and_then(parent)].into_iter().flatten() {
+        let start = std::fs::canonicalize(&start).unwrap_or(start);
+        dirs.extend(start.ancestors().map(Path::to_path_buf));
     }
-    for d in dirs.into_iter().flatten() {
-        let d = if d.as_os_str().is_empty() { PathBuf::from(".") } else { d };
+    dirs.sort();
+    dirs.dedup();
+    for d in dirs {
         let m = std::fs::metadata(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        trusted(&m).map_err(|e| format!("directory {}: {e}", d.display()))?;
+        if let Err(e) = trusted(&m) {
+            if !sticky_and_owned(&m) {
+                return Err(format!("directory {}: {e}", d.display()));
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn sticky_and_owned(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    m.mode() & 0o1000 != 0 && (m.uid() == 0 || m.uid() == euid)
+}
+
+#[cfg(not(unix))]
+fn sticky_and_owned(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// The minimum release of the adopted configuration (empty: none).
@@ -1024,24 +1079,34 @@ impl Shared {
 }
 
 /// Validated notices for the listener, recomputed when the archive or the adopted state changes (D7: revalidated
-/// before they are served).
+/// before they are served), with their Config frames and the adopted configuration's, encoded once and shared by
+/// every fetch.
 pub(crate) struct NoticeCache {
-    key: Option<(u64, usize)>,
-    pub(crate) docs: Vec<Arc<Vec<u8>>>,
+    /// The archive generation and the view they were validated under (the view itself is kept, so a new view is never
+    /// mistaken for it).
+    key: Option<(u64, Arc<View>)>,
+    /// The notices' Config frames (kind 2), newest first.
+    pub(crate) frames: Vec<Arc<Vec<u8>>>,
+    /// The adopted configuration's sequence and Config frame (kind 1).
+    pub(crate) config: Option<(u64, Arc<Vec<u8>>)>,
 }
 
 impl NoticeCache {
     pub(crate) fn new() -> NoticeCache {
-        NoticeCache { key: None, docs: Vec::new() }
+        NoticeCache { key: None, frames: Vec::new(), config: None }
     }
     pub(crate) fn refresh(&mut self, sh: &Shared, v: &Arc<View>) {
         let (generation, docs) = sh.archive.snapshot();
-        // A new view Arc is published on every change of the adopted state (B3 `publish`).
-        let k = (generation, Arc::as_ptr(v) as usize);
-        if self.key != Some(k) {
-            self.docs = validated_notices(&docs, v, sh.s.chain_id, sh.s.genesis_hash);
-            self.key = Some(k);
+        if self.key.as_ref().is_some_and(|(g, k)| *g == generation && Arc::ptr_eq(k, v)) {
+            return;
         }
+        let frame = |kind: u64, d: &[u8]| Arc::new(wire::encode(&wire::Msg::Config { kind, document: d.to_vec() }));
+        self.frames = validated_notices(&docs, v, sh.s.chain_id, sh.s.genesis_hash).iter().map(|d| frame(2, d)).collect();
+        self.config = match (v.document.as_ref(), v.adopted.as_ref()) {
+            (Some(doc), Some(c)) => Some((c.sequence, frame(1, doc))),
+            _ => None,
+        };
+        self.key = Some((generation, v.clone()));
     }
 }
 
@@ -1107,6 +1172,8 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     {
         let mut q = lock(&sh.inbox);
         b.pending.extend(q.drain(..));
+        // Counted at once, so the listener's room() sees them while this call signs and writes.
+        sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
         sh.inbox_len.store(0, Ordering::SeqCst);
     }
     // The acknowledgement: never above what this start handed out; idempotent at or below what was acknowledged or
@@ -1133,12 +1200,25 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     let before = b.pending.len();
     b.pending.retain(|a| a.observed_at + fresh_sec > now + 60);
     b.dropped_stale += (before - b.pending.len()) as u64;
-    // The signing key's standing now: a revoked or unlisted key signs nothing more, and its outstanding batch goes.
+    // The signing key's standing now. A revoked or unlisted key signs nothing more, and its outstanding batch goes.
+    // Without a view (the presence state not loaded yet) or an adopted configuration, nothing is signed and the
+    // outstanding batch is withheld, never deleted (review).
     let role = view.as_ref().map(|v| key_role(v, &sh.s.id, &key));
     let may_sign = matches!(role, Some(Ok(_)));
-    if !may_sign && b.outstanding.take().is_some() {
+    let disqualified = matches!(role, Some(Err("key-revoked" | "entry-revoked" | "key-not-listed" | "not-listed")));
+    if disqualified && b.outstanding.take().is_some() {
         let last = b.last_seq;
         let _ = b.persist(last, None);
+    }
+    if !may_sign && !disqualified {
+        sh.counters.withheld.fetch_add(1, Ordering::Relaxed);
+        sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+        let r = match &role {
+            Some(Err(e)) => *e,
+            _ => "no-view",
+        };
+        return Ok(json!({"observerId":sh.s.id,"key":hex(&key),"batch":null,"batchSeq":null,"createdAt":null,"attestations":null,
+            "pending":b.pending.len(),"ackedThrough":b.acked_through,"keyRole":r,"withheld":b.outstanding.as_ref().map(|(x,_)|x.batch_seq)}));
     }
     // An outstanding batch about to be stale at the aggregator (or dated ahead after a clock step) is re-signed
     // under a new batchSeq (§8.12).
@@ -1148,6 +1228,8 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
                 for a in old.attestations.into_iter().rev() {
                     if a.observed_at + fresh_sec > now + 60 {
                         b.pending.push_front(a);
+                    } else {
+                        b.dropped_stale += 1;
                     }
                 }
                 b.resigned += 1;
@@ -1157,7 +1239,10 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     if b.outstanding.is_none() && may_sign && (!b.pending.is_empty() || now >= b.last_created.saturating_add(interval)) {
         let n = b.pending.len().min(wire::BATCH_MAX_ITEMS);
         let atts: Vec<Attestation> = b.pending.drain(..n).collect();
-        let seq = (b.last_seq + 1).max(now << 16);
+        let Some(seq) = b.last_seq.checked_add(1).filter(|s| *s < u64::MAX).map(|s| s.max(now << 16)) else {
+            sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+            return Err((-32000, "batchSeq exhausted".into()));
+        };
         let mut batch = Batch { chain_id: sh.s.chain_id, genesis_hash: sh.s.genesis_hash, observer_id: sh.s.id.clone(), key, batch_seq: seq, created_at: now, attestations: atts, sig: [0; 65] };
         batch.sig = sh.s.key.sign_hash(&B256::from(batch.digest()));
         let mut raw = batch.encode();
@@ -1168,13 +1253,24 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
             batch.sig = sh.s.key.sign_hash(&B256::from(batch.digest()));
             raw = batch.encode();
         }
-        // Persisted before it is handed out: a crash after this point never reuses the sequence.
-        if let Err(e) = b.persist(seq, Some(&raw)) {
-            for a in batch.attestations.into_iter().rev() {
-                b.pending.push_front(a);
+        // Persisted before it is handed out: a crash after this point never reuses the sequence. A write whose
+        // durability is unconfirmed (a failed directory sync) hands nothing out, but its sequence is never used again
+        // in this run.
+        match b.persist(seq, Some(&raw)) {
+            Ok(None) => {}
+            r => {
+                if matches!(r, Ok(Some(_))) {
+                    b.last_seq = seq;
+                }
+                for a in batch.attestations.into_iter().rev() {
+                    b.pending.push_front(a);
+                }
+                sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+                return Err((-32000, match r {
+                    Err(e) => e,
+                    Ok(note) => format!("{FILE_BATCHES}: durability unconfirmed ({}); retry", note.unwrap_or_default()),
+                }));
             }
-            sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
-            return Err((-32000, e));
         }
         b.last_seq = seq;
         b.last_created = now;
@@ -1243,6 +1339,8 @@ fn verify(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         last_batch_seq: last,
         accepted: &|s| accepted.contains(s),
     };
+    let snap = lock(&sh.snap).clone();
+    let now = now_s();
     Ok(match wire::verify_batch(&raw, &ctx) {
         Err(code) => json!({"ok":false,"code":code}),
         Ok((b, verdicts)) => json!({
@@ -1252,9 +1350,14 @@ fn verify(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
             "batchSeq": b.batch_seq,
             "createdAt": b.created_at,
             "configSequence": view.sequence,
+            // Informational (owner review of D3; not a §8.12 verdict): whether the configuration is unexpired and the
+            // batch's entry inside its window now, and each record's eligibility at the node's head.
+            "entryActive": c.observers.iter().find(|o| o.id == b.observer_id).is_some_and(|e| may_attest(c, e, now)),
+            "headHeight": snap.height,
             "attestations": b.attestations.iter().zip(verdicts).map(|(a, v)| json!({
                 "verdict": v,
                 "accepted": v == "located" || v == "not-locatable",
+                "recordEligibleAtHead": snap.eligible.contains(&a.record),
                 "record": hex(&a.record),
                 "country": String::from_utf8_lossy(&a.country),
                 "dbRelease": String::from_utf8_lossy(&a.db_release),

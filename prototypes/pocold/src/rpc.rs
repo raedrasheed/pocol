@@ -730,9 +730,11 @@ fn conn(mut s:TcpStream,node:SyncSender<Event>,light:LightLane,l:&Limits,srv:&Se
     }
     let mut body=Vec::with_capacity(len);body.extend_from_slice(&buf[head_end..buf.len().min(head_end+len)]);drop(buf);
     while body.len()<len{let want=(len-body.len()).min(READ_CHUNK);let n=read_until(&mut s,&mut tmp[..want],deadline)?;if n==0{break}body.extend_from_slice(&tmp[..n]);}
-    // B5: the observer's methods on the work port (loopback peers without Origin, checked above), here on this
-    // connection thread; a request for another method continues as before.
-    if let (true,Some(h))=(work,presence){if let Some(answer)=presence_call(h,&body){return respond(&mut s,200,&answer)}}
+    // B5: the observer's methods on the work port, to loopback peers (checked above) without an Origin header: a
+    // browser page could otherwise send a cross-origin simple POST that needs no preflight (an acknowledgement
+    // deletes a batch). Answered here on this connection thread; anything else continues as before (with Origin the
+    // work port refuses every method, ORIGIN_DENY).
+    if let (true,false,Some(h))=(work,site,presence){if let Some(answer)=presence_call(h,&body){return respond(&mut s,200,&answer)}}
     // Stage 2 (network.md:231): the per-connection token bucket on this connection's one request (k
     // tokens; a batch over BATCH_MAX is left to its -32600 check). Insufficient is -32021 {rate,
     // retryAfterMs} without admission or run. ORIGIN_DENY (A10) applies to the request and to every
