@@ -916,6 +916,30 @@ fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
     let st = geo(&w.n);
     assert_eq!((st["lastRefusal"]["code"].clone(), st["recordsSha256"].clone()), (json!("provenance"), json!(hex(&Sha256::digest(&good[96..])))), "{st}");
     std::fs::set_permissions(w.dirs.0.join("geo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The literal path is walked, not only the resolved one: the configured path's directory becomes a symlink to a
+    // trusted directory elsewhere, and the directory holding that symlink is made writable by others (non-sticky).
+    // Only the literal walk sees it (the resolved path never passes through it). Runs as any user.
+    {
+        let elsewhere = std::env::temp_dir().join(format!("pocol-observer-geoip-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        publish(&elsewhere.join("country.bin"), &geodb(&month_text(now()), 6), 0o644);
+        let geo_dir = w.dirs.0.join("geo");
+        std::fs::rename(&geo_dir, w.dirs.0.join("geo-old")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &geo_dir).unwrap();
+        std::fs::set_permissions(&w.dirs.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let before = geo(&w.n)["loads"].as_u64().unwrap();
+        wait_status(&mut w.n, "literal path provenance", |s| s["geoip"]["loads"].as_u64().unwrap() > before);
+        let st = geo(&w.n);
+        assert_eq!(st["lastRefusal"]["code"], "provenance", "{st}");
+        assert!(st["lastRefusal"]["detail"].as_str().unwrap().contains(w.dirs.0.to_str().unwrap()), "{st}");
+        assert_eq!(st["recordsSha256"], hex(&Sha256::digest(&good[96..])), "the trusted database stays: {st}");
+        std::fs::set_permissions(&w.dirs.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&geo_dir).unwrap();
+        std::fs::rename(w.dirs.0.join("geo-old"), &geo_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
     // A symlink on the path owned by another user: provenance (its owner could repoint it). Tests run as root here,
     // so the link is given to another uid; elsewhere this step is skipped.
     if unsafe { libc::geteuid() } == 0 {
@@ -1280,11 +1304,11 @@ fn the_work_port_serves_the_presence_methods_and_the_main_port_does_not() {
     assert!(r.contains("-32601"), "{r}");
 }
 
-/// Review fixes on the listener. One record is attested at most once per record gap (retry; a presented ticket is
-/// swapped one for one, none is minted). The 2-second rule runs on the monotonic clock from the Challenge's write. A
-/// Presence that is provably not the miner's costs its group FAIL_PENALTY; a Challenge left unanswered (an honest
-/// miner closes silently when its checks fail) and a Hello refused for budget cost nothing, so a group above its rate
-/// is still served at its rate.
+/// Review fixes on the listener. One record is attested at most once per record gap (retry, no ticket: neither the
+/// queue nor the ticket table can be filled by one record). The 2-second rule runs on the monotonic clock from the
+/// Challenge's write. A Presence that is provably not the miner's costs its group FAIL_PENALTY; a Challenge left
+/// unanswered costs one token; a Hello refused for budget costs nothing, so a group above its rate is still served at
+/// its rate.
 #[test]
 fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
     let mut w = world(
@@ -1299,9 +1323,9 @@ fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
     let (_, st, ticket) = checkin(&w, from(5, 0), vec![]).unwrap();
     assert_eq!(st, 0);
     let (_, st, t2) = checkin(&w, from(6, 0), ticket).unwrap();
-    assert_eq!((st, t2.len()), (wire::RESULT_RETRY, wire::TICKET_LEN), "the same record within the gap: retry, the ticket swapped");
+    assert_eq!((st, t2.len()), (wire::RESULT_RETRY, 0), "the same record within the gap: retry, no ticket");
     let (_, st, t3) = checkin(&w, from(6, 0), vec![]).unwrap();
-    assert_eq!((st, t3.len()), (wire::RESULT_RETRY, 0), "without a ticket, none is minted");
+    assert_eq!((st, t3.len()), (wire::RESULT_RETRY, 0), "none is minted");
     assert_eq!(obs_status(&w.n)["counters"]["recordGap"], 2);
     w.tick();
     assert_eq!(w.poll(None)["attestations"], 1, "one attestation");
@@ -1325,7 +1349,7 @@ fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
     let mut s = dial(w.port, from(8, 0));
     hello(&mut s, w.x, vec![]);
     assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })), "a group whose Presences are forged runs dry");
-    // Group 9: two Challenges left unanswered cost only their tokens: it still gets Challenges.
+    // Group 9: two Challenges left unanswered cost one token more each (8 − 2 − 2): it still gets Challenges.
     for _ in 0..2 {
         let mut s = dial(w.port, from(9, 0));
         hello(&mut s, w.x, vec![]);
@@ -1334,7 +1358,7 @@ fn records_are_rate_limited_and_only_provable_failures_cost_their_group() {
     std::thread::sleep(Duration::from_millis(100));
     let mut s = dial(w.port, from(9, 0));
     hello(&mut s, w.x, vec![]);
-    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "unanswered Challenges are not penalized");
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))), "unanswered Challenges cost one token, not FAIL_PENALTY");
     // Group 10 above its rate: refused Hellos cost nothing, so it is served again once a token refills (1 a second).
     let mut refused = 0;
     for _ in 0..12 {
@@ -1383,4 +1407,51 @@ fn the_head_hook_stays_cheap_on_a_large_registry() {
     eprintln!("B5 HOOK: {eligible} eligible of 256 members; hook calls {} mean {} us max {} us", s["hook"]["calls"], s["hook"]["microsMean"], s["hook"]["microsMax"]);
     assert_eq!(eligible, 256, "{s}");
     assert!(s["hook"]["microsMax"].as_u64().unwrap() < 50_000, "{s}");
+}
+
+/// Tickets are consumed only when their Challenge is granted: a holder refused for budget keeps its ticket; and when
+/// the observer itself refuses the Presence (here a full attestation queue), the same ticket is given back.
+#[test]
+fn tickets_survive_budget_refusals_and_the_observers_own_refusals() {
+    let mut w = world(
+        "tickets",
+        |t| {
+            t.group_rate = 1;
+            t.group_burst = 1;
+            t.pending_max = 3;
+        },
+        true,
+    );
+    let (_, _, t1) = checkin(&w, from(20, 0), vec![]).unwrap();
+    let (_, _, t2) = checkin(&w, from(21, 0), vec![]).unwrap();
+    assert_eq!((t1.len(), t2.len()), (wire::TICKET_LEN, wire::TICKET_LEN));
+    // Group 22's ticket bucket holds one: t1 is granted, t2 refused for budget right after.
+    let mut s = dial(w.port, from(22, 0));
+    hello(&mut s, w.x, t1);
+    assert!(matches!(recv(&mut s), Ok(Msg::Challenge(_))));
+    drop(s);
+    let mut s = dial(w.port, from(22, 0));
+    hello(&mut s, w.x, t2.clone());
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })), "refused for budget");
+    let honoured = obs_status(&w.n)["counters"]["ticketsHonoured"].as_u64().unwrap();
+    // A second later the same ticket is honoured (the refusal did not consume it).
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut a = dial(w.port, from(22, 0));
+    hello(&mut a, w.x, t2.clone());
+    let Ok(Msg::Challenge(ca)) = recv(&mut a) else { panic!("t2 honoured") };
+    assert_eq!(obs_status(&w.n)["counters"]["ticketsHonoured"].as_u64().unwrap(), honoured + 1, "kept after the budget refusal");
+    // Another miner fills the queue (pending_max 3) before this Presence: the observer refuses it itself and gives the
+    // same ticket back.
+    let (_, st, _) = checkin(&w, from(24, 0), vec![]).unwrap();
+    assert_eq!(st, wire::RESULT_ACCEPTED);
+    send(&mut a, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &ca) });
+    let Ok(Msg::Result { status, ticket: back, .. }) = recv(&mut a) else { panic!() };
+    assert_eq!((status, back.clone()), (wire::RESULT_RETRY, t2.clone()), "the queue is full: the same ticket comes back");
+    // Once the queue drains, that ticket is honoured again and the check-in is accepted.
+    w.tick();
+    assert_eq!(w.poll(None)["attestations"], 3);
+    std::thread::sleep(Duration::from_millis(1100));
+    let (_, st, _) = checkin(&w, from(23, 0), back).unwrap();
+    assert_eq!(st, wire::RESULT_ACCEPTED);
+    assert_eq!(obs_status(&w.n)["counters"]["ticketsHonoured"].as_u64().unwrap(), honoured + 2);
 }

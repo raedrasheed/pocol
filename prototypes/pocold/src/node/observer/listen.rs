@@ -6,10 +6,12 @@
 //! TICKET_SHARE_PCT is reserved for ticket holders, and a bucket of the source group (GROUP_RATE, GROUP_BURST): one
 //! for its Hellos without a ticket and one for its ticket holders, so a group gets at most GROUP_RATE challenges a
 //! second of each kind. A refused Hello costs nothing (an honest group above its rate is still served at its rate).
-//! Failures are charged to the source group, never to a record: a late Hello or a bad frame one token, a Presence that
-//! is provably not the miner's (a bad signature, another record, a replay, another record's ticket) FAIL_PENALTY. A
-//! connection closed after its Challenge costs nothing more (an honest miner closes silently when its own checks of
-//! the Challenge fail, §8.11). An accepted record is not attested again within `Tune::record_gap` (monotonic clock).
+//! Failures are charged to the source group, never to a record: a late Hello, a bad frame, a Challenge closed without
+//! an answer (an honest miner does so only when its own checks of the Challenge fail, §8.11), a late, expired or
+//! `not-eligible` Presence one token each; a Presence that is provably not the miner's (a bad signature, another
+//! record, a replay, another record's ticket) FAIL_PENALTY. An accepted record is not attested again within
+//! `Tune::record_gap` (monotonic clock). A ticket is consumed when its Challenge is granted; when the observer itself
+//! refuses the Presence (its standing, its database, a full queue or table), the same ticket is given back.
 //! The peer's address lives only in the connection (for the group hash and `locate`) and is dropped with it: it is
 //! never logged, stored or answered.
 use super::wire::{self, Challenge, Msg};
@@ -185,6 +187,15 @@ impl Tickets {
     fn consume(&mut self, id: [u8; 16], expiry: u64) {
         self.consumed.insert(id, expiry);
     }
+    /// Gives a consumed ticket back (the observer refused for its own reasons): its id is forgotten and the same
+    /// bytes are returned, so nothing new is minted.
+    fn restore(&mut self, sh: &Shared, t: Option<([u8; 16], u64, [u8; 16])>) -> Vec<u8> {
+        let Some((id, expiry, mac_b)) = t else { return Vec::new() };
+        let s = sh.settings();
+        self.consumed.remove(&id);
+        let (mac_a, _) = wire::ticket_macs(&self.secret, s.chain_id, &s.genesis_hash, &s.id, &[0; 20], &id, expiry);
+        [&id[..], &expiry.to_be_bytes(), &mac_a, &mac_b].concat()
+    }
 }
 
 struct Loop {
@@ -282,6 +293,7 @@ impl Loop {
     fn accept(&mut self, l: &TcpListener) {
         let tune = self.sh.settings().tune.clone();
         self.accept_pause = None;
+        let mut errors = 0;
         // At most ACCEPT_BATCH per turn, so a flood of connections cannot hold the loop away from the others.
         for _ in 0..ACCEPT_BATCH {
             if self.conns.len() >= tune.places {
@@ -297,8 +309,15 @@ impl Loop {
                     return;
                 }
                 // Anything else (an aborted connection, a pending network error, an interrupt) consumed its own
-                // connection or nothing: retry, as accept(2) advises.
-                Err(_) => continue,
+                // connection or nothing: retry, as accept(2) advises; a whole turn of errors (a denial that leaves the
+                // connection queued) pauses too.
+                Err(_) => {
+                    errors += 1;
+                    if errors == ACCEPT_BATCH {
+                        self.accept_pause = Some(Instant::now() + ACCEPT_PAUSE);
+                    }
+                    continue;
+                }
             };
             let ip = match peer.ip() {
                 IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
@@ -337,10 +356,11 @@ impl Loop {
         // frees, at most PLACE_HOLD later.
     }
 
-    /// Closes a connection (counting a Challenge left unanswered, which costs nothing: see the module doc).
+    /// Closes a connection; a Challenge left unanswered costs its group one token (see the module doc).
     fn close(&mut self, i: usize) {
         if matches!(self.conns[i].stage, Stage::Challenged { .. }) {
             self.sh.counters.unanswered.fetch_add(1, Ordering::Relaxed);
+            self.charge(i, 1.0);
         }
         self.drop_conn(i);
     }
@@ -608,8 +628,8 @@ impl Loop {
             Ok(m) => m,
             Err("version") => return self.send_then_close(i, result(wire::RESULT_UNSUPPORTED, 0, vec![])),
             Err(_) => {
+                // A bad frame after the Challenge: one token (charged by close, as for an unanswered Challenge).
                 self.sh.counters.frame_errors.fetch_add(1, Ordering::Relaxed);
-                self.charge(i, 1.0);
                 return self.close(i);
             }
         };
@@ -617,16 +637,22 @@ impl Loop {
         let s = sh.settings();
         let key = s.key.address().0 .0;
         let now = now_s();
-        let Some(view) = sh.view() else { return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![])) };
+        let Stage::Challenged { c, sent_at, sent, ticket } = std::mem::replace(&mut self.conns[i].stage, Stage::Closing) else { return self.close(i) };
+        let Some(view) = sh.view() else {
+            let t = self.tickets.restore(&sh, ticket);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
+        };
         let role = match key_role(&view, &s.id, &key) {
             Ok(r) => r,
             Err("key-revoked" | "entry-revoked") => {
                 sh.counters.revoked_closed.fetch_add(1, Ordering::Relaxed);
                 return self.drop_conn(i);
             }
-            Err(_) => return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![])),
+            Err(_) => {
+                let t = self.tickets.restore(&sh, ticket);
+                return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
+            }
         };
-        let Stage::Challenged { c, sent_at, sent, ticket } = std::mem::replace(&mut self.conns[i].stage, Stage::Closing) else { return self.close(i) };
         match msg {
             Msg::Presence { record, sig } => self.on_presence(i, &view, role, &c, (sent_at, sent), ticket, record, sig, now),
             Msg::GetConfig { from_root_set_hash: _, have_sequence } => {
@@ -695,9 +721,10 @@ impl Loop {
         // A Presence only under the active key, an unexpired configuration and the entry's window.
         let cfg = view.adopted.as_ref();
         if role.0 != KeyRole::Active || !cfg.is_some_and(|cfg| may_attest(cfg, &role.1, now)) || c.config_sequence != cfg.map_or(0, |c| c.sequence) {
-            // The observer's own standing changed: not the miner's failure.
+            // The observer's own standing changed: not the miner's failure (its ticket is given back).
             sh.counters.presences_refused.fetch_add(1, Ordering::Relaxed);
-            return self.send_then_close(i, result(wire::RESULT_REFUSED, 0, vec![]));
+            let t = self.tickets.restore(&sh, ticket);
+            return self.send_then_close(i, result(wire::RESULT_REFUSED, 0, t));
         }
         // The 2-second rule, on the monotonic clock from the Challenge's write (§8.11 `late`). The whole-second rule
         // of `observer_check_presence` then sees the monotonic elapsed time too (a wall-clock step changes neither).
@@ -712,10 +739,10 @@ impl Loop {
         let used = &self.used;
         match wire::observer_check_presence(c, &record, &sig, sent_at, now, &|n| used.contains_key(n), &|r| snap.eligible.contains(r)) {
             Ok(_) => {}
-            // Not eligible at this node's head (it may lag a new bond): no charge.
+            // Not eligible at this node's head (it may lag a new bond, or the key is not bonded): one token.
             Err("not-eligible") => {
                 sh.counters.not_eligible.fetch_add(1, Ordering::Relaxed);
-                return refuse(self, wire::RESULT_NOT_ELIGIBLE, 0.0);
+                return refuse(self, wire::RESULT_NOT_ELIGIBLE, 1.0);
             }
             // `expired`: notAfter passed on the wall clock (an honest miner cannot cause it within 2 s): one token.
             Err("expired") => return refuse(self, wire::RESULT_REFUSED, 1.0),
@@ -730,29 +757,30 @@ impl Loop {
             }
         }
         self.used.insert(c.s_nonce, c.not_after);
-        // One attestation per record per `record_gap` (monotonic): a record checking in again sooner gets retry and
-        // no attestation, so one bonded record cannot fill the attestation queue. A ticket it presented is replaced
-        // one for one (it was consumed at Hello); none is minted otherwise.
+        // One attestation per record per `record_gap` (monotonic): a record checking in again sooner gets retry, no
+        // attestation and no ticket (the one it presented was consumed at Hello), so neither the attestation queue nor
+        // the ticket table can be filled by one record. An honest miner checks in once per intervalSec, far apart.
         let gap = Duration::from_secs(s.tune.record_gap);
         if let Some(last) = self.records.get(&record) {
             let since = last.elapsed();
             if since < gap {
                 sh.counters.record_gap.fetch_add(1, Ordering::Relaxed);
-                let t = if ticket.is_some() { self.tickets.issue(&sh, &record, now) } else { Vec::new() };
-                return self.send_then_close(i, result(wire::RESULT_RETRY, (gap - since).as_secs() + 1, t));
+                return self.send_then_close(i, result(wire::RESULT_RETRY, (gap - since).as_secs() + 1, vec![]));
             }
         }
         if self.records.len() >= ELIGIBLE_MAX && !self.records.contains_key(&record) {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
+            let t = self.tickets.restore(&sh, ticket);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
         }
-        // The database must be eligible now (D6); else the miner fails over.
+        // The database must be eligible now (D6); else the miner fails over (its ticket given back).
         let min = sh.min_release(view);
         let db = match geo_for(&sh, min.as_deref(), now) {
             Ok(db) => db,
             Err(_) => {
                 sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-                return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
+                let t = self.tickets.restore(&sh, ticket);
+                return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
             }
         };
         // locate(), never lookup(): an address that is not public unicast is never looked up (not locatable).
@@ -784,10 +812,11 @@ impl Loop {
             s_nonce: c.s_nonce,
             miner_sig: sig,
         });
-        // The queue is full (checked under the inbox lock): retry, no attestation.
+        // The queue is full (checked under the inbox lock): retry, no attestation, the ticket given back.
         if !pushed {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
+            let t = self.tickets.restore(&sh, ticket);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
         }
         sh.counters.presences_ok.fetch_add(1, Ordering::Relaxed);
         if !gap.is_zero() {
@@ -813,7 +842,7 @@ impl Loop {
             i += 1;
         }
         if let Some(v) = self.sh.view() {
-            if !std::ptr::eq(self.view_seen.as_ptr(), Arc::as_ptr(&v)) {
+            if !std::sync::Weak::ptr_eq(&self.view_seen, &Arc::downgrade(&v)) {
                 let key = self.sh.settings().key.address().0 .0;
                 if matches!(key_role(&v, &self.sh.settings().id, &key), Err("key-revoked" | "entry-revoked")) {
                     let n = self.conns.len() as u64;

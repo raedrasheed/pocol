@@ -1503,30 +1503,34 @@ B3 beacon reader, miners checking in over TCP).
      30 s. A Hello refused for budget costs nothing, so an honest group above its rate (a carrier-grade NAT) is still
      served at its rate.
 
-   Failures are charged to the source group, never to a record: a bad frame, a late Hello, X not in S, a late or
-   expired Presence one token each; a Presence that is provably not the miner's (a bad signature, another record, a
-   replayed sNonce, another record's ticket) three (`FAIL_PENALTY`); a bucket goes no lower than minus its depth. A
-   Challenge closed without an answer and a `not-eligible` Presence cost nothing more (an honest miner closes
-   silently when its own checks fail, §8.11; this node's head may lag a new bond). A connection is held at most 3 s
+   Failures are charged to the source group, never to a record: a bad frame, a late Hello, X not in S, a Challenge
+   closed without an answer (an honest miner does so only when its own checks fail, §8.11), a late, expired or
+   `not-eligible` Presence (this node's head may lag a new bond) one token each; a Presence that is provably not the
+   miner's (a bad signature, another record, a replayed sNonce, another record's ticket) three (`FAIL_PENALTY`); a
+   bucket goes no lower than minus its depth. A Challenge an attacker wastes thus costs its group two tokens. A
+   connection is held at most 3 s
    (a configuration fetch 15 s); a frame longer than 512 bytes closes it; nothing more is read after the observer
    answered. Unsupported versions get Result 5. The secrets (group key, ticket key) and every sNonce and ticket id
    come from the OS generator; if it fails the listener does not start (`randomness`), or answers Result 1 without
-   charging anyone. A group may be served at most 4 of the 16 configuration fetches at once.
+   charging anyone. A group may be served at most 2 of the 16 configuration fetches at once.
 4. **Presence.** Only under the entry's active key, with an unexpired configuration and the entry inside its window
    (else Result 3), and with the Challenge's `configSequence` still the adopted one. `late` is measured on the
    monotonic clock from the moment the Challenge was written (more than 2 s: Result 3), then the checks of §8.11 in
    order (`replay`, `late`, `expired`, `presence-sig`, `record-mismatch`, `not-eligible`: Result 3, or 2 for
    `not-eligible`; the whole-second rule sees the monotonic elapsed time); a ticket presented at Hello must carry this
    record's macB. A record already attested within the last 60 s on the monotonic clock (`RECORD_GAP`; a miner checks
-   in once per `intervalSec`) gets Result 1 with the remaining wait and no attestation; a ticket it presented is
-   replaced one for one, none is minted. One bonded record thus cannot fill the attestation queue (it still spends
-   challenge tokens of its groups, as any Hello does). The queue's bound is checked under the queue's lock. Then the GeoIP database must be
+   in once per `intervalSec`) gets Result 1 with the remaining wait, no attestation and no ticket, so one bonded
+   record can fill neither the attestation queue nor the ticket table (it still spends challenge tokens of its
+   groups, as any Hello does). When the observer refuses a Presence for its own reasons (its standing, its database,
+   a full queue or record table, no view), the ticket consumed at Hello is given back unchanged (its id forgotten),
+   so its holder keeps the reserved share. The queue's bound is checked under the queue's lock. Then the GeoIP database must be
    eligible now (else Result 1), and the country is `locate(address)`: an address that is not public unicast is never
    looked up and is attested `not-locatable`. The attestation carries the observer's own X, never the miner's
    address. Result 0 carries a new ticket.
 5. **Revocation.** The listener reads the beacon reader's published view at every Hello and every Presence, and closes
-   every open connection as soon as a new view (kept and compared by identity, never by address) revokes its key or
-   entry (tested: a miner holding a Challenge when the
+   every open connection as soon as a new view revokes its key or entry (the last view seen is held as a weak
+   reference and compared with `Weak::ptr_eq`: its allocation cannot be reused while held, and no superseded view
+   is kept alive) (tested: a miner holding a Challenge when the
    notice lands gets no Result; the next Hello gets no Challenge). `pocol_presence` signs nothing under a revoked key
    and drops its outstanding batch.
 6. **Batches and `pocol_presence` (D2).** On the loopback work port only (`--work-rpc`), never the main port (-32601
@@ -1592,7 +1596,7 @@ B3 beacon reader, miners checking in over TCP).
 11. **A13** (`resources::observer_memory`, with `Limits::observer` only): two GeoIP buffers of 64 MiB and the
     validation overhead; the listener's places, frame buffers and configuration fetches; the group, ticket and
     sNonce tables; the waiting attestations, one outstanding batch and the one being made; the eligible snapshot
-    (twice) and the anchor ring; the records within the record gap; two verify calls. About 172 MiB in all at the
+    (twice) and the anchor ring; the records within the record gap; two verify calls. About 176 MiB in all at the
     defaults, 128 MiB of it the two database buffers; two threads of 1 MiB stack.
 12. **Measurements** (`tests/observer.rs`, one 4-core host, release build, three runs):
     - 400 check-ins from 8 client threads in 40 source groups: 0.07–0.08 s (4,900–6,100 a second), 0.27–0.32 ms of
@@ -1601,16 +1605,21 @@ B3 beacon reader, miners checking in over TCP).
     - all 256 places held by idle connections from 16 groups: an honest check-in got in after 364–378 ms (the
       pre-ticket stage);
     - threads: exactly the two observer threads, none per connection; allocation peak during the flood about
-      0.3 MiB above the node's (against the 172 MiB term, which is dominated by the GeoIP buffers);
+      0.3 MiB above the node's (against the 176 MiB term, which is dominated by the GeoIP buffers);
     - the consensus thread's head hook: about 8 µs with one member; on a 256-member registry, 207 µs on average and
       333 µs at most per new head (about 1 µs per member).
-13. **Independent review** (three reviewers: protocol and revocation; denial of service and bounds; interfaces,
-    storage, GeoIP and privacy): every medium and low finding is fixed as described above, except those listed below.
+13. **Independent review.** Three reviewers (protocol and revocation; denial of service and bounds; interfaces,
+    storage, GeoIP and privacy), then two adversarial verification rounds of the fixes (seven and five agents). The
+    first round of fixes overreached (a token charged for every refused Hello made a busy shared group collapse; a
+    penalized group was held to fewer places than the owner approved); the second round removed both and is what
+    this section describes. Every finding is fixed as described above, except those listed below.
 14. **Residuals.**
     - Challenges are unauthenticated by design (the record is proven only by the Presence, and a configuration fetch
-      needs none). An attacker controlling about 32 source groups (/16 or /32) can keep the non-ticket share of the
-      global budget (128 a second ÷ 4 a group) and delay miners without a ticket; ticket holders keep the reserved
-      share, and forged Presences cost their group three tokens.
+      needs none). Each wasted Challenge costs its group two tokens, so an attacker needs about 64 source groups
+      (/16 or /32) to keep the non-ticket share of the global budget (128 a second ÷ 2 a group) and delay miners
+      without a ticket; ticket holders keep the reserved share. Eight groups can hold the 16 configuration-fetch slots
+      (each held up to 15 s by a reader that does not read), delaying configuration fetches (miners fall back to
+      HTTPS).
     - A group's failures (late Hellos, bad frames) are charged to everyone in it, so an attacker inside a shared /16
       or /32 can reduce that group's Challenges (§8.11's design: failures are charged to the source group).
     - **Ticket constants under honest load (for the owner):** a consumed ticket id is remembered until its expiry, 24 h

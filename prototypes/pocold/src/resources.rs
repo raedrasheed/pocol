@@ -234,7 +234,9 @@ pub fn observer_memory(limits:&node::Limits)->Option<u128>{
     let Some(o)=&limits.observer else{return Some(0)};let t=&o.tune;
     let geo=add(&[mul(2,crate::node::geoip::MAX_BYTES as u128)?,GEOIP_OVERHEAD as u128])?;
     let conns=add(&[mul(t.places as u128,(CONN_BYTES+2*(MAX_FRAME_MESSAGE+4)) as u128)?,mul(CONFIG_SERVING_MAX as u128,2*MAX_FRAME_CONFIG as u128)?,
-        3*NOTICES_FILE_MAX as u128,3*MAX_FRAME_CONFIG as u128])?;
+        3*NOTICES_FILE_MAX as u128,3*MAX_FRAME_CONFIG as u128,
+        // A fetch keeps the frame set it started with (CONFIG_HOLD) while views may change: one set per fetch at most.
+        mul(CONFIG_SERVING_MAX as u128,NOTICES_FILE_MAX as u128+MAX_FRAME_CONFIG as u128)?])?;
     let tables=add(&[mul(GROUPS_MAX as u128+1,GROUP_BYTES as u128)?,mul(t.ticket_ids as u128,TICKET_ID_BYTES as u128)?,mul(SNONCES_MAX as u128,SNONCE_BYTES as u128)?,
         mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?])?;
     let batch=4*BATCH_MAX_BYTES as u128;

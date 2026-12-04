@@ -74,13 +74,13 @@ pub const GROUPS_MAX: usize = 8192;
 /// Answered sNonces remembered until their Challenge's notAfter (at most CHALLENGE_LIFETIME plus the anchor's clock
 /// tolerance ahead, plus the whole-second pruning lag): the challenge budget bounds them to this. A full table answers
 /// retry (never forgets one early).
-pub const SNONCES_MAX: usize = (CHALLENGE_BURST + CHALLENGE_RATE * (wire::CHALLENGE_LIFETIME + wire::CLOCK_TOLERANCE + 4)) as usize;
+pub const SNONCES_MAX: usize = (CHALLENGE_BURST + CHALLENGE_RATE * (wire::CHALLENGE_LIFETIME + wire::CLOCK_TOLERANCE + 4)) as usize + PLACES;
 /// Tokens a group's bucket loses for a Presence that is provably not the miner's (a bad signature, another record, a
 /// replayed sNonce, another record's ticket).
 pub const FAIL_PENALTY: f64 = 3.0;
-/// Configuration fetches one group may be served at once (of CONFIG_SERVING_MAX): a quarter, so one group cannot
-/// hold them all, and a carrier-grade NAT still gets several.
-pub const CONFIG_PER_GROUP: usize = 4;
+/// Configuration fetches one group may be served at once (of CONFIG_SERVING_MAX), so eight groups are needed to hold
+/// them all.
+pub const CONFIG_PER_GROUP: usize = 2;
 /// Seconds before an accepted record is attested again (a miner checks in once per intervalSec, at least 60 s).
 pub const RECORD_GAP: u64 = 60;
 /// Connections accepted per turn of the loop, and the pause after an accept error (no descriptor left, …).
@@ -1092,6 +1092,12 @@ pub(crate) fn geo_for(sh: &Shared, min: Option<&str>, now: u64) -> Result<Arc<Da
 // The listener's entry points.
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Publishes the pending count under the inbox lock (the listener's push reads it under the same lock).
+fn publish_pending(sh: &Shared, b: &Batches) {
+    let _q = lock(&sh.inbox);
+    sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+}
+
 impl Shared {
     /// Whether a new attestation still fits (pending + inbox below the bound).
     pub(crate) fn room(&self) -> bool {
@@ -1144,7 +1150,7 @@ impl NoticeCache {
     }
     pub(crate) fn refresh(&mut self, sh: &Shared, v: &Arc<View>) {
         let (generation, docs) = sh.archive.snapshot();
-        if self.key.as_ref().is_some_and(|(g, k)| *g == generation && std::ptr::eq(k.as_ptr(), Arc::as_ptr(v))) {
+        if self.key.as_ref().is_some_and(|(g, k)| *g == generation && std::sync::Weak::ptr_eq(k, &Arc::downgrade(v))) {
             return;
         }
         let frame = |kind: u64, d: &[u8]| Arc::new(wire::encode(&wire::Msg::Config { kind, document: d.to_vec() }));
@@ -1209,10 +1215,11 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         }
     }
     let ack = u64_param(p, "ackThrough")?;
-    let now = now_s();
-    let view = sh.view.view();
     let key = sh.s.key.address().0 .0;
     let mut b = lock(&sh.batches);
+    // Read under the batch lock: a call that waited behind another's write sees the newest view (a revocation).
+    let now = now_s();
+    let view = sh.view.view();
     if b.last_seq == u64::MAX {
         return Err((-32000, "the batch state could not be loaded; see status".into()));
     }
@@ -1228,7 +1235,7 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     // superseded.
     if let Some(a) = ack {
         if a > b.served_max {
-            sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+            publish_pending(sh, &b);
             return Err((-32602, format!("ackThrough {a} is above the last batch handed out ({})", b.served_max)));
         }
         if let Some(seq) = b.outstanding.as_ref().map(|(x, _)| x.batch_seq) {
@@ -1260,7 +1267,7 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     }
     if !may_sign && !disqualified {
         sh.counters.withheld.fetch_add(1, Ordering::Relaxed);
-        sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+        publish_pending(sh, &b);
         let r = match &role {
             Some(Err(e)) => *e,
             _ => "no-view",
@@ -1287,12 +1294,18 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         }
     }
     if b.outstanding.is_none() && may_sign && (!b.pending.is_empty() || now >= b.last_created.saturating_add(interval)) {
-        let n = b.pending.len().min(wire::BATCH_MAX_ITEMS);
-        let atts: Vec<Attestation> = b.pending.drain(..n).collect();
+        // The sequence first: if it is exhausted nothing is drained, and a batch being re-signed stays outstanding.
         let Some(seq) = b.last_seq.checked_add(1).filter(|s| *s < u64::MAX).map(|s| s.max(now << 16)) else {
-            sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+            if let Some((old, back)) = replaced.take() {
+                let n = back.min(b.pending.len());
+                b.pending.drain(..n);
+                b.outstanding = Some(old);
+            }
+            publish_pending(sh, &b);
             return Err((-32000, "batchSeq exhausted".into()));
         };
+        let n = b.pending.len().min(wire::BATCH_MAX_ITEMS);
+        let atts: Vec<Attestation> = b.pending.drain(..n).collect();
         let mut batch = Batch { chain_id: sh.s.chain_id, genesis_hash: sh.s.genesis_hash, observer_id: sh.s.id.clone(), key, batch_seq: seq, created_at: now, attestations: atts, sig: [0; 65] };
         batch.sig = sh.s.key.sign_hash(&B256::from(batch.digest()));
         let mut raw = batch.encode();
@@ -1316,7 +1329,7 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
                 b.pending.drain(..n);
                 b.outstanding = Some(old);
             }
-            sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+            publish_pending(sh, &b);
             return Err((-32000, e));
         }
         if let Some((old, back)) = replaced.take() {
@@ -1329,15 +1342,18 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         b.outstanding = Some((batch, raw));
     }
     if let Some((old, back)) = replaced.take() {
-        // No new batch was made (nothing to re-sign and no heartbeat due): the stale one is dropped.
+        // No new batch was made (nothing left to re-sign, no heartbeat due, or the key may not sign): the stale one is
+        // dropped, from the file too.
         b.dropped_stale += (old.0.attestations.len() - back) as u64;
         b.resigned += 1;
+        let last = b.last_seq;
+        let _ = b.persist(last, None);
     }
     let out = b.outstanding.as_ref().map(|(x, raw)| (x.batch_seq, x.created_at, x.attestations.len(), hex(raw)));
     if let Some((seq, ..)) = out {
         b.served_max = b.served_max.max(seq);
     }
-    sh.pending_len.store(b.pending.len(), Ordering::SeqCst);
+    publish_pending(sh, &b);
     Ok(json!({
         "observerId": sh.s.id,
         "key": hex(&key),
