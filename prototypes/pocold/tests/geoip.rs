@@ -278,6 +278,55 @@ fn the_release_rules_of_revision_5_hold_at_their_month_edges() {
     assert_eq!(old.check_release(None, 1_575_158_400), Err("db-format"), "2019-12-01: a 2019 release is never attested");
 }
 
+/// Codex review (PR #133): the path is replaced again and again, atomically, by a FIFO (no writer) or a valid
+/// database while it is opened, so a FIFO lands after the path check as well. Every open returns promptly: a FIFO is
+/// refused (`io`, not a regular file), never blocked on or read, and a database opens.
+#[cfg(unix)]
+#[test]
+fn a_fifo_swapped_in_while_the_database_is_opened_never_blocks_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let tmp = Tmp::new("fifo-race");
+    let raw = unhex(vectors()["databases"][0]["database"].as_str().unwrap());
+    let path = tmp.0.join("geoip-country.bin");
+    std::fs::write(&path, &raw).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (dir, path, stop) = (tmp.0.clone(), path.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let (fifo, regular) = (dir.join("next.fifo"), dir.join("next.bin"));
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            let mut swaps = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                // SAFETY: a NUL-terminated path that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+                std::fs::rename(&fifo, &path).unwrap();
+                std::fs::write(&regular, &raw).unwrap();
+                std::fs::rename(&regular, &path).unwrap();
+                swaps += 1;
+            }
+            swaps
+        })
+    };
+    let (mut ok, mut fifo) = (0u64, 0u64);
+    for _ in 0..3000 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Database::open(&p).map(|_| ()).map_err(|e| (e.code, e.detail)));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)).expect("an open never blocks") {
+            Ok(()) => ok += 1,
+            Err(("io", d)) if d.contains("not a regular file") => fifo += 1,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let swaps = swapper.join().unwrap();
+    println!("GEOIP-FIFO-RACE {}", serde_json::json!({"opens": 3000, "opened": ok, "fifoRefused": fifo, "swaps": swaps}));
+    assert!(ok > 0 && fifo > 0, "both cases were met: {ok} opened, {fifo} refused");
+}
+
 /// Only a regular file is opened, and no more than its checked size is read (review): a device or a directory is
 /// refused before anything is read.
 #[test]

@@ -1396,8 +1396,11 @@ reader itself (CI checks it byte for byte).
    - Then IPv4 records (u32 first, u32 last, 2-letter country; 10 bytes each) and IPv6 records (16 + 16 + 2 bytes).
    - All integers are big-endian.
 2. **Validation when opened.** A lookup never meets a record that was not checked. Codes:
-   - `io`: the file cannot be read, or is not a regular file (a device, a FIFO or a directory is refused before it is
-     opened or read).
+   - `io`: the file cannot be read, or is not a regular file. A device, a FIFO or a directory is refused by a check of
+     the path, and again by a check of the opened descriptor before anything is read. Because the path can be
+     replaced in between, it is opened without blocking (Unix, Android included: `O_NONBLOCK` and `O_NOCTTY`, which
+     change nothing for a regular file), so a FIFO raced in cannot block the open (Codex review, PR #133). A Windows
+     path names no FIFO.
    - `size`: the file is above `MAX_BYTES` (64 MiB, checked before reading), shorter than the header, changed while
      it was read (no more than its checked size is ever read), or not exactly the size its counts give.
    - `magic`.

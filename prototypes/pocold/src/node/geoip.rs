@@ -78,8 +78,10 @@ impl Database {
     /// Opens and validates the database at `path`. Codes: `io` (cannot be read), `size` (too large, too short, or not
     /// the size its counts give), `magic`, `version` (another format version, flags or reserved bytes), `release`,
     /// `digest` (the records do not match the header's SHA-256), `record` (order, bounds or country code).
-    /// Only a regular file is opened (a device, a FIFO or a directory is refused, `io`, before it is opened or read),
-    /// and no more than the size it had when checked is read: the buffer never grows past that size (review).
+    /// Only a regular file is read (a device, a FIFO or a directory is refused, `io`), and no more than the size it had
+    /// when checked: the buffer never grows past that size (review). The path is checked first; then, because it can
+    /// be replaced in between, it is opened without blocking (Unix: `O_NONBLOCK`, so a FIFO raced in cannot block the
+    /// open) and the opened descriptor itself is checked before anything is read (Codex review, PR #133).
     pub fn open(path: &Path) -> Result<Database, Refused> {
         let name = path.display();
         let io = |e: std::io::Error| refused("io", format!("{name}: {e}"));
@@ -93,7 +95,7 @@ impl Database {
             Ok(m.len())
         };
         regular(&std::fs::metadata(path).map_err(io)?)?;
-        let file = std::fs::File::open(path).map_err(io)?;
+        let file = open_nonblocking(path).map_err(io)?;
         let len = regular(&file.metadata().map_err(io)?)?;
         let mut raw = Vec::with_capacity(len as usize);
         file.take(len).read_to_end(&mut raw).map_err(io)?;
@@ -241,6 +243,20 @@ impl Database {
     }
 }
 
+/// Opens `path` for reading without blocking on a FIFO or a device: on Unix (Linux and Android included) with
+/// `O_NONBLOCK` and `O_NOCTTY`, which change nothing for a regular file; elsewhere as usual (a Windows path names no
+/// FIFO). The caller checks the opened descriptor before it reads.
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    o.open(path)
+}
+
 /// The number of leading indices in 0..n for which `below` holds (it holds for a prefix: records are sorted).
 fn partition(n: usize, below: impl Fn(usize) -> bool) -> usize {
     let (mut lo, mut hi) = (0, n);
@@ -361,6 +377,29 @@ mod tests {
         assert_eq!(utc_month_index(1_709_251_199), 2024 * 12 + 1);
         assert_eq!(utc_month_index(951_868_800), 2000 * 12 + 2);
         assert_eq!(utc_month_index(0), 1970 * 12);
+    }
+
+    /// The step after the path check, on a FIFO raced in (Codex review, PR #133): the open returns at once, with no
+    /// writer, and the opened descriptor is refused as not a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_raced_in_after_the_path_check_neither_blocks_the_open_nor_is_read() {
+        let dir = std::env::temp_dir().join(format!("pocol-geoip-fifo-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("db.bin");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let r = open_nonblocking(&p).map(|f| f.metadata().map(|m| m.is_file()));
+            let _ = tx.send(r.map_err(|e| e.to_string()).and_then(|m| m.map_err(|e| e.to_string())));
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the open of a FIFO must not block");
+        assert_eq!(opened, Ok(false), "opened at once, and seen as not a regular file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
