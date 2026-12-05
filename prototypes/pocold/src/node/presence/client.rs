@@ -18,6 +18,12 @@ use std::path::{Path, PathBuf};
 pub const DISCLOSURE_VERSION: u64 = 1;
 /// The consent file in the engine home (VA-SPEC §8.13).
 pub const CONSENT_FILE: &str = "presence.json";
+/// The durable withdrawal record: while anything exists under this name in the engine home, consent is off, whatever
+/// `presence.json` says (it is written first on every withdrawal, so an unchangeable `presence.json` cannot bring
+/// sharing back after a restart). Only giving consent again removes it.
+pub const WITHDRAWN_FILE: &str = "presence-withdrawn";
+/// The probe that checks the engine home can record a withdrawal (created and removed at once).
+pub const PROBE_FILE: &str = "presence-probe.tmp";
 /// The largest consent file read (VA-SPEC §8.13, vectors `consentMaxBytes`).
 pub const CONSENT_MAX: usize = 4096;
 /// The synced rule's window: a signed (non-fallback) block within the last N blocks. Provisional, set by the owner
@@ -93,32 +99,125 @@ pub fn consent_path(home: &Path) -> PathBuf {
     home.join(CONSENT_FILE)
 }
 
-/// Reads the consent file fail-safe: a missing, unreadable, non-regular, symlinked or oversized file is off.
+/// Reads the consent file fail-safe: a missing, unreadable, non-regular, symlinked or oversized file is off, and so
+/// is any file while a withdrawal record exists (or cannot be ruled out: an error other than "not found").
 pub fn read_consent(home: &Path) -> bool {
-    consent_on(read_small(&consent_path(home), CONSENT_MAX).as_deref(), DISCLOSURE_VERSION)
+    !withdrawal_recorded(home) && consent_on(read_small(&consent_path(home), CONSENT_MAX).as_deref(), DISCLOSURE_VERSION)
+}
+
+/// A withdrawal record exists, or its absence cannot be established.
+pub fn withdrawal_recorded(home: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(home.join(WITHDRAWN_FILE)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether the engine home can keep the consent state safely: `presence.json` (when present) can be written in place
+/// (not immutable, not on a read-only file system) and the home accepts a new file (where a withdrawal record would
+/// go). Sharing runs only while this holds (fail closed): a withdrawal must always be recordable.
+pub fn consent_storage_ok(home: &Path) -> bool {
+    let path = consent_path(home);
+    if std::fs::symlink_metadata(&path).is_ok() && open_write_nofollow(&path).is_err() {
+        return false;
+    }
+    let probe = home.join(PROBE_FILE);
+    let _ = std::fs::remove_file(&probe);
+    let made = create_private(&probe).is_ok();
+    let removed = std::fs::remove_file(&probe).is_ok();
+    made && removed
+}
+
+/// presence.json rewritten as off in place (no symlink followed, a regular file only), synced.
+fn rewrite_off_in_place(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = open_write_nofollow(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    f.set_len(0)?;
+    f.write_all(&consent_bytes(false, DISCLOSURE_VERSION))?;
+    f.sync_all()
+}
+
+#[cfg(unix)]
+fn open_write_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_write_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a symlink"));
+    }
+    std::fs::OpenOptions::new().write(true).open(path)
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 /// Writes the consent file atomically (a private temporary file, synced, renamed, the directory synced). `version`
 /// must be the current disclosure version: consent given to another disclosure is refused (owner decision
 /// 2026-12-05 B6 A9: the app must have shown the current one).
+///
+/// Giving consent (`on`) fails closed: only where the home can record a later withdrawal (`consent_storage_ok`), and
+/// only once an earlier withdrawal record is removed; otherwise sharing stays off and the error says why.
 pub fn write_consent(home: &Path, on: bool, version: u64) -> Result<(), String> {
     if version != DISCLOSURE_VERSION {
         return Err(format!("disclosureVersion {version} is not the current disclosure ({DISCLOSURE_VERSION}): show it and ask again"));
     }
+    if on && !consent_storage_ok(home) {
+        return Err(format!("{}: the PoCol home cannot record a later withdrawal (read-only or unchangeable), so sharing stays off", home.display()));
+    }
     let path = consent_path(home);
     let tmp = home.join(format!("{CONSENT_FILE}.tmp"));
-    super::store::write_atomic(&path, &tmp, &consent_bytes(on, version)).map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))
+    super::store::write_atomic(&path, &tmp, &consent_bytes(on, version)).map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))?;
+    if on {
+        match std::fs::remove_file(home.join(WITHDRAWN_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: an earlier withdrawal could not be cleared ({e}), so sharing stays off", home.display())),
+        }
+    }
+    Ok(())
 }
 
-/// Withdraws consent on disk: the file rewritten as off, or else removed (a missing file is off; one already missing
-/// counts as done). Err only when neither worked: the file may still say on, so the caller also stops the running
-/// client in memory, and a restart would read the file again.
-pub fn withdraw_file(home: &Path) -> Result<(), String> {
-    write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| match std::fs::remove_file(consent_path(home)) {
+/// What a withdrawal left on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// The withdrawal record and `presence.json` (rewritten as off, or removed) both say off.
+    Saved,
+    /// Only one of the two could be written; it alone keeps sharing off after a restart.
+    SavedPartly,
+}
+
+/// Withdraws consent on disk: first the durable withdrawal record (`presence-withdrawn`), then `presence.json`
+/// rewritten as off, or else removed (a missing file is off; one already missing counts as done). Err only when
+/// nothing could be written: then no record of the withdrawal exists, the caller stops the running client in memory,
+/// and a restart cannot know of it (sharing would resume if the home became writable again before it; while it stays
+/// unwritable, `consent_storage_ok` keeps sharing off).
+pub fn withdraw_file(home: &Path) -> Result<Withdrawn, String> {
+    let body = format!("{{\"version\":1,\"withdrawnAt\":{}}}\n", crate::node::now_s());
+    let marker = home.join(WITHDRAWN_FILE);
+    let recorded = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) || super::store::write_atomic(&marker, &home.join(format!("{WITHDRAWN_FILE}.tmp")), body.as_bytes()).is_ok();
+    // presence.json: rewritten atomically, else removed, else (a home that takes no new file, a file still writable)
+    // rewritten in place; a torn in-place write is invalid JSON, which reads as off.
+    let file = write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| match std::fs::remove_file(consent_path(home)) {
         Ok(()) => Ok(()),
         Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(e),
-    })
+        Err(_) => rewrite_off_in_place(&consent_path(home)).map_err(|_| e),
+    });
+    match (recorded, file) {
+        (true, Ok(())) => Ok(Withdrawn::Saved),
+        (true, Err(_)) | (false, Ok(())) => Ok(Withdrawn::SavedPartly),
+        (false, Err(e)) => Err(format!("{e}; no withdrawal record could be written either")),
+    }
 }
 
 /// A small file's bytes, opened without following a symlink and without blocking on a FIFO, only if it is a regular

@@ -672,10 +672,13 @@ impl<'a> Wallet<'a>{
                 }else{
                     // Withdrawing always takes effect at once, even when storage fails: the file is rewritten, or
                     // removed (a missing file is off), and the running client stops for this run whatever happens.
+                    // Off in memory for this run in every case (mining and the wallet are never affected), then on disk:
+                    // the withdrawal record first, then presence.json. Not saved at all: the error says so plainly.
+                    n.presence_withdraw();
                     let saved=withdraw_file(&self.home.path);
-                    // Saved: the client reads the file (off) at once. Not saved: off in memory for this run.
-                    if saved.is_ok(){n.presence_consent_changed();}else{n.presence_withdraw();}
-                    saved.map_err(|e|format!("Location sharing is off now, but the choice could not be saved, so it may come back after a restart: {e}"))?;
+                    // Saved: the disk keeps it off; the in-memory stop is lifted so a later consent counts again.
+                    if saved.is_ok(){n.presence_withdrawal_saved();}
+                    saved.map_err(|e|format!("Location sharing is off now for this run, but the choice could NOT be saved anywhere ({e}). This app stops sharing until it restarts. Nothing records this withdrawal, so after a restart sharing could resume if the PoCol home can be written by then (while it cannot, sharing stays off): turn it off again then."))?;
                 }
                 let mut v=self.status(n);v["type"]=json!("presence");Ok(v)
             },

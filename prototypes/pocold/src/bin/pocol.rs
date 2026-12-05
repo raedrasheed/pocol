@@ -247,7 +247,7 @@ fn command() -> Result<(), String> {
 }
 
 const REGISTER_USAGE: &str = "usage: pocol register status [--home DIR] [--rpc 127.0.0.1:PORT] | quote [--home DIR] [--rpc 127.0.0.1:PORT] [--bond PCOL] [--reward-address 0x...] | confirm [--home DIR] [--rpc 127.0.0.1:PORT] [--bond PCOL] [--reward-address 0x...] [--key-credential NAME]. Run it as the user the node runs as, beside the running node (pocol start or pocol-standalone.service): status and quote read only; confirm prints the quote, then signs and sends only after you type yes. The bond defaults to 0 PCOL (filled from mining rewards); rewards go to the identity unless --reward-address names another account.";
-const PRESENCE_USAGE: &str = "usage: pocol presence on|off|status [--home DIR]. Location sharing (optional, off unless you turn it on): on shows what is shared and turns it on only after you type yes; off turns it off at once (a running node stops before its next connection); status shows the choice. Mining, rewards, balances and the wallet work the same either way.";
+const PRESENCE_USAGE: &str = "usage: pocol presence on|off|status [--home DIR]. Location sharing (optional, off unless you turn it on): on shows what is shared and turns it on only after you type yes; off turns it off (a running node stops before its next connection; if nothing can be written, it says so); status shows the choice. Run it as the user the node runs as. Mining, rewards, balances and the wallet work the same either way.";
 /// `pocol presence` (Stage 4 PR B6, owner decision 2026-12-05 B6 A9): writes the home's `presence.json`; a running node
 /// reads it again before every check-in and at least once a minute.
 fn presence(home: &Path, action: &str) -> Result<(), String> {
@@ -259,7 +259,19 @@ fn presence(home: &Path, action: &str) -> Result<(), String> {
         "status" => {}
         // A withdrawal that cannot be written removes the file instead (a missing file is off); a running node
         // reads the file at its next pass and before every connection.
-        "off" => pocold::node::presence::client::withdraw_file(home).map_err(|e| format!("{e}: location sharing may still be on; check the PoCol home's permissions"))?,
+        // The withdrawal record first, then presence.json; a running node reads both before every connection, before
+        // any Presence and at its regular passes, and stops sharing. Nothing writable: said plainly, never "saved".
+        "off" => match pocold::node::presence::client::withdraw_file(home) {
+            Ok(pocold::node::presence::client::Withdrawn::Saved) => {}
+            Ok(pocold::node::presence::client::Withdrawn::SavedPartly) => {
+                eprintln!("location sharing is off (only partly written: one of presence.json and presence-withdrawn could not be changed; the other keeps it off)")
+            }
+            Err(e) => {
+                return Err(format!(
+                    "location sharing could NOT be turned off on disk, and nothing records this withdrawal: {e}. A running node may keep sharing: it stops by itself only if it, too, cannot write the PoCol home. Run this as the user the node runs as (or turn sharing off in the app), after fixing the home's permissions."
+                ))
+            }
+        },
         "on" => {
             println!("{DISCLOSURE_EN}");
             match answer("Type yes to share this device's network country: ")? {

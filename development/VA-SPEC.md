@@ -1909,12 +1909,25 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    `yes`. Nothing is preselected. There is no `pocol presence import` or `inspect` (B10). The client reads the file
    at every pass (at least once a minute), before and after every dial and immediately before every Presence, so a
    withdrawal written by any process stops it before its next connection; `set_presence` also wakes it at once. A
-   withdrawal always takes effect: when the file cannot be rewritten it is removed (a missing file is off;
-   `client::withdraw_file`, used by the wallet and the CLI); when even that fails, the running client stays off for
-   the rest of the run whatever the file says, until consent is given and saved again through `set_presence`, and the
-   wallet and CLI report that the choice could not be saved. A restart reads the file again: if it still says on,
-   sharing resumes (tested with an immutable file). No other store can keep the choice when the engine home refuses
-   both writes and deletes; the user is told so at the time.
+   withdrawal always takes effect (`client::withdraw_file`, used by the wallet and the CLI): first a durable
+   withdrawal record, `presence-withdrawn` in the engine home, then `presence.json` rewritten as off, or else removed
+   (a missing file is off). While anything exists under the record's name (or its absence cannot be established),
+   consent is off whatever `presence.json` says, so an unchangeable `presence.json` cannot bring sharing back after a
+   restart; only giving consent again removes the record, and giving consent fails (sharing stays off) when the
+   record cannot be removed. Fail closed: sharing runs only while the home can keep the consent state, that is while
+   `presence.json` can be written in place and the home accepts a new file (`client::consent_storage_ok`, checked at
+   most once a minute while sharing is on, and before consent is given); otherwise the client stops within a minute
+   (status reason `consent-storage-not-writable`) and resumes when the home can again. Mining, the wallet and the
+   node are never affected. The wallet's `set_presence` off also stops the running client in memory at once; the
+   CLI's `pocol presence off` has no channel to the running node except these files, which it reads before every
+   connection, before any Presence and at each pass. presence.json is rewritten atomically, else removed, else
+   rewritten in place (a torn in-place write reads as off). When nothing can be written (neither the record nor the
+   file), both say plainly that the withdrawal was not saved: the wallet stops the running client in memory for the
+   rest of the run (a saved withdrawal lifts that stop, the disk keeping sharing off); the CLI, which has no other
+   channel, says a running node may keep sharing unless it too cannot write the home (then it stops within a
+   minute, fail closed) and to run it as the node's user. A restart while the home is still unwritable stays off;
+   if the home becomes writable again before a restart, no record of that withdrawal exists and sharing resumes,
+   which the messages say.
 9. **Status (A6).** `pocol_status.presence` and the wallet's `presence` field: the gate with each input, the
    configuration source, sequence, expiry and the hold, the sticky and failover ids, per observer the last success,
    failure and code and whether a ticket is held, the counters (rounds, attempts, check-ins, fetches, adoptions,
@@ -1939,7 +1952,8 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     gate holds and an HTTPS refresh is due: the last pickup missing, invalid, future-dated (more than 10 minutes ahead,
     or a next time more than a day and its jitter after it) or older than its next time (one day plus up to 10% jitter), the expired path ended, or the bootstrap source in
     use; it is removed as soon as the gate closes. C1–C3 must check the gate again before downloading. Kept across a
-    restart: `presence.json`, the B3 state, `presence-refresh.json` (`{"version":1,"last":t,"next":t'}`) and, so that a
+    restart: `presence.json`, the withdrawal record `presence-withdrawn` (item 8), the B3 state, `presence-refresh.json`
+    (`{"version":1,"last":t,"next":t'}`) and, so that a
     restart is no way around the fetch limits (A8, documented in the decision record), `presence-limits.json`: per
     observer id at most the consumed advertised sequence, the end of a fetch ban and the last equal-sequence fetch time
     (no address, ticket or key; at most 128 ids and 16 KiB; a ban further ahead than its 24-hour span and a fetch time

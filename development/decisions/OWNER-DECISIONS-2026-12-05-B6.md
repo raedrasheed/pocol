@@ -151,6 +151,17 @@ Tests: `tests/presence_client.rs` and the unit tests of `client.rs` and `checkin
 | B10 | No `pocol presence import` or `inspect`. | 8 |
 | B11 | One key copy (an `Arc<Key>`, zeroized on drop by k256) while armed, dropped on disarm; never logged or persisted; the gate (consent re-read from the file) is checked again immediately before signing. | 12 |
 
+## PR #135 follow-ups (owner review of `e0f4ddfb` and `7f7c8390`)
+
+The owner verified CI on `e0f4ddfb`, confirmed three Codex P2 findings (scheduler wake-ups, per-endpoint addresses,
+the busy configuration-fetch retry), approved retaining `presence-limits.json`, and then, after verifying `7f7c8390`
+and resolving the Codex threads, asked that a withdrawal fail closed when the consent state cannot be kept: a durable
+withdrawal marker or another trusted local mechanism, no automatic re-enabling by an immutable consent file after a
+restart, the CLI withdrawal stopping the running client through an existing local mechanism where available, an
+explicit report when nothing is writable (never claiming a permanent save), no absolute guarantee where no durable
+record exists, and mining and the wallet never stopped by consent storage failures. VA-SPEC §8.22 items 6–8, 11 and
+13 describe what B6 does; no protocol, dependency or unrelated change.
+
 ## Not decided here
 
 - Starting C1–C3 (the platform UI, the HTTPS downloader, installers) and D5 (the final EN/AR disclosure presentation).

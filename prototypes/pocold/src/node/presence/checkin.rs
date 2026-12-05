@@ -119,6 +119,8 @@ pub struct Tune {
     pub fetch_timeout: Duration,
     /// The consent file is read again at least this often while the other gate conditions hold.
     pub consent_reread: Duration,
+    /// How long a check that the engine home can record a withdrawal stays valid (fail closed when it cannot).
+    pub consent_storage_probe: Duration,
 }
 
 impl Default for Tune {
@@ -136,6 +138,7 @@ impl Default for Tune {
             read_timeout: Duration::from_secs(3),
             fetch_timeout: Duration::from_secs(15),
             consent_reread: Duration::from_secs(60),
+            consent_storage_probe: Duration::from_secs(60),
         }
     }
 }
@@ -220,6 +223,8 @@ struct Shared {
     consent_dirty: AtomicBool,
     /// The client thread ended abnormally: no key copy is kept any more.
     dead: AtomicBool,
+    /// The last check that the engine home can record a withdrawal: when, and its result.
+    storage: Mutex<Option<(Instant, bool)>>,
     /// Consent was withdrawn in this run (set_presence off, even when the file could not be rewritten): off until a
     /// consent is given and saved again.
     withdrawn: AtomicBool,
@@ -289,6 +294,7 @@ impl Link {
             consent_dirty: AtomicBool::new(true),
             withdrawn: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            storage: Mutex::new(None),
             facts: Mutex::new(Arc::new(HeadFacts::default())),
             generation: AtomicU64::new(0),
             wake: Condvar::new(),
@@ -350,11 +356,21 @@ impl Link {
     /// as on clears an earlier in-memory withdrawal.
     pub fn consent_changed(&self) {
         self.shared.consent_dirty.store(true, Ordering::SeqCst);
+        *lock(&self.shared.storage) = None;
         let on = client::read_consent(&self.shared.s.home);
         if on {
             self.shared.withdrawn.store(false, Ordering::SeqCst);
         }
         self.shared.signal(!on);
+    }
+
+    /// The withdrawal was recorded on disk (the record or presence.json says off): the in-memory stop is no longer
+    /// needed, so a later consent given by any means (the app or `pocol presence on`) counts again.
+    pub fn withdrawal_saved(&self) {
+        self.shared.withdrawn.store(false, Ordering::SeqCst);
+        self.shared.consent_dirty.store(true, Ordering::SeqCst);
+        *lock(&self.shared.storage) = None;
+        self.shared.signal(true);
     }
 
     /// Consent withdrawn (set_presence off): off at once and for the rest of this run, whether or not the file could
@@ -423,8 +439,13 @@ impl Link {
                 m.insert(k, x);
             }
             if !active {
-                m.insert("reason".into(), json!(idle_reason(&gi)));
+                let reason = match (gi.mining_key_armed && gi.miner_role && !gi.consent, consent_block(sh)) {
+                    (true, Some(why)) => why,
+                    _ => idle_reason(&gi),
+                };
+                m.insert("reason".into(), json!(reason));
             }
+            m.insert("withdrawalRecorded".into(), json!(client::withdrawal_recorded(&sh.s.home)));
             m.entry("observers").or_insert(json!({}));
             m.insert("lastOutcome".into(), json!(*lock(&sh.last_outcome)));
         }
@@ -1705,9 +1726,34 @@ fn read_by(s: &mut TcpStream, data: &mut [u8], deadline: Instant) -> Result<(), 
     Ok(())
 }
 
-/// Consent as it stands: the file says on for the current disclosure and it was not withdrawn in this run.
+/// Consent as it stands: the file says on for the current disclosure, no withdrawal record exists, it was not
+/// withdrawn in this run, and the engine home can record a withdrawal (fail closed; checked at most every
+/// `consent_storage_probe`).
 fn consent_now(sh: &Shared) -> bool {
-    !sh.withdrawn.load(Ordering::SeqCst) && client::read_consent(&sh.s.home)
+    !sh.withdrawn.load(Ordering::SeqCst) && client::read_consent(&sh.s.home) && storage_ok(sh)
+}
+
+fn storage_ok(sh: &Shared) -> bool {
+    let mut g = lock(&sh.storage);
+    if let Some((at, ok)) = *g {
+        if at.elapsed() < sh.s.tune.consent_storage_probe {
+            return ok;
+        }
+    }
+    let ok = client::consent_storage_ok(&sh.s.home);
+    *g = Some((Instant::now(), ok));
+    ok
+}
+
+/// Why consent counts as off although the file says on (status): withdrawn in this run, or the home cannot keep it.
+fn consent_block(sh: &Shared) -> Option<&'static str> {
+    if sh.withdrawn.load(Ordering::SeqCst) {
+        Some("withdrawn")
+    } else if client::read_consent(&sh.s.home) && lock(&sh.storage).is_some_and(|(_, ok)| !ok) {
+        Some("consent-storage-not-writable")
+    } else {
+        None
+    }
 }
 
 fn source_kind(s: &Source) -> &'static str {

@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -416,6 +416,7 @@ fn fast_tune(net: Arc<Net>) -> Tune {
         read_timeout: Duration::from_secs(2),
         fetch_timeout: Duration::from_secs(5),
         consent_reread: Duration::from_millis(200),
+        consent_storage_probe: Duration::from_millis(200),
     }
 }
 
@@ -1391,7 +1392,9 @@ fn the_expired_path_and_incoming_https_files() {
     w.wait("adopted over HTTPS", 30, |s| s["config"]["sequence"] == 13 && s["config"]["source"] == "adopted");
     assert!(!inc.join("observers.1.json").exists(), "the processed file is removed");
     assert!(inc.join("notes.txt").exists() && inc.join("observers.01.json").exists(), "other names stay");
-    assert!(checkin::read_refresh(&w.dirs.miner(), now()).is_some(), "the refresh is recorded");
+    // The view is published before the worker answers; the client records the refresh right after that answer.
+    let home = w.dirs.miner();
+    w.wait("the refresh is recorded", 10, |_| checkin::read_refresh(&home, now()).is_some());
     w.wait("marker removed", 10, |_| !marker.exists());
     let s = w.status();
     assert_eq!(counter(&s, "incomingAdopted"), 1);
@@ -1885,48 +1888,216 @@ fn a_corrupt_limits_file_causes_no_retry_storm() {
     assert!(rows.iter().any(|(id, l)| id == "obs-1" && l.fetched == Some(13) && l.ban_until.is_some()), "rewritten valid: {rows:?}");
 }
 
-/// Withdrawal when the consent file can be neither rewritten nor removed: `withdraw_file` reports it, the running
-/// client stops in memory at once, and after a restart the file (still on) is read again: that is the documented
-/// limitation, and the wallet's error says so. Needs an immutable file (Linux `chattr +i`); skipped where the test
-/// user cannot set one.
-#[test]
-fn withdrawal_when_the_consent_file_cannot_be_changed() {
-    let mut w = world("immutable", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
-    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
-    w.adopt_via_bootstrap(12);
-    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
-    let path = client::consent_path(&w.dirs.miner());
-    let locked = std::process::Command::new("chattr").arg("+i").arg(&path).status().is_ok_and(|s| s.success());
-    if !locked {
-        eprintln!("B6-WITHDRAW skipped: cannot make the consent file immutable here");
-        return;
+/// `chattr +i` on `path` (None where the test user cannot set it: the tests depending on it are then skipped); the
+/// guard clears it again.
+struct Immutable(PathBuf);
+impl Immutable {
+    fn set(path: &Path) -> Option<Immutable> {
+        std::process::Command::new("chattr").arg("+i").arg(path).status().ok().filter(|s| s.success()).map(|_| Immutable(path.to_path_buf()))
     }
-    struct Unlock(PathBuf);
-    impl Drop for Unlock {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("chattr").arg("-i").arg(&self.0).status();
-        }
+}
+impl Drop for Immutable {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("chattr").arg("-i").arg(&self.0).status();
     }
-    let _unlock = Unlock(path.clone());
-    let r = client::withdraw_file(&w.dirs.miner());
-    assert!(r.is_err(), "neither rewritten nor removed");
-    assert!(client::read_consent(&w.dirs.miner()), "the file still says on");
-    w.p().withdraw();
-    w.run_for(Duration::from_millis(300));
-    let h = f.seen(|s| s.hellos);
-    w.run_for(Duration::from_secs(1));
-    assert_eq!(f.seen(|s| s.hellos), h, "stopped in memory for this run");
-    assert_eq!(w.status()["state"], "idle");
-    // Restart: the file is read again (still on).
+}
+
+fn restart(w: World) -> World {
     let World { c, dirs, d, br, blocks, n, compiled, net, tune, miner, default_doc, _serial } = w;
     drop(n);
     let n = open_miner(&c, &dirs, &compiled, Some(tune.clone()), true);
     let mut w = World { c, dirs, d, br, blocks, n, compiled, net, tune, miner, default_doc, _serial };
     w.settle();
     w.arm();
-    let s = w.wait("on again after the restart", 20, |s| s["state"] == "active");
-    eprintln!("B6-WITHDRAW after a restart with an unchangeable file: state {}", s["state"]);
+    w
 }
+
+/// An unchangeable `presence.json` (immutable) in a writable home: the CLI's withdrawal (`withdraw_file`, no
+/// in-memory signal) records `presence-withdrawn`, the running client stops by itself, and a restart does not bring
+/// sharing back although the file still says on. Giving consent again clears the record once the file can change.
+#[test]
+fn an_unchangeable_consent_file_cannot_re_enable_sharing_after_a_restart() {
+    let mut w = world("immutable-file", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    let path = client::consent_path(&w.dirs.miner());
+    let Some(lock) = Immutable::set(&path) else {
+        eprintln!("B6-WITHDRAW skipped: cannot make files immutable here");
+        return;
+    };
+    // The CLI path: no signal to the running client.
+    assert_eq!(client::withdraw_file(&w.dirs.miner()), Ok(client::Withdrawn::SavedPartly));
+    assert!(client::withdrawal_recorded(&w.dirs.miner()));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("\"on\""), "the file itself still says on");
+    assert!(!client::read_consent(&w.dirs.miner()));
+    w.run_for(Duration::from_millis(500));
+    let h = f.seen(|s| s.hellos);
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(f.seen(|s| s.hellos), h, "the running client stopped by itself");
+    assert_eq!(w.status()["state"], "idle");
+    // Restart: still off.
+    let mut w = restart(w);
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(f.seen(|s| s.hellos), h, "no sharing after the restart");
+    assert_eq!(w.status()["state"], "idle");
+    assert_eq!(w.status()["withdrawalRecorded"], true);
+    // Consent cannot be given while the file cannot change; once it can, giving consent clears the record.
+    assert!(client::write_consent(&w.dirs.miner(), true, client::DISCLOSURE_VERSION).is_err());
+    assert!(client::withdrawal_recorded(&w.dirs.miner()));
+    drop(lock);
+    w.consent(true);
+    assert!(!client::withdrawal_recorded(&w.dirs.miner()));
+    w.wait("on again", 20, |s| counter(s, "checkinsOk") >= 1 && s["state"] == "active");
+}
+
+/// Nothing writable (the whole home immutable): the withdrawal is reported as not saved, the running client stops in
+/// memory (as the wallet does), and after a restart sharing stays off while the home cannot record a withdrawal (fail
+/// closed). Once the home is writable again before a restart, no record exists, so sharing resumes: the documented
+/// limit, which the wallet's and the CLI's messages state.
+#[test]
+fn nothing_writable_fails_closed_and_says_so() {
+    let mut w = world("immutable-home", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    let home = w.dirs.miner();
+    let path = client::consent_path(&home);
+    let Some(file_lock) = Immutable::set(&path) else {
+        eprintln!("B6-WITHDRAW skipped: cannot make files immutable here");
+        return;
+    };
+    let Some(home_lock) = Immutable::set(&home) else { return };
+    let r = client::withdraw_file(&home);
+    assert!(r.is_err(), "nothing could be written: {r:?}");
+    assert!(!client::withdrawal_recorded(&home));
+    w.p().withdraw();
+    w.run_for(Duration::from_millis(300));
+    let h = f.seen(|s| s.hellos);
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(f.seen(|s| s.hellos), h);
+    // Restart with the home still unwritable: fail closed.
+    let mut w = restart(w);
+    w.run_for(Duration::from_secs(1));
+    let s = w.status();
+    eprintln!("B6-WITHDRAW restart, home unwritable: state {} reason {}", s["state"], s["reason"]);
+    assert_eq!(s["state"], "idle");
+    assert_eq!(s["reason"], "consent-storage-not-writable");
+    assert_eq!(f.seen(|s| s.hellos), h, "no sharing while the home cannot record a withdrawal");
+    // Permissions restored before the next restart: no record of the withdrawal exists.
+    drop(home_lock);
+    drop(file_lock);
+    let mut w = restart(w);
+    let s = w.wait("resumed: no record", 20, |s| s["state"] == "active");
+    eprintln!("B6-WITHDRAW restart, home writable again, no record: state {}", s["state"]);
+}
+
+/// `pocol presence off` itself: a partial save says so and succeeds (the record keeps sharing off); nothing writable
+/// fails with a plain message and never claims the withdrawal was saved.
+#[test]
+fn the_cli_withdrawal_reports_what_it_saved() {
+    let d = std::env::temp_dir().join(format!("pocol-presence-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    client::write_consent(&d, true, client::DISCLOSURE_VERSION).unwrap();
+    let off = || std::process::Command::new(env!("CARGO_BIN_EXE_pocol")).args(["presence", "off", "--home"]).arg(&d).output().unwrap();
+    let path = client::consent_path(&d);
+    let Some(file_lock) = Immutable::set(&path) else {
+        eprintln!("B6-CLI skipped: cannot make files immutable here");
+        let o = off();
+        assert!(o.status.success());
+        assert!(!client::read_consent(&d));
+        return;
+    };
+    let o = off();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("only partly written"), "{err}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("\"presence\":\"off\""));
+    assert!(client::withdrawal_recorded(&d) && !client::read_consent(&d));
+    // Nothing writable: the record removed beforehand (as if it never existed), then the home locked.
+    drop(file_lock);
+    std::fs::remove_file(d.join(client::WITHDRAWN_FILE)).unwrap();
+    client::write_consent(&d, true, client::DISCLOSURE_VERSION).unwrap();
+    let f2 = Immutable::set(&path).unwrap();
+    let h = Immutable::set(&d).unwrap();
+    let o = off();
+    let err = String::from_utf8_lossy(&o.stderr);
+    eprintln!("B6-CLI nothing writable: exit {:?}: {}", o.status.code(), err.trim());
+    assert!(!o.status.success());
+    assert!(err.contains("could NOT be turned off on disk"), "{err}");
+    assert!(!err.contains("saved") || err.contains("NOT"), "{err}");
+    drop(h);
+    drop(f2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A home that takes no new file but whose presence.json is still writable: the withdrawal rewrites presence.json in
+/// place (no record possible), so it is recorded durably and stays off once the home is writable again.
+#[test]
+fn a_withdrawal_rewrites_the_consent_file_in_place_when_nothing_else_can_be_written() {
+    let d = std::env::temp_dir().join(format!("pocol-presence-inplace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    client::write_consent(&d, true, client::DISCLOSURE_VERSION).unwrap();
+    let Some(home_lock) = Immutable::set(&d) else {
+        eprintln!("B6-INPLACE skipped: cannot make files immutable here");
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    };
+    assert!(!client::consent_storage_ok(&d), "fail closed: no withdrawal record could be written here");
+    assert_eq!(client::withdraw_file(&d), Ok(client::Withdrawn::SavedPartly));
+    assert!(!client::withdrawal_recorded(&d));
+    assert!(!client::read_consent(&d), "presence.json says off");
+    drop(home_lock);
+    assert!(!client::read_consent(&d), "still off once the home is writable again");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A withdrawal through the app that was saved lifts the in-memory stop: a consent given later by any means (here
+/// the CLI's file write, which sends no signal) counts again.
+#[test]
+fn a_saved_app_withdrawal_does_not_block_a_later_consent() {
+    let mut w = world("saved-withdrawal", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let _f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    // What the wallet does: stop in memory, write the withdrawal, then report it saved.
+    w.p().withdraw();
+    assert_eq!(client::withdraw_file(&w.dirs.miner()), Ok(client::Withdrawn::Saved));
+    w.p().withdrawal_saved();
+    w.wait("off", 10, |s| s["state"] == "idle");
+    // `pocol presence on` (another process): only the file changes.
+    client::write_consent(&w.dirs.miner(), true, client::DISCLOSURE_VERSION).unwrap();
+    assert!(!client::withdrawal_recorded(&w.dirs.miner()));
+    let ok = counter(&w.status(), "checkinsOk");
+    w.wait("on again without a signal", 20, |s| counter(s, "checkinsOk") > ok);
+}
+
+/// Fail closed while running: when the home stops being able to record a withdrawal, sharing stops within the probe
+/// interval (mining is untouched), and resumes when it can again.
+#[test]
+fn sharing_stops_while_the_consent_state_cannot_be_kept() {
+    let mut w = world("probe", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    let Some(lock) = Immutable::set(&client::consent_path(&w.dirs.miner())) else {
+        eprintln!("B6-WITHDRAW skipped: cannot make files immutable here");
+        return;
+    };
+    w.wait("stopped", 10, |s| s["state"] == "idle" && s["reason"] == "consent-storage-not-writable");
+    let h = f.seen(|s| s.hellos);
+    let height = w.n.chain.head().height;
+    w.extend(vec![]);
+    assert_eq!(w.n.chain.head().height, height + 1, "the node goes on");
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(f.seen(|s| s.hellos), h);
+    drop(lock);
+    let ok = counter(&w.status(), "checkinsOk");
+    w.wait("resumed", 20, |s| counter(s, "checkinsOk") > ok);
+}
+
 
 /// A pending fetch retry never postpones the next check-in: rounds keep their interval while the fetch stays busy,
 /// and the fetch retries of one observer and round stay at two (each check-in round then fetches once itself).
