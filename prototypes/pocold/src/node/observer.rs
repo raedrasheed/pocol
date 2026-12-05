@@ -50,11 +50,15 @@ pub const PLACES: usize = 256;
 pub const PER_GROUP: usize = 16;
 /// The share of the challenge budget reserved for ticket holders, in percent (provisionally approved).
 pub const TICKET_SHARE_PCT: u64 = 25;
-/// A ticket's lifetime, seconds (provisionally approved).
-pub const TICKET_LIFETIME: u64 = 86_400;
-/// Consumed ticket ids remembered until their expiry (provisionally approved). When full, a new ticket is not
-/// honoured (its holder is admitted as one without a ticket): no unexpired id is ever forgotten.
+/// A ticket's lifetime, seconds (owner decision 2026-12-05: two hours).
+pub const TICKET_LIFETIME: u64 = 7_200;
+/// Consumed ticket ids remembered until their expiry (approved 2026-12-04, kept 2026-12-05). When full, a new ticket
+/// is not honoured (its holder is admitted as one without a ticket): no unexpired id is ever forgotten.
 pub const TICKET_IDS: usize = 32_768;
+/// At most one ticket is issued to an eligible record per this many seconds (owner decision 2026-12-05), whether or
+/// not its attestations are accepted more often; an accepted Presence within it gets Result 0 without a ticket. So a
+/// record holds at most TICKET_LIFETIME / TICKET_GAP = 24 unexpired ids in the table.
+pub const TICKET_GAP: u64 = 300;
 /// The pre-ticket stage: a Hello must arrive within this time of the accept.
 pub const PRE_TICKET: Duration = Duration::from_millis(500);
 /// How long a check-in connection is held at most.
@@ -110,6 +114,10 @@ pub const RESIGN_MARGIN: u64 = 120;
 pub const STACK: usize = 1 << 20;
 /// Files in the engine home.
 pub const FILE_BATCHES: &str = "observer-batches.json";
+/// Written once, before the first batch state is persisted (the B2/B3 creation-marker approach; no batch is handed
+/// out while it cannot be written): with it present, a missing batch file means the sequence state was lost (or the
+/// first write failed), never a first start (batching then fails closed).
+pub const FILE_BATCHES_MARKER: &str = "observer-batches.created";
 pub const FILE_NOTICES: &str = "observer-notices.json";
 /// A13: one attestation held in memory (its fields, the country Vec, the queue slot and the allocator's rounding).
 pub const ATTESTATION_BYTES: usize = 512;
@@ -117,7 +125,7 @@ pub const ATTESTATION_BYTES: usize = 512;
 /// table entry at twice its slot (a hash map's capacity runs up to twice its length, and both copies live while it
 /// grows).
 pub const GROUP_BYTES: usize = 256;
-pub const TICKET_ID_BYTES: usize = 96;
+pub const TICKET_ID_BYTES: usize = 128;
 pub const SNONCE_BYTES: usize = 192;
 pub const ANCHOR_BYTES: usize = 160;
 /// A13: one connection's state besides its frame buffers (its socket, stage, Challenge, ticket and timers).
@@ -150,6 +158,8 @@ pub struct Tune {
     pub test_source: Option<IpAddr>,
     /// Seconds before an accepted record is attested again (RECORD_GAP; tests shorten it).
     pub record_gap: u64,
+    /// Seconds between two tickets issued to one record (TICKET_GAP; tests shorten it).
+    pub ticket_gap: u64,
 }
 
 impl Default for Tune {
@@ -167,6 +177,7 @@ impl Default for Tune {
             allow_local: false,
             test_source: None,
             record_gap: RECORD_GAP,
+            ticket_gap: TICKET_GAP,
         }
     }
 }
@@ -318,9 +329,14 @@ impl Ring {
 struct Batches {
     path: PathBuf,
     tmp: PathBuf,
+    marker: PathBuf,
     /// The highest batchSeq persisted (for any key of this observer: one sequence serves all, so it only grows).
-    /// u64::MAX: the file could not be loaded, and no batch is made.
     last_seq: u64,
+    /// Set when the sequence state could not be established (lost or unreadable): no batch is made and no attestation
+    /// is taken until the owner recovers it (VA-SPEC §8.21 item 6). The rest of the observer and the node run on.
+    failed: Option<(&'static str, String)>,
+    /// Whether the creation marker is known to exist (written once, before the first persisted state).
+    marked: bool,
     /// The batch handed out and not yet acknowledged (at most one), with its bytes.
     outstanding: Option<(Batch, Vec<u8>)>,
     /// The highest batchSeq handed out since this start (an ack above it is refused: never delete what was not sent).
@@ -338,12 +354,44 @@ fn batches_json(last_seq: u64, outstanding: Option<&[u8]>) -> Vec<u8> {
     serde_json::to_vec(&json!({"version":1,"lastBatchSeq":last_seq,"outstanding":outstanding.map(hex)})).unwrap_or_default()
 }
 
+/// The owner's recovery of a lost or unreadable sequence state (VA-SPEC §8.21 item 6), named in status and errors.
+pub const BATCH_RECOVERY: &str = "stop the node; write observer-batches.json as {\"version\":1,\"lastBatchSeq\":N,\"outstanding\":null} \
+with N at least the highest batchSeq the aggregator accepted from this observer (any key); start the node (VA-SPEC §8.21 item 6)";
+
+/// Writes the creation marker once (the B2/B3 pattern): a new file, synced, and its directory synced. Ok(None) when
+/// written or already there; Ok(Some(note)) when written but its durability is unconfirmed; Err when not written.
+fn write_marker(marker: &Path) -> Result<Option<String>, String> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    match o.open(marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(format!("{FILE_BATCHES_MARKER}: {e}")),
+        Ok(mut f) => {
+            f.write_all(b"pocol observer batch state created\n").and_then(|_| f.sync_all()).map_err(|e| format!("{FILE_BATCHES_MARKER}: {e}"))?;
+            let dir = marker.parent().unwrap_or(Path::new("."));
+            match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+                Ok(()) => Ok(None),
+                Err(e) => Ok(Some(format!("{FILE_BATCHES_MARKER}: directory sync: {e}"))),
+            }
+        }
+    }
+}
+
 impl Batches {
     fn empty(home: &Path) -> Batches {
         Batches {
             path: home.join(FILE_BATCHES),
             tmp: home.join(format!("{FILE_BATCHES}.tmp")),
+            marker: home.join(FILE_BATCHES_MARKER),
             last_seq: 0,
+            failed: None,
+            marked: false,
             outstanding: None,
             served_max: 0,
             acked_through: 0,
@@ -356,24 +404,41 @@ impl Batches {
         }
     }
 
-    /// Loads `observer-batches.json`. A missing file starts at 0; an unreadable or malformed one stops batching
-    /// (the last batchSeq would be unknown, and a clock step back could reuse one).
-    fn load(home: &Path) -> Result<Batches, String> {
+    /// Loads `observer-batches.json`. Missing without the creation marker: a first start (0). Missing with the marker
+    /// (`batch-state-lost`), unreadable or malformed (`batch-state`): the last batchSeq is unknown, and a lost state
+    /// with a clock set back could reuse one, so batching fails closed (never a silent reset); the owner recovers it
+    /// (BATCH_RECOVERY). A loaded state without the marker (the marker's own write was lost) gets it now.
+    fn load(home: &Path) -> Batches {
         let mut b = Batches::empty(home);
+        match Batches::read(&mut b) {
+            Ok(()) => {}
+            Err((code, detail)) => b.failed = Some((code, detail)),
+        }
+        b
+    }
+
+    fn read(b: &mut Batches) -> Result<(), (&'static str, String)> {
+        let bad = |d: String| ("batch-state", format!("{FILE_BATCHES}: {d}"));
         let raw = match read_bounded(&b.path, 2 * wire::BATCH_MAX_BYTES + 4096) {
             Ok(Some(r)) => r,
-            Ok(None) => return Ok(b),
-            Err(e) => return Err(format!("{FILE_BATCHES}: {e}")),
+            Ok(None) => {
+                return match b.marker.try_exists() {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err(("batch-state-lost", format!("{FILE_BATCHES} is missing but {FILE_BATCHES_MARKER} exists: the batch sequence state was lost"))),
+                    Err(e) => Err(bad(format!("cannot check {FILE_BATCHES_MARKER}: {e}"))),
+                };
+            }
+            Err(e) => return Err(bad(e)),
         };
-        let v: Value = serde_json::from_slice(&raw).map_err(|_| format!("{FILE_BATCHES}: not JSON"))?;
+        let v: Value = serde_json::from_slice(&raw).map_err(|_| bad("not JSON".into()))?;
         if v["version"] != 1 {
-            return Err(format!("{FILE_BATCHES}: unknown version"));
+            return Err(bad("unknown version".into()));
         }
-        b.last_seq = v["lastBatchSeq"].as_u64().filter(|s| *s < u64::MAX).ok_or(format!("{FILE_BATCHES}: lastBatchSeq"))?;
+        b.last_seq = v["lastBatchSeq"].as_u64().filter(|s| *s < u64::MAX).ok_or(bad("lastBatchSeq".into()))?;
         match &v["outstanding"] {
             Value::Null => {}
             Value::String(h) => {
-                let raw = unhex(h).ok_or(format!("{FILE_BATCHES}: outstanding"))?;
+                let raw = unhex(h).ok_or(bad("outstanding".into()))?;
                 // A batch that no longer decodes, or names a sequence above the file's, is dropped (its attestations
                 // are lost; nothing is ever handed out under a sequence that was not persisted).
                 if let Ok(batch) = wire::decode_batch(&raw) {
@@ -382,16 +447,36 @@ impl Batches {
                     }
                 }
             }
-            _ => return Err(format!("{FILE_BATCHES}: outstanding")),
+            _ => return Err(bad("outstanding".into())),
         }
-        Ok(b)
+        b.mark();
+        Ok(())
     }
 
-    /// Ok(None): written and synced; Ok(Some(note)): written, durability unconfirmed; Err: not written.
+    /// The creation marker, once (a failure is reported in status and retried at the next write).
+    fn mark(&mut self) {
+        if self.marked {
+            return;
+        }
+        match write_marker(&self.marker) {
+            Ok(note) => {
+                self.marked = true;
+                if note.is_some() {
+                    self.write_error = note;
+                }
+            }
+            Err(e) => self.write_error = Some(e),
+        }
+    }
+
+    /// Ok(None): written and synced; Ok(Some(note)): written, durability unconfirmed; Err: not written. `presence`
+    /// makes sure the creation marker exists before it persists a batch; a state written otherwise (an acknowledgement)
+    /// tries to write it too.
     fn persist(&mut self, last_seq: u64, outstanding: Option<&[u8]>) -> Result<Option<String>, String> {
         match write_atomic(&self.path, &self.tmp, &batches_json(last_seq, outstanding)) {
             Ok(note) => {
                 self.write_error = note.clone();
+                self.mark();
                 Ok(note)
             }
             Err(e) => {
@@ -569,6 +654,13 @@ pub struct Counters {
     pub late: AtomicU64,
     pub record_gap: AtomicU64,
     pub withheld: AtomicU64,
+    /// Tickets not looked at because the observer could not attest when the Hello came (its standing, its database,
+    /// batching, a full record table): the Challenge is granted as one without a ticket, the ticket kept.
+    pub tickets_deferred: AtomicU64,
+    /// Accepted Presences answered without a new ticket (TICKET_GAP, or the issuance table full).
+    pub tickets_withheld: AtomicU64,
+    /// Presences answered retry because batching is off (`Batches::failed`).
+    pub batching_off: AtomicU64,
 }
 
 pub(crate) struct Shared {
@@ -587,6 +679,8 @@ pub(crate) struct Shared {
     archive: Arc<Archive>,
     stop: AtomicBool,
     verifying: AtomicUsize,
+    /// False while the batch sequence state is not established (`Batches::failed`): no attestation is taken.
+    batching: AtomicBool,
     pub(crate) counters: Counters,
     state: Mutex<Value>,
 }
@@ -705,15 +799,10 @@ impl Link {
     /// failure is reported in status; the node runs on either way.
     pub fn start(s: Settings, view: ViewSource) -> Link {
         let archive = Arc::new(Archive::open(&s.home));
-        let (batches, failed) = match Batches::load(&s.home) {
-            Ok(b) => (b, None),
-            Err(e) => {
-                let mut b = Batches::empty(&s.home);
-                b.last_seq = u64::MAX;
-                b.write_error = Some(e.clone());
-                (b, Some(e))
-            }
-        };
+        // A batch state that cannot be established fails batching only (Batches::failed): the listener still serves
+        // configuration fetches and answers Presences retry, and pocol_presenceVerify runs.
+        let batches = Batches::load(&s.home);
+        let batching = batches.failed.is_none();
         let shared = Arc::new(Shared {
             s,
             view,
@@ -728,14 +817,11 @@ impl Link {
             archive,
             stop: AtomicBool::new(false),
             verifying: AtomicUsize::new(0),
+            batching: AtomicBool::new(batching),
             counters: Counters::default(),
             state: Mutex::new(json!({"state":"starting"})),
         });
         let mut link = Link { shared: shared.clone(), threads: Vec::new() };
-        if let Some(e) = failed {
-            *lock(&shared.state) = json!({"state":"failed","code":"batch-state","detail":e});
-            return link;
-        }
         if let Err(e) = shared.s.check() {
             *lock(&shared.state) = json!({"state":"failed","code":"settings","detail":e});
             return link;
@@ -857,7 +943,8 @@ fn status_of(sh: &Shared) -> Value {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => unreachable!(),
         };
-        json!({"lastBatchSeq":(b.last_seq!=u64::MAX).then_some(b.last_seq),"outstanding":b.outstanding.as_ref().map(|(x,_)|x.batch_seq),
+        let failed = b.failed.as_ref().map(|(code, detail)| json!({"state":"failed","code":code,"detail":detail,"recovery":BATCH_RECOVERY}));
+        json!({"state":failed.is_none().then_some("ready"),"failed":failed,"lastBatchSeq":b.failed.is_none().then_some(b.last_seq),"outstanding":b.outstanding.as_ref().map(|(x,_)|x.batch_seq),
             "pending":b.pending.len()+sh.inbox_len.load(Ordering::Relaxed),"ackedThrough":b.acked_through,"created":b.created,"resigned":b.resigned,
             "droppedStale":b.dropped_stale,"writeError":b.write_error})
         }
@@ -887,7 +974,8 @@ fn status_of(sh: &Shared) -> Value {
                 "ticketsHonoured":l(&c.tickets_honoured),"ticketsRefused":l(&c.tickets_refused),"presencesOk":l(&c.presences_ok),"presencesRefused":l(&c.presences_refused),
                 "notEligible":l(&c.not_eligible),"located":l(&c.located),"notLocatable":l(&c.not_locatable),"configFetches":l(&c.config_fetches),
                 "noticesServed":l(&c.notices_served),"revokedClosed":l(&c.revoked_closed),"verifyCalls":l(&c.verify_calls),"verifyBusy":l(&c.verify_busy),
-                "loopMicrosMax":l(&c.loop_micros_max),"unanswered":l(&c.unanswered),"late":l(&c.late),"recordGap":l(&c.record_gap),"withheld":l(&c.withheld)}),
+                "loopMicrosMax":l(&c.loop_micros_max),"unanswered":l(&c.unanswered),"late":l(&c.late),"recordGap":l(&c.record_gap),"withheld":l(&c.withheld),
+                "ticketsDeferred":l(&c.tickets_deferred),"ticketsWithheld":l(&c.tickets_withheld),"batchingOff":l(&c.batching_off)}),
         );
         let calls = l(&c.hook_calls).max(1);
         m.insert("hook".into(), json!({"calls":l(&c.hook_calls),"panics":l(&c.hook_panics),"microsMax":l(&c.hook_micros_max),"microsMean":l(&c.hook_micros_total)/calls}));
@@ -1099,6 +1187,10 @@ fn publish_pending(sh: &Shared, b: &Batches) {
 }
 
 impl Shared {
+    /// Whether attestations can be batched (the batch sequence state is established).
+    pub(crate) fn batching(&self) -> bool {
+        self.batching.load(Ordering::Relaxed)
+    }
     /// Whether a new attestation still fits (pending + inbox below the bound).
     pub(crate) fn room(&self) -> bool {
         self.pending_len.load(Ordering::SeqCst) + self.inbox_len.load(Ordering::SeqCst) < self.s.tune.pending_max
@@ -1220,8 +1312,8 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     // Read under the batch lock: a call that waited behind another's write sees the newest view (a revocation).
     let now = now_s();
     let view = sh.view.view();
-    if b.last_seq == u64::MAX {
-        return Err((-32000, "the batch state could not be loaded; see status".into()));
+    if let Some((code, _)) = &b.failed {
+        return Err((-32000, format!("{code}: batching is off until the batch state is recovered ({BATCH_RECOVERY})")));
     }
     {
         let mut q = lock(&sh.inbox);
@@ -1294,6 +1386,22 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         }
     }
     if b.outstanding.is_none() && may_sign && (!b.pending.is_empty() || now >= b.last_created.saturating_add(interval)) {
+        // The creation marker before the first batch is handed out (owner decision 2026-12-05 item 4): without it a
+        // later loss of the file could not be told from a first start. If it cannot be written, nothing is handed
+        // out (the attestations stay, a batch being re-signed stays outstanding). A crash between the marker and the
+        // first state leaves `batch-state-lost` with nothing handed out: recovered with N = 0.
+        if !b.marked {
+            b.mark();
+            if !b.marked {
+                if let Some((old, back)) = replaced.take() {
+                    let n = back.min(b.pending.len());
+                    b.pending.drain(..n);
+                    b.outstanding = Some(old);
+                }
+                publish_pending(sh, &b);
+                return Err((-32000, format!("no batch is handed out before {FILE_BATCHES_MARKER} exists: {}", b.write_error.clone().unwrap_or_default())));
+            }
+        }
         // The sequence first: if it is exhausted nothing is drained, and a batch being re-signed stays outstanding.
         let Some(seq) = b.last_seq.checked_add(1).filter(|s| *s < u64::MAX).map(|s| s.max(now << 16)) else {
             if let Some((old, back)) = replaced.take() {

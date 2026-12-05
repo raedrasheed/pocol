@@ -8,6 +8,8 @@
 #![cfg(unix)]
 #[path = "support/members.rs"]
 mod members_sweep;
+#[path = "support/ten_thousand.rs"]
+mod ten_thousand;
 
 use pocol_lp4_execution::devnet::{self, DevnetConfig};
 use pocol_lp4_execution::txsign::{Key, Tx};
@@ -22,7 +24,7 @@ use pocold::types::Block;
 use revm::primitives::{Address, B256, U256};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::io::FromRawFd;
@@ -232,11 +234,13 @@ struct Branch {
     chain: Chain,
     nonce: u64,
     ts: u64,
+    /// The members' labels (any of them may be drawn as proposer).
+    labels: Vec<String>,
 }
 
 impl Branch {
     fn new(c: &DevnetConfig) -> Branch {
-        Branch { chain: Chain::new(spec_of(c)), nonce: 0, ts: c.g_ts }
+        Branch { chain: Chain::new(spec_of(c)), nonce: 0, ts: c.g_ts, labels: c.miners.clone() }
     }
     fn beacon(&mut self, kind: u8, doc: &[u8]) -> Vec<u8> {
         let data = config::beacon_calldata(kind, doc);
@@ -259,7 +263,9 @@ impl Branch {
     /// A block as recent as the signed proposer's window allows (parent + 1 ..= parent + d_att): a few seconds old
     /// when the branch is current, so the head is a fresh anchor.
     fn extend(&mut self, txs: Vec<Vec<u8>>) -> Block {
-        self.extend_by(txs, &[MINER])
+        let labels = self.labels.clone();
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        self.extend_by(txs, &refs)
     }
     /// `extend`, proposed by whichever of `labels` is drawn.
     fn extend_by(&mut self, txs: Vec<Vec<u8>>, labels: &[&str]) -> Block {
@@ -425,8 +431,19 @@ fn world(tag: &str, edit: impl FnOnce(&mut Tune), db: bool) -> World {
     world_with(tag, edit, db, None, None)
 }
 fn world_with(tag: &str, edit: impl FnOnce(&mut Tune), db: bool, work: Option<SocketAddr>, rpc: Option<SocketAddr>) -> World {
+    world_of(tag, devnet_cfg, edit, db, work, rpc)
+}
+/// The devnet with `n` members (MINER and `m0` ..), every one eligible.
+fn devnet_members(n: usize) -> DevnetConfig {
+    let mut c = devnet_cfg();
+    c.miners = std::iter::once(MINER.to_string()).chain((0..n - 1).map(|i| format!("m{i}"))).collect();
+    c.m_max = n as u16;
+    c
+}
+/// `cfg` is called once the serial lock is held (the genesis time is taken then, so the first blocks are fresh).
+fn world_of(tag: &str, cfg: impl FnOnce() -> DevnetConfig, edit: impl FnOnce(&mut Tune), db: bool, work: Option<SocketAddr>, rpc: Option<SocketAddr>) -> World {
     let guard = serial();
-    let c = devnet_cfg();
+    let c = cfg();
     let spec = spec_of(&c);
     let genesis = spec.genesis_hash();
     let d = Docs::new(genesis);
@@ -436,8 +453,9 @@ fn world_with(tag: &str, edit: impl FnOnce(&mut Tune), db: bool, work: Option<So
     }
     let compiled = Compiled::new(CHAIN, genesis, 1, d.roots(), Some(&d.config(11))).unwrap();
     let port = free_port();
-    // No record gap by default (these tests check one record in again and again); its own test sets it.
-    let mut tune = Tune { allow_local: true, reload: Duration::from_millis(200), record_gap: 0, ..Default::default() };
+    // No record gap and no ticket gap by default (these tests check one record in again and again); their own tests
+    // set them.
+    let mut tune = Tune { allow_local: true, reload: Duration::from_millis(200), record_gap: 0, ticket_gap: 0, ..Default::default() };
     edit(&mut tune);
     let s = settings(port, &d, &dirs, &c, genesis, tune.clone());
     let mut n = open_node_rpc(&c, &dirs, &compiled, Some(s), work, rpc);
@@ -1214,11 +1232,10 @@ fn batches_survive_restarts_and_failures_never_reach_the_node() {
     assert!(file["outstanding"].is_string(), "kept on disk: {file}");
     let w = restart(w, |_| std::fs::write(&state, &good).unwrap());
     assert_eq!(w.poll(None)["batchSeq"], out, "handed out again once the state loads");
-    // A malformed batch file: batching stops (status failed), the node runs.
-    let w = restart(w, |d| std::fs::write(d.home().join(observer::FILE_BATCHES), b"{\"version\":1,\"lastBatchSeq\":\"x\"}").unwrap());
-    let _ = &w;
-    let s = obs_status(&w.n);
-    assert_eq!((s["state"].clone(), s["code"].clone()), (json!("failed"), json!("batch-state")), "{s}");
+    // A malformed batch file: batching stops (fails closed), the rest of the observer and the node run.
+    let mut w = restart(w, |d| std::fs::write(d.home().join(observer::FILE_BATCHES), b"{\"version\":1,\"lastBatchSeq\":\"x\"}").unwrap());
+    let s = wait_status(&mut w.n, "listening", |s| s["state"] == "listening");
+    assert_eq!(s["batches"]["failed"]["code"], "batch-state", "{s}");
     assert!(w.rpc("pocol_presence", json!({})).is_err());
 }
 
@@ -1468,4 +1485,445 @@ fn tickets_survive_budget_refusals_and_the_observers_own_refusals() {
     let (_, st, _) = checkin(&w, from(23, 0), back).unwrap();
     assert_eq!(st, wire::RESULT_ACCEPTED);
     assert_eq!(obs_status(&w.n)["counters"]["ticketsHonoured"].as_u64().unwrap(), honoured + 2);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Owner decisions 2026-12-05: the ticket policy, tickets while the observer cannot attest, the batch sequence state,
+// sustained load at the production limits, and the largest eligibility snapshot.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A configuration fetch as a miner does it (§8.11): the Config frames served, or the Result that refused it.
+fn config_fetch(w: &World, from: Option<Ipv4Addr>, ticket: Vec<u8>) -> Result<usize, String> {
+    let mut s = dial(w.port, from);
+    hello(&mut s, w.x, ticket);
+    match recv(&mut s)? {
+        Msg::Challenge(_) => {}
+        Msg::Result { status, .. } => return Err(format!("result {status}")),
+        m => return Err(format!("{m:?}")),
+    }
+    send(&mut s, &Msg::GetConfig { from_root_set_hash: w.d.roots().hash(), have_sequence: 0 });
+    let mut n = 0;
+    while let Ok(Msg::Config { .. }) = recv(&mut s) {
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn counter(w: &World, k: &str) -> u64 {
+    obs_status(&w.n)["counters"][k].as_u64().unwrap()
+}
+
+/// The production ticket policy (TICKET_GAP, 2-hour tickets): a normal check-in gets a ticket; a retry (here the
+/// attestation queue full at Hello) keeps it; a configuration fetch does not consume it; a second accepted check-in
+/// within TICKET_GAP is honoured and accepted without a new ticket; the stored ticket presented again (consumed) is
+/// not honoured, and the check-in is still accepted (no Presence is refused for want of a ticket); after a restart
+/// (as at another observer, on failover) the old ticket is not honoured and the miner is served as a new one.
+#[test]
+fn the_ticket_policy_keeps_check_ins_retries_failover_and_config_fetches_working() {
+    let w = world(
+        "ticket-policy",
+        |t| {
+            t.ticket_gap = observer::TICKET_GAP;
+            t.pending_max = 1;
+        },
+        true,
+    );
+    let drain = |w: &World| {
+        let seq = w.poll(None)["batchSeq"].as_u64().unwrap();
+        w.poll(Some(seq));
+    };
+    let (_, st, t1) = checkin(&w, from(30, 0), vec![]).unwrap();
+    assert_eq!((st, t1.len()), (wire::RESULT_ACCEPTED, wire::TICKET_LEN));
+    let (_, expiry, _, _) = wire::ticket_parts(&t1).unwrap();
+    let left = expiry - now();
+    assert!(left <= observer::TICKET_LIFETIME && left + 5 >= observer::TICKET_LIFETIME, "a two-hour ticket: {left} s");
+    // A retry: the queue (pending_max 1) is full, the Hello is answered Result 1 before the ticket is looked at.
+    assert_eq!(checkin(&w, from(30, 0), t1.clone()).unwrap_err(), "result 1");
+    assert_eq!(counter(&w, "ticketsHonoured"), 0);
+    drain(&w);
+    // A configuration fetch with it: served, the ticket given back.
+    assert!(config_fetch(&w, from(30, 0), t1.clone()).unwrap() >= 1);
+    assert_eq!(counter(&w, "ticketsHonoured"), 1);
+    // Within TICKET_GAP: honoured (so neither the retry nor the fetch consumed it), accepted, no new ticket.
+    let (_, st, t2) = checkin(&w, from(30, 0), t1.clone()).unwrap();
+    assert_eq!((st, t2.len()), (wire::RESULT_ACCEPTED, 0));
+    assert_eq!((counter(&w, "ticketsHonoured"), counter(&w, "ticketsWithheld")), (2, 1));
+    drain(&w);
+    // The miner keeps its stored ticket and presents it again: consumed, not honoured; the check-in is accepted.
+    let refused = counter(&w, "ticketsRefused");
+    let (_, st, t3) = checkin(&w, from(30, 0), t1.clone()).unwrap();
+    assert_eq!((st, t3.len()), (wire::RESULT_ACCEPTED, 0));
+    assert_eq!((counter(&w, "ticketsRefused"), counter(&w, "ticketsWithheld")), (refused + 1, 2));
+    drain(&w);
+    // A restart (as a failover to another observer): the old ticket is not honoured, the miner is served as a new
+    // one and gets a ticket from this observer.
+    let mut w = restart(w, |_| {});
+    wait_status(&mut w.n, "listening", |s| s["state"] == "listening" && s["geoip"]["state"] == "eligible");
+    w.tick();
+    let (_, st, t4) = checkin(&w, from(31, 0), t1.clone()).unwrap();
+    assert_eq!((st, t4.len()), (wire::RESULT_ACCEPTED, wire::TICKET_LEN));
+    assert_eq!((counter(&w, "ticketsHonoured"), counter(&w, "ticketsRefused")), (0, 1));
+    // A loop of Hello and GetConfig on one ticket: honoured three times (after each of its two give-backs), then
+    // never again; the check-in that follows is still accepted, without priority.
+    drain(&w);
+    for _ in 0..4 {
+        assert!(config_fetch(&w, from(33, 0), t4.clone()).unwrap() >= 1);
+    }
+    assert_eq!(counter(&w, "ticketsHonoured"), 3, "one ticket claims the reserved share at most three times");
+    let (_, st, _) = checkin(&w, from(31, 0), t4).unwrap();
+    assert_eq!(st, wire::RESULT_ACCEPTED);
+    assert_eq!(counter(&w, "ticketsHonoured"), 3);
+}
+
+/// While the observer cannot attest (here: its two-month-old database below a raised minRelease), a ticket is not looked at: the
+/// Hello is served as one without a ticket (no reserved share, the ticket not consumed), the Presence is answered
+/// retry without charge, and configuration fetches work. Once it can attest again, the same ticket is honoured.
+#[test]
+fn tickets_are_not_used_while_the_observer_cannot_attest() {
+    let mut w = world(
+        "cannot-attest",
+        |t| {
+            t.challenge_rate = 1;
+            t.challenge_burst = 12;
+        },
+        true,
+    );
+    // A two-month-old database (eligible under the base minRelease, six months back).
+    let older = geodb(&month_back(now(), 2), 7);
+    publish(&w.dirs.geo(), &older, 0o644);
+    let want = hex(&Sha256::digest(&older[96..]));
+    wait_status(&mut w.n, "older database", |s| s["geoip"]["recordsSha256"] == want.as_str() && s["geoip"]["state"] == "eligible");
+    let (_, st, t1) = checkin(&w, from(40, 0), vec![]).unwrap();
+    assert_eq!((st, t1.len()), (wire::RESULT_ACCEPTED, wire::TICKET_LEN));
+    let set_min = |w: &mut World, seq: u64, min: String| {
+        let mut b = w.d.base.clone();
+        set(&mut b, "geoip", Json::Obj([("minRelease".to_string(), Json::Str(min))].into()));
+        set(&mut b, "sequence", Json::Int(seq));
+        let doc = w.d.envelope(config::TAG_CONFIG, &b);
+        let call = w.br.beacon(config::KIND_CONFIG, &doc);
+        let blk = w.br.extend(vec![call]);
+        w.n.import(blk, None).unwrap();
+        settle(&mut w.n, |v| v.sequence == seq);
+    };
+    set_min(&mut w, 13, month_text(now()));
+    wait_status(&mut w.n, "below min", |s| s["geoip"]["reason"] == "db-below-min");
+    w.tick();
+    // The global budget (12, of which 3 reserved for ticket holders) drained by Hellos without a ticket.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut g = 50;
+    loop {
+        let mut s = dial(w.port, from(g, 0));
+        hello(&mut s, w.x, vec![]);
+        g += 1;
+        if matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })) {
+            break;
+        }
+    }
+    // Only the reserve is left: a ticket holder would get in, but this ticket is not looked at (no reserved share).
+    let (deferred, honoured) = (counter(&w, "ticketsDeferred"), counter(&w, "ticketsHonoured"));
+    let mut s = dial(w.port, from(41, 0));
+    hello(&mut s, w.x, t1.clone());
+    assert!(matches!(recv(&mut s), Ok(Msg::Result { status: 1, .. })), "no priority while the observer cannot attest");
+    assert_eq!((counter(&w, "ticketsDeferred"), counter(&w, "ticketsHonoured")), (deferred + 1, honoured));
+    // Budget again: the Hello is served as one without a ticket, the Presence answered retry with no ticket, the
+    // miner's own ticket untouched; nothing charged to its group.
+    std::thread::sleep(Duration::from_millis(4500));
+    let (_, st, back) = checkin(&w, from(42, 0), t1.clone()).unwrap();
+    assert_eq!((st, back.len()), (wire::RESULT_RETRY, 0));
+    assert_eq!(counter(&w, "ticketsHonoured"), honoured);
+    // A configuration fetch still works.
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(config_fetch(&w, from(43, 0), t1.clone()).unwrap() >= 1);
+    // Attesting again (a current database): the same ticket is honoured and the check-in accepted.
+    publish(&w.dirs.geo(), &geodb(&month_text(now()), 8), 0o644);
+    wait_status(&mut w.n, "eligible", |s| s["geoip"]["state"] == "eligible");
+    w.tick();
+    std::thread::sleep(Duration::from_millis(1100));
+    let (_, st, t2) = checkin(&w, from(44, 0), t1).unwrap();
+    assert_eq!((st, t2.len()), (wire::RESULT_ACCEPTED, wire::TICKET_LEN));
+    assert_eq!(counter(&w, "ticketsHonoured"), honoured + 1);
+}
+
+/// The batch sequence state (owner decision 2026-12-05): the creation marker is written with the first state; a
+/// state lost later (file missing, marker present) is never reset silently, across restarts: batching fails closed
+/// (`batch-state-lost`), Presences are answered retry (the observer's own reason), configuration fetches and the node
+/// go on. The documented recovery (the aggregator's last accepted batchSeq written back) continues monotonically, even
+/// above the clock's own floor (a clock set back since that sequence was made).
+#[test]
+fn the_batch_sequence_state_is_never_reset_silently() {
+    let w = world("marker", |_| {}, true);
+    let marker = w.dirs.home().join(observer::FILE_BATCHES_MARKER);
+    assert!(!marker.exists(), "nothing persisted yet");
+    checkin(&w, None, vec![]).unwrap();
+    let seq = w.poll(None)["batchSeq"].as_u64().unwrap();
+    assert!(marker.exists(), "written with the first state");
+    w.poll(Some(seq));
+    // Lost: the file goes, the marker stays.
+    let mut w = restart(w, |d| std::fs::remove_file(d.home().join(observer::FILE_BATCHES)).unwrap());
+    for round in 0..2 {
+        let s = wait_status(&mut w.n, "listening", |s| s["state"] == "listening");
+        assert_eq!((s["batches"]["failed"]["code"].clone(), s["batches"]["lastBatchSeq"].clone()), (json!("batch-state-lost"), Value::Null), "{s}");
+        assert!(s["batches"]["failed"]["recovery"].as_str().unwrap().contains("lastBatchSeq"), "{s}");
+        let e = w.rpc("pocol_presence", json!({})).unwrap_err();
+        assert!(e.0 == -32000 && e.1.contains("batch-state-lost"), "{e:?}");
+        assert!(!w.dirs.home().join(observer::FILE_BATCHES).exists(), "never recreated silently");
+        wait_status(&mut w.n, "eligible", |s| s["geoip"]["state"] == "eligible");
+        w.tick();
+        let (_, st, t) = checkin(&w, None, vec![]).unwrap();
+        assert_eq!((st, t.len()), (wire::RESULT_RETRY, 0), "the observer's own refusal");
+        assert_eq!(counter(&w, "batchingOff"), 1);
+        assert!(config_fetch(&w, from(60, 0), vec![]).unwrap() >= 1, "configuration fetches go on");
+        let h0 = w.n.chain.head().height;
+        w.tick();
+        assert!(w.n.chain.head().height > h0, "the node imports on");
+        if round == 0 {
+            w = restart(w, |_| {});
+        }
+    }
+    // The recovery: the aggregator's last accepted batchSeq, here one made while the clock was far ahead.
+    let ahead = (now() + 1_000_000) << 16;
+    let mut w = restart(w, |d| std::fs::write(d.home().join(observer::FILE_BATCHES), format!("{{\"version\":1,\"lastBatchSeq\":{ahead},\"outstanding\":null}}")).unwrap());
+    let s = wait_status(&mut w.n, "recovered", |s| s["state"] == "listening" && s["geoip"]["state"] == "eligible");
+    assert_eq!((s["batches"]["state"].clone(), s["batches"]["lastBatchSeq"].clone()), (json!("ready"), json!(ahead)), "{s}");
+    w.tick();
+    assert_eq!(checkin(&w, None, vec![]).unwrap().1, wire::RESULT_ACCEPTED);
+    assert_eq!(w.poll(None)["batchSeq"], ahead + 1, "monotonic, not the clock's floor");
+}
+
+/// Sustained load and an adversarial flood at the production admission limits (Tune::default: 128 challenges a
+/// second, a 256-deep bucket with 64 reserved for ticket holders, 4 a second and 16 deep per source group and kind,
+/// 16 places per group, RECORD_GAP, TICKET_GAP), 256 eligible records, 64 source groups of loopback addresses.
+/// Reported: the short burst against the sustainable rate, the per-group share, CPU per check-in, and ticket holders'
+/// admission during the flood.
+#[test]
+fn sustained_load_and_floods_at_the_production_limits() {
+    let mut w = world_of("sustained", || devnet_members(256), |t| *t = Tune { allow_local: true, ..Default::default() }, true, None, None);
+    assert_eq!(obs_status(&w.n)["head"]["eligibleRecords"], 256);
+    let keys: std::sync::Arc<Vec<Key>> = std::sync::Arc::new(w.c.miners.iter().map(|l| devnet::miner_identity(l).key).collect());
+    let cpu = || {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1e6 + ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1e6
+    };
+    // Phase 0: 32 honest miners (records 0..32, groups 200..208) check in once and hold a ticket.
+    let honest_at = Instant::now();
+    let mut tickets = Vec::new();
+    for r in 0..32usize {
+        let mut s = dial(w.port, from(200 + (r / 4) as u8, 0));
+        hello(&mut s, w.x, vec![]);
+        let Ok(Msg::Challenge(c)) = recv(&mut s) else { panic!("honest {r}") };
+        send(&mut s, &Msg::Presence { record: keys[r].address().0 .0, sig: presence_sig(&keys[r], &c) });
+        let Ok(Msg::Result { status: 0, ticket, .. }) = recv(&mut s) else { panic!("honest {r} accepted") };
+        tickets.push(ticket);
+    }
+    // One flood: `threads` clients for `secs` seconds, each in its own groups (127.g.0.1), records 32..256 in turn;
+    // each Challenge answered with a valid Presence. Per second: Challenges granted (by group), Results by status.
+    struct Flood {
+        per_sec: Vec<u64>,
+        /// One group's Challenges over the whole flood, the most and the fewest.
+        per_group_max: u64,
+        per_group_min: u64,
+        hellos: u64,
+        status: [u64; 6],
+    }
+    let flood = |port: u16, x: [u8; 18], threads: u8, secs: u64, base_group: u8, keys: std::sync::Arc<Vec<Key>>| -> Flood {
+        let t0 = Instant::now();
+        let out: Vec<_> = (0..threads)
+            .map(|k| {
+                let keys = keys.clone();
+                std::thread::spawn(move || {
+                    let mut per_sec = vec![0u64; secs as usize + 1];
+                    let mut per_group: HashMap<(u8, u64), u64> = HashMap::new();
+                    let (mut hellos, mut status) = (0u64, [0u64; 6]);
+                    let mut i = 0usize;
+                    while t0.elapsed() < Duration::from_secs(secs) {
+                        let g = base_group + k * 4 + (i % 4) as u8;
+                        let r = 32 + (k as usize * 7 + i) % 224;
+                        i += 1;
+                        let mut s = dial(port, Some(Ipv4Addr::new(127, g, 0, 1)));
+                        let mut c_nonce = [0u8; 32];
+                        getrandom::getrandom(&mut c_nonce).unwrap();
+                        send(&mut s, &Msg::Hello { c_nonce, x, ticket: vec![] });
+                        hellos += 1;
+                        match recv(&mut s) {
+                            Ok(Msg::Challenge(c)) => {
+                                let sec = t0.elapsed().as_secs();
+                                per_sec[(sec as usize).min(secs as usize)] += 1;
+                                *per_group.entry((g, sec)).or_default() += 1;
+                                send(&mut s, &Msg::Presence { record: keys[r].address().0 .0, sig: presence_sig(&keys[r], &c) });
+                                if let Ok(Msg::Result { status: st, .. }) = recv(&mut s) {
+                                    status[st as usize] += 1;
+                                }
+                            }
+                            Ok(Msg::Result { status: st, .. }) => status[st as usize] += 1,
+                            _ => {}
+                        }
+                    }
+                    (per_sec, per_group, hellos, status)
+                })
+            })
+            .collect();
+        let mut f = Flood { per_sec: vec![0; secs as usize + 1], per_group_max: 0, per_group_min: 0, hellos: 0, status: [0; 6] };
+        let mut groups: HashMap<(u8, u64), u64> = HashMap::new();
+        for h in out {
+            let (ps, pg, hl, st) = h.join().unwrap();
+            for (a, b) in f.per_sec.iter_mut().zip(ps) {
+                *a += b;
+            }
+            for (k, v) in pg {
+                *groups.entry(k).or_default() += v;
+            }
+            f.hellos += hl;
+            for (a, b) in f.status.iter_mut().zip(st) {
+                *a += b;
+            }
+        }
+        let mut totals: HashMap<u8, u64> = HashMap::new();
+        for ((g, _), v) in groups {
+            *totals.entry(g).or_default() += v;
+        }
+        f.per_group_max = totals.values().copied().max().unwrap_or(0);
+        f.per_group_min = totals.values().copied().min().unwrap_or(0);
+        f
+    };
+    // Phase 1: sustained overload from 64 groups (16 clients) for 20 s.
+    w.tick();
+    let (c0, secs) = (cpu(), 20u64);
+    let f = flood(w.port, w.x, 16, secs, 10, keys.clone());
+    let used = cpu() - c0;
+    let granted: u64 = f.per_sec.iter().sum();
+    let sustained: f64 = f.per_sec[3..secs as usize].iter().sum::<u64>() as f64 / (secs - 3) as f64;
+    eprintln!(
+        "B5 SUSTAINED: {} Hellos offered in {secs} s ({:.0}/s) from 64 groups; Challenges granted {granted}: first second {} (the bucket's 192 unreserved tokens plus the rate), then {:.1}/s sustained (CHALLENGE_RATE {}); per group over the {secs} s between {} and {} (its own bound GROUP_BURST + GROUP_RATE x {secs} = {}); Results 0/1/2/3: {}/{}/{}/{} (0: each of the 224 flooding records once, RECORD_GAP 60 s; 1: Hellos refused for budget and Presences within the record gap); process CPU {:.2} s, {:.3} ms per Hello offered; listener loop max {} us",
+        f.hellos,
+        f.hellos as f64 / secs as f64,
+        f.per_sec[0],
+        sustained,
+        observer::CHALLENGE_RATE,
+        f.per_group_min,
+        f.per_group_max,
+        observer::GROUP_BURST + observer::GROUP_RATE * secs,
+        f.status[0],
+        f.status[1],
+        f.status[2],
+        f.status[3],
+        used,
+        used * 1000.0 / f.hellos as f64,
+        obs_status(&w.n)["counters"]["loopMicrosMax"]
+    );
+    // The bucket's bound: never more than its depth plus the rate.
+    assert!(granted <= observer::CHALLENGE_BURST + observer::CHALLENGE_RATE * (secs + 1), "{granted}");
+    assert!(sustained <= observer::CHALLENGE_RATE as f64 * 1.05, "{sustained}");
+    assert!(sustained >= observer::CHALLENGE_RATE as f64 * 0.6, "the sustainable rate is reached under overload: {sustained}");
+    assert!(f.per_group_max <= observer::GROUP_BURST + observer::GROUP_RATE * (secs + 1), "{}", f.per_group_max);
+    // Every group is served (the spread between groups is the clients' scheduling, reported, not asserted).
+    assert!(f.per_group_min > 0, "every group is served: {} .. {}", f.per_group_min, f.per_group_max);
+    assert!(f.status[0] >= 200, "each record accepted once within its gap: {:?}", f.status);
+    // Phase 2: the honest holders' record gap has passed; a flood from 64 other groups while they check in with their
+    // tickets: the reserved share admits them.
+    while honest_at.elapsed() < Duration::from_secs(observer::RECORD_GAP + 1) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    w.tick();
+    let (port, x) = (w.port, w.x);
+    let attackers = std::thread::spawn({
+        let keys = keys.clone();
+        move || flood(port, x, 16, 15, 80, keys)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let mut lat = Vec::new();
+    let mut accepted = 0;
+    for (r, t) in tickets.iter().enumerate() {
+        let t0 = Instant::now();
+        let mut s = dial(w.port, from(200 + (r / 4) as u8, 0));
+        hello(&mut s, w.x, t.clone());
+        if let Ok(Msg::Challenge(c)) = recv(&mut s) {
+            send(&mut s, &Msg::Presence { record: keys[r].address().0 .0, sig: presence_sig(&keys[r], &c) });
+            if let Ok(Msg::Result { status: 0, .. }) = recv(&mut s) {
+                accepted += 1;
+                lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let a = attackers.join().unwrap();
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let refused_budget = a.status[1];
+    eprintln!(
+        "B5 FLOOD: attackers offered {} Hellos in 15 s ({:.0}/s) from 64 groups, were granted {} Challenges ({:.1}/s) and refused {refused_budget}; ticket holders during the flood: {accepted} of 32 accepted on the first attempt, latency ms p50 {:.2} max {:.2}",
+        a.hellos,
+        a.hellos as f64 / 15.0,
+        a.per_sec.iter().sum::<u64>(),
+        a.per_sec.iter().sum::<u64>() as f64 / 15.0,
+        lat.get(lat.len() / 2).copied().unwrap_or(f64::NAN),
+        lat.last().copied().unwrap_or(f64::NAN)
+    );
+    assert_eq!(accepted, 32, "the reserved share admits every ticket holder during the flood");
+}
+
+/// The head hook at the largest eligibility snapshot the Mainnet profile admits (M_max 10,000 members, every one
+/// eligible; ELIGIBLE_MAX 65,536 bounds the observer above it): its cost per new head, measured. About 2 minutes in
+/// release (the 10,000-member genesis is admitted by the chain's own gate), so it runs on request:
+/// `cargo test --release --test observer -- --ignored the_head_hook_at_the_largest`.
+#[test]
+#[ignore]
+fn the_head_hook_at_the_largest_eligibility_snapshot() {
+    let _g = serial();
+    let n_members = ten_thousand::M_MAX as usize;
+    let mut cfg = ten_thousand::fresh_config(n_members, 16);
+    cfg.chain_id = CHAIN;
+    let g = ten_thousand::genesis(&cfg);
+    let (spec, timing) = ten_thousand::admit(&g);
+    let genesis = spec.genesis_hash();
+    let d = Docs::new(genesis);
+    let dirs = Dirs::new("hook-10k");
+    let compiled = Compiled::new(CHAIN, genesis, 1, d.roots(), Some(&d.config(11))).unwrap();
+    let tune = Tune { allow_local: true, ..Default::default() };
+    let cfg_node = Config {
+        dir: dirs.0.join("data"),
+        name: "observer-test".into(),
+        miner: None,
+        listen: None,
+        rpc: None,
+        peers: vec![],
+        stop_at: None,
+        log: false,
+        // Store mode with the observed files, as a node of the Mainnet profile runs (tests/fn3_scale.rs). With the
+        // observer's A13 term the bound needs about 6.6 GB with its reserve, above the default 6 GiB budget (the node
+        // refuses to open): an observer operator raises --memory-budget-bytes, as here (VA-SPEC §8.21 item 11).
+        limits: Limits {
+            mem_budget: 7 << 30,
+            state_store: true,
+            disk: Some(pocold::resources::DiskBytes::default()),
+            beacon: Some(BeaconSettings { home: dirs.home(), compiled, start_height: 1 }),
+            observer: Some(settings(free_port(), &d, &dirs, &cfg, genesis, tune)),
+            ..Default::default()
+        },
+    };
+    let mut n = Node::open(cfg_node, spec).unwrap();
+    let chain = Chain::new(ten_thousand::readmit(&g, &timing));
+    let mut chain = chain;
+    for _ in 0..4 {
+        let head = chain.head;
+        let (b, _) = ten_thousand::mine(&chain, &g.keys, &head, pocold::types::Body { txs: vec![], evidence: vec![] });
+        let (e, _) = chain.validate(&b, None, 0).unwrap();
+        chain.insert(e);
+        n.import(b, None).unwrap();
+    }
+    let s = obs_status(&n);
+    let eligible = s["head"]["eligibleRecords"].as_u64().unwrap();
+    let a13 = pocold::resources::observer_memory(&Limits { observer: Some(settings(free_port(), &d, &dirs, &cfg, genesis, Tune::default())), ..Default::default() }).unwrap();
+    eprintln!(
+        "B5 HOOK 10k: {eligible} eligible of {n_members} members (truncated {}); hook calls {} mean {} us max {} us; A13 observer term {} MiB (ELIGIBLE_MAX {} at {} B each)",
+        s["head"]["truncated"],
+        s["hook"]["calls"],
+        s["hook"]["microsMean"],
+        s["hook"]["microsMax"],
+        a13 >> 20,
+        observer::ELIGIBLE_MAX,
+        observer::ELIGIBLE_BYTES
+    );
+    assert_eq!(eligible, n_members as u64, "{s}");
+    assert_eq!(s["head"]["truncated"], false);
+    assert!(s["hook"]["microsMax"].as_u64().unwrap() < 500_000, "{s}");
 }

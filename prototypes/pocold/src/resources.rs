@@ -222,8 +222,9 @@ pub fn observer_threads(limits:&node::Limits)->u128{if limits.observer.is_some()
 /// - the listener: `places` connections with their state, one inbound frame buffer each, and the configuration
 ///   fetches (CONFIG_SERVING_MAX) each holding one Config frame (65,552 bytes) besides the shared documents; the
 ///   adopted document and the archive (NOTICES_FILE_MAX) shared once, and the validated copy of the archive;
-/// - the source groups (GROUPS_MAX + 1), consumed ticket ids (`ticket_ids`), answered sNonces (SNONCES_MAX), and the
-///   records attested within the record gap (at most ELIGIBLE_MAX, at twice their slot);
+/// - the source groups (GROUPS_MAX + 1), consumed ticket ids (`ticket_ids`), answered sNonces (SNONCES_MAX), the
+///   records attested within the record gap and the records issued a ticket within the ticket gap (at most
+///   ELIGIBLE_MAX each, at twice their slot);
 /// - attestations waiting (`pending_max`) and one outstanding batch, its encoding and its hex answer, and the batch
 ///   being built; the batch file's write;
 /// - the head snapshot (ELIGIBLE_MAX records) twice (published and being built), and the anchors (RING);
@@ -238,7 +239,7 @@ pub fn observer_memory(limits:&node::Limits)->Option<u128>{
         // A fetch keeps the frame set it started with (CONFIG_HOLD) while views may change: one set per fetch at most.
         mul(CONFIG_SERVING_MAX as u128,NOTICES_FILE_MAX as u128+MAX_FRAME_CONFIG as u128)?])?;
     let tables=add(&[mul(GROUPS_MAX as u128+1,GROUP_BYTES as u128)?,mul(t.ticket_ids as u128,TICKET_ID_BYTES as u128)?,mul(SNONCES_MAX as u128,SNONCE_BYTES as u128)?,
-        mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?])?;
+        mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?,mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?])?;
     let batch=4*BATCH_MAX_BYTES as u128;
     // The inbox and the pending queue at their capacity (doubling, and re-signed attestations pushed back in front).
     let batches=add(&[mul(4*(t.pending_max as u128)+2*(BATCH_MAX_ITEMS as u128),ATTESTATION_BYTES as u128)?,mul(3,batch)?])?;

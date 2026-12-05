@@ -10,8 +10,14 @@
 //! an answer (an honest miner does so only when its own checks of the Challenge fail, §8.11), a late, expired or
 //! `not-eligible` Presence one token each; a Presence that is provably not the miner's (a bad signature, another
 //! record, a replay, another record's ticket) FAIL_PENALTY. An accepted record is not attested again within
-//! `Tune::record_gap` (monotonic clock). A ticket is consumed when its Challenge is granted; when the observer itself
-//! refuses the Presence (its standing, its database, a full queue or table), the same ticket is given back.
+//! `Tune::record_gap` (monotonic clock), and is issued at most one ticket per `Tune::ticket_gap` (an accepted Presence
+//! within it gets Result 0 without a ticket). A ticket is looked at only while the observer can attest (its key active
+//! and in its window, an eligible database, batching on, room in the queue and the record table); otherwise the Hello
+//! is served as one without a ticket and the ticket is kept, so an observer that answers Hellos but cannot attest
+//! never spends the reserved share. A ticket is consumed when its Challenge is granted; when the observer itself
+//! refuses the Presence (its state changed in the seconds since the Hello) or the Challenge ends in a configuration
+//! fetch, the same ticket is given back, at most GIVEBACKS_MAX (2) times per id (so one ticket claims the reserved
+//! share at most three times).
 //! The peer's address lives only in the connection (for the group hash and `locate`) and is dropped with it: it is
 //! never logged, stored or answered.
 use super::wire::{self, Challenge, Msg};
@@ -149,54 +155,137 @@ impl Groups {
     }
 }
 
+/// What a ticket's MACs bind besides the id, the expiry and the record (§8.11): this chain and this observer.
+#[derive(Clone)]
+struct TicketCtx {
+    chain_id: u64,
+    genesis_hash: [u8; 32],
+    id: String,
+}
+
+/// Give-backs one ticket id may have (a configuration fetch, served or refused for slots, or a refusal for the
+/// observer's own reasons): so one ticket claims the reserved share at most GIVEBACKS_MAX + 1 times. Two cover the
+/// honest worst case of a Presence refused because the configuration changed, then the fetch of the new one, then the
+/// check-in (owner decision 2026-12-05 item 3: no unlimited priority reuse, no penalty for observer-local failures).
+pub(super) const GIVEBACKS_MAX: u8 = 2;
+
+/// A consumed id: its expiry, how often it was given back, and whether it is in use now (consumed and not given back).
+#[derive(Clone, Copy, Debug)]
+struct Spent {
+    expiry: u64,
+    givebacks: u8,
+    out: bool,
+}
+
 /// Tickets (§8.11, the recommended format): a secret made at start (so a restart lapses every ticket: their holders
 /// are admitted as new miners). An id is consumed when the Hello that carries it is granted its Challenge (§8.11's
-/// "at Hello", owner decision 2026-12-04 C) and remembered until its expiry; it is forgotten again when the Challenge
-/// ends in a configuration fetch or in a refusal for the observer's own reasons (`restore`).
+/// "at Hello", owner decision 2026-12-04 C) and remembered until its expiry. When the Challenge ends in a configuration
+/// fetch or in a refusal for the observer's own reasons, the ticket is given back (`restore`), at most GIVEBACKS_MAX
+/// times per id; after that it stays consumed whatever follows. Ticket times run on a process-monotonic clock (`now`):
+/// a wall-clock step can neither expire a consumed id early (and so allow its replay) nor stretch a ticket's life.
 struct Tickets {
     secret: [u8; 32],
-    consumed: HashMap<[u8; 16], u64>,
+    ctx: TicketCtx,
+    consumed: HashMap<[u8; 16], Spent>,
     cap: usize,
+    /// (wall-clock seconds at start, the monotonic instant at start).
+    clock: (u64, Instant),
 }
 
 impl Tickets {
-    fn issue(&self, sh: &Shared, record: &[u8; 20], now: u64) -> Vec<u8> {
-        let s = sh.settings();
+    /// Seconds on the process-monotonic clock (the wall clock at start plus the monotonic time since).
+    fn now(&self) -> u64 {
+        self.clock.0 + self.clock.1.elapsed().as_secs()
+    }
+    fn macs(&self, record: &[u8; 20], id: &[u8; 16], expiry: u64) -> ([u8; 16], [u8; 16]) {
+        wire::ticket_macs(&self.secret, self.ctx.chain_id, &self.ctx.genesis_hash, &self.ctx.id, record, id, expiry)
+    }
+    /// A new ticket for `record` (empty if the OS generator fails: no ticket rather than a predictable id).
+    fn issue(&self, record: &[u8; 20], now: u64) -> Vec<u8> {
         let Some(id) = random::<16>() else { return Vec::new() };
         let expiry = now + TICKET_LIFETIME;
-        let (a, b) = wire::ticket_macs(&self.secret, s.chain_id, &s.genesis_hash, &s.id, record, &id, expiry);
+        let (a, b) = self.macs(record, &id, expiry);
         [&id[..], &expiry.to_be_bytes(), &a, &b].concat()
     }
-    /// macA, the expiry and a fresh id: Some((id, expiry, macB)); None otherwise (the holder is then admitted as one
-    /// without a ticket). A full id table honours no new ticket rather than forget one. The id is consumed by
-    /// `consume` once its Challenge is granted (a holder refused for budget keeps its ticket).
-    fn check(&self, sh: &Shared, t: &[u8], now: u64) -> Option<([u8; 16], u64, [u8; 16])> {
-        let s = sh.settings();
+    /// macA, the expiry and an id not in use: Some((id, expiry, macB)); None otherwise (the holder is then admitted
+    /// as one without a ticket). A full id table honours no new ticket rather than forget one. The id is consumed by
+    /// `consume` once its Challenge is granted (a holder refused for budget keeps it).
+    fn check(&self, t: &[u8], now: u64) -> Option<([u8; 16], u64, [u8; 16])> {
         let (id, expiry, mac_a, mac_b) = wire::ticket_parts(t)?;
-        if expiry <= now || expiry > now + TICKET_LIFETIME || self.consumed.contains_key(&id) {
+        if expiry <= now || expiry > now + TICKET_LIFETIME {
             return None;
         }
-        let (want_a, _) = wire::ticket_macs(&self.secret, s.chain_id, &s.genesis_hash, &s.id, &[0; 20], &id, expiry);
+        let known = match self.consumed.get(&id) {
+            Some(e) if e.out => return None,
+            Some(_) => true,
+            None => false,
+        };
+        let (want_a, _) = self.macs(&[0; 20], &id, expiry);
         if !wire::same(&want_a, &mac_a) {
             return None;
         }
-        // Full: no new ticket is honoured (housekeeping prunes expired ids once a second; no scan per Hello).
-        if self.consumed.len() >= self.cap {
+        // Full: no new ticket is honoured (housekeeping prunes expired ids once a second; no scan per Hello). A
+        // ticket given back already holds its entry.
+        if !known && self.consumed.len() >= self.cap {
             return None;
         }
         Some((id, expiry, mac_b))
     }
-    fn consume(&mut self, id: [u8; 16], expiry: u64) {
-        self.consumed.insert(id, expiry);
+    /// Whether a ticket presented at Hello is `record`'s (macB).
+    fn holder_is(&self, record: &[u8; 20], (id, expiry, mac_b): &([u8; 16], u64, [u8; 16])) -> bool {
+        wire::same(&self.macs(record, id, *expiry).1, mac_b)
     }
-    /// Gives a consumed ticket back (the observer refused for its own reasons): its id is forgotten and the same
-    /// bytes are returned, so nothing new is minted.
-    fn restore(&mut self, sh: &Shared, t: Option<([u8; 16], u64, [u8; 16])>) -> Vec<u8> {
+    fn consume(&mut self, id: [u8; 16], expiry: u64) {
+        let e = self.consumed.entry(id).or_insert(Spent { expiry, givebacks: 0, out: true });
+        e.out = true;
+    }
+    /// Gives a consumed ticket back (a configuration fetch, or the observer refused for its own reasons): the same
+    /// bytes are returned, so nothing new is minted, and its id may be honoured again. At most GIVEBACKS_MAX times per
+    /// id; after that it stays consumed and nothing is returned.
+    fn restore(&mut self, t: Option<([u8; 16], u64, [u8; 16])>) -> Vec<u8> {
         let Some((id, expiry, mac_b)) = t else { return Vec::new() };
-        let s = sh.settings();
-        self.consumed.remove(&id);
-        let (mac_a, _) = wire::ticket_macs(&self.secret, s.chain_id, &s.genesis_hash, &s.id, &[0; 20], &id, expiry);
+        match self.consumed.get_mut(&id) {
+            Some(e) if e.out && e.givebacks < GIVEBACKS_MAX => {
+                e.out = false;
+                e.givebacks += 1;
+            }
+            _ => return Vec::new(),
+        }
+        let (mac_a, _) = self.macs(&[0; 20], &id, expiry);
         [&id[..], &expiry.to_be_bytes(), &mac_a, &mac_b].concat()
+    }
+    /// Forgets expired ids, never an unexpired one (run once a second, only while the table is over half full).
+    fn prune(&mut self, now: u64) {
+        if self.consumed.len() * 2 > self.cap {
+            self.consumed.retain(|_, e| e.expiry > now);
+        }
+    }
+}
+
+/// When each record was last issued a ticket (monotonic clock), for TICKET_GAP. Only records whose Presence was
+/// accepted enter (they are eligible, so ELIGIBLE_MAX bounds it); a full table issues no ticket to a new record
+/// rather than forget one inside its gap.
+struct Issued {
+    last: HashMap<[u8; 20], Instant>,
+    gap: Duration,
+    cap: usize,
+}
+
+impl Issued {
+    fn allow(&self, record: &[u8; 20], at: Instant) -> bool {
+        match self.last.get(record) {
+            Some(t) => at.saturating_duration_since(*t) >= self.gap,
+            None => self.gap.is_zero() || self.last.len() < self.cap,
+        }
+    }
+    fn note(&mut self, record: [u8; 20], at: Instant) {
+        if !self.gap.is_zero() {
+            self.last.insert(record, at);
+        }
+    }
+    fn prune(&mut self, at: Instant) {
+        let gap = self.gap;
+        self.last.retain(|_, t| at.saturating_duration_since(*t) < gap);
     }
 }
 
@@ -207,6 +296,7 @@ struct Loop {
     groups: Groups,
     global: Bucket,
     tickets: Tickets,
+    issued: Issued,
     /// Answered sNonces until their Challenge's notAfter.
     used: HashMap<[u8; 32], u64>,
     /// Records attested within `Tune::record_gap`, on the monotonic clock (only eligible records enter, so the
@@ -244,7 +334,14 @@ pub(super) fn run(sh: Arc<Shared>, l: TcpListener) {
         conns: Vec::with_capacity(tune.places),
         groups: Groups::new(group_secret),
         global: Bucket::full(tune.challenge_burst),
-        tickets: Tickets { secret: ticket_secret, consumed: HashMap::new(), cap: tune.ticket_ids },
+        tickets: Tickets {
+            secret: ticket_secret,
+            ctx: TicketCtx { chain_id: sh.settings().chain_id, genesis_hash: sh.settings().genesis_hash, id: sh.settings().id.clone() },
+            consumed: HashMap::new(),
+            cap: tune.ticket_ids,
+            clock: (now_s(), Instant::now()),
+        },
+        issued: Issued { last: HashMap::new(), gap: Duration::from_secs(tune.ticket_gap), cap: ELIGIBLE_MAX },
         used: HashMap::new(),
         records: HashMap::new(),
         notices: NoticeCache::new(),
@@ -530,8 +627,8 @@ impl Loop {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
         };
-        let config_sequence = match key_role(&view, &s.id, &key) {
-            Ok(_) => view.adopted.as_ref().map_or(0, |c| c.sequence),
+        let (config_sequence, role) = match key_role(&view, &s.id, &key) {
+            Ok(r) => (view.adopted.as_ref().map_or(0, |c| c.sequence), r),
             Err("key-revoked" | "entry-revoked") => {
                 // Revoked: nothing is signed, nothing answered.
                 sh.counters.revoked_closed.fetch_add(1, Ordering::Relaxed);
@@ -555,11 +652,22 @@ impl Loop {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, vec![]));
         }
+        // Whether a Presence could be attested now. If not (key on standby or outside its window, no eligible
+        // database, batching off, the record table full), the Challenge still serves a configuration fetch, but the
+        // ticket is not looked at: it is neither consumed nor given the reserved share, and the holder keeps it.
+        let attest = role.0 == KeyRole::Active
+            && view.adopted.as_ref().is_some_and(|c| may_attest(c, &role.1, now))
+            && sh.batching()
+            && self.records.len() < ELIGIBLE_MAX
+            && geo_for(&sh, sh.min_release(&view).as_deref(), now).is_ok();
         // A ticket is checked here and consumed only if its Challenge is granted.
         let t = if ticket.is_empty() {
             None
+        } else if !attest {
+            sh.counters.tickets_deferred.fetch_add(1, Ordering::Relaxed);
+            None
         } else {
-            match self.tickets.check(&sh, &ticket, now) {
+            match self.tickets.check(&ticket, self.tickets.now()) {
                 Some(t) => {
                     sh.counters.tickets_honoured.fetch_add(1, Ordering::Relaxed);
                     Some(t)
@@ -651,7 +759,7 @@ impl Loop {
         let now = now_s();
         let Stage::Challenged { c, sent_at, sent, ticket } = std::mem::replace(&mut self.conns[i].stage, Stage::Closing) else { return self.close(i) };
         let Some(view) = sh.view() else {
-            let t = self.tickets.restore(&sh, ticket);
+            let t = self.tickets.restore(ticket);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
         };
         let role = match key_role(&view, &s.id, &key) {
@@ -661,16 +769,16 @@ impl Loop {
                 return self.drop_conn(i);
             }
             Err(_) => {
-                let t = self.tickets.restore(&sh, ticket);
+                let t = self.tickets.restore(ticket);
                 return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
             }
         };
         match msg {
             Msg::Presence { record, sig } => self.on_presence(i, &view, role, &c, (sent_at, sent), ticket, record, sig, now),
             Msg::GetConfig { from_root_set_hash: _, have_sequence } => {
-                // A configuration fetch issues no ticket, so the one consumed at Hello is given back (forgotten): the
+                // A configuration fetch issues no ticket, so the one consumed at Hello is given back (GIVEBACKS_MAX per id): the
                 // holder still has it.
-                let _ = self.tickets.restore(&sh, ticket);
+                let _ = self.tickets.restore(ticket);
                 let g = self.conns[i].group;
                 // A connection of the previous hour's key is counted only globally.
                 let group_configs = if g.1 == self.groups.generation { self.groups.map.get(&g.0).map_or(0, |x| x.configs) } else { 0 };
@@ -738,7 +846,7 @@ impl Loop {
         if role.0 != KeyRole::Active || !cfg.is_some_and(|cfg| may_attest(cfg, &role.1, now)) || c.config_sequence != cfg.map_or(0, |c| c.sequence) {
             // The observer's own standing changed: not the miner's failure (its ticket is given back).
             sh.counters.presences_refused.fetch_add(1, Ordering::Relaxed);
-            let t = self.tickets.restore(&sh, ticket);
+            let t = self.tickets.restore(ticket);
             return self.send_then_close(i, result(wire::RESULT_REFUSED, 0, t));
         }
         // The 2-second rule, on the monotonic clock from the Challenge's write (§8.11 `late`). The whole-second rule
@@ -765,11 +873,8 @@ impl Loop {
             Err(_) => return refuse(self, wire::RESULT_REFUSED, FAIL_PENALTY),
         }
         // A ticket presented at Hello must be this record's.
-        if let Some((id, expiry, mac_b)) = ticket {
-            let (_, want_b) = wire::ticket_macs(&self.tickets.secret, s.chain_id, &s.genesis_hash, &s.id, &record, &id, expiry);
-            if !wire::same(&want_b, &mac_b) {
-                return refuse(self, wire::RESULT_REFUSED, FAIL_PENALTY);
-            }
+        if ticket.as_ref().is_some_and(|t| !self.tickets.holder_is(&record, t)) {
+            return refuse(self, wire::RESULT_REFUSED, FAIL_PENALTY);
         }
         self.used.insert(c.s_nonce, c.not_after);
         // One attestation per record per `record_gap` (monotonic): a record checking in again sooner gets retry, no
@@ -785,7 +890,13 @@ impl Loop {
         }
         if self.records.len() >= ELIGIBLE_MAX && !self.records.contains_key(&record) {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-            let t = self.tickets.restore(&sh, ticket);
+            let t = self.tickets.restore(ticket);
+            return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
+        }
+        // Batching off (the sequence state not established): nothing is attested; the miner fails over.
+        if !sh.batching() {
+            sh.counters.batching_off.fetch_add(1, Ordering::Relaxed);
+            let t = self.tickets.restore(ticket);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
         }
         // The database must be eligible now (D6); else the miner fails over (its ticket given back).
@@ -794,7 +905,7 @@ impl Loop {
             Ok(db) => db,
             Err(_) => {
                 sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-                let t = self.tickets.restore(&sh, ticket);
+                let t = self.tickets.restore(ticket);
                 return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
             }
         };
@@ -830,14 +941,22 @@ impl Loop {
         // The queue is full (checked under the inbox lock): retry, no attestation, the ticket given back.
         if !pushed {
             sh.counters.retry.fetch_add(1, Ordering::Relaxed);
-            let t = self.tickets.restore(&sh, ticket);
+            let t = self.tickets.restore(ticket);
             return self.send_then_close(i, result(wire::RESULT_RETRY, 60, t));
         }
         sh.counters.presences_ok.fetch_add(1, Ordering::Relaxed);
         if !gap.is_zero() {
             self.records.insert(record, Instant::now());
         }
-        let t = self.tickets.issue(&sh, &record, now);
+        // At most one ticket per record per ticket_gap, whatever its check-ins: within it (or with the issuance table
+        // full) the Presence is still accepted, without a new ticket.
+        let at = Instant::now();
+        let t = if self.issued.allow(&record, at) { self.tickets.issue(&record, self.tickets.now()) } else { Vec::new() };
+        if t.is_empty() {
+            sh.counters.tickets_withheld.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.issued.note(record, at);
+        }
         self.send_then_close(i, result(wire::RESULT_ACCEPTED, 0, t));
     }
 
@@ -878,9 +997,244 @@ impl Loop {
             self.used.retain(|_, na| *na >= t);
             let gap = Duration::from_secs(tune.record_gap);
             self.records.retain(|_, last| last.elapsed() < gap);
-            if self.tickets.consumed.len() * 2 > self.tickets.cap {
-                self.tickets.consumed.retain(|_, e| *e > t);
+            let tn = self.tickets.now();
+            self.tickets.prune(tn);
+            self.issued.prune(now);
+        }
+    }
+}
+
+/// The ticket table at its full size (TICKET_IDS, TICKET_LIFETIME, TICKET_GAP), on simulated clocks: honest capacity
+/// and adversarial exhaustion (owner decision 2026-12-05), and no unexpired id ever forgotten.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> (Tickets, Issued) {
+        let ctx = TicketCtx { chain_id: 777_962, genesis_hash: [2; 32], id: "obs-1".into() };
+        (
+            Tickets { secret: [7; 32], ctx, consumed: HashMap::new(), cap: TICKET_IDS, clock: (1_900_000_000, Instant::now()) },
+            Issued { last: HashMap::new(), gap: Duration::from_secs(TICKET_GAP), cap: ELIGIBLE_MAX },
+        )
+    }
+    fn rec(i: usize) -> [u8; 20] {
+        let mut r = [0u8; 20];
+        r[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        r
+    }
+
+    #[derive(Debug, Default)]
+    struct Run {
+        /// Unexpired consumed ids, at most (after the first TICKET_LIFETIME).
+        peak: usize,
+        honoured: u64,
+        /// Tickets not honoured because the table was full.
+        full: u64,
+        /// Accepted check-ins answered without a new ticket (TICKET_GAP).
+        withheld: u64,
+        checkins: u64,
+    }
+
+    /// `events`: (second, record) check-ins, each one accepted (eligible, within its record gap rules); the miner keeps
+    /// its stored ticket when a Result carries none (the B6 rule), and presents it at its next Hello.
+    fn run(mut events: Vec<(u64, usize)>, records: usize) -> Run {
+        events.sort();
+        let (mut tk, mut is) = table();
+        let (t0, i0) = (1_900_000_000u64, Instant::now());
+        let mut held: Vec<Vec<u8>> = vec![Vec::new(); records];
+        let mut r = Run::default();
+        let mut last_prune = 0;
+        for (sec, who) in events {
+            let now = t0 + sec;
+            let at = i0 + Duration::from_secs(sec);
+            if sec > last_prune {
+                last_prune = sec;
+                let unexpired = tk.consumed.values().filter(|e| e.expiry > now).count();
+                tk.prune(now);
+                assert_eq!(tk.consumed.values().filter(|e| e.expiry > now).count(), unexpired, "an unexpired id was forgotten");
+            }
+            r.checkins += 1;
+            if !held[who].is_empty() {
+                // Refused for a full table: a ticket that would otherwise be honoured (not a consumed one).
+                let full = tk.consumed.len() >= tk.cap && wire::ticket_parts(&held[who]).is_some_and(|p| !tk.consumed.contains_key(&p.0) && p.1 > now);
+                match tk.check(&held[who], now) {
+                    Some((id, expiry, mac_b)) => {
+                        assert!(tk.holder_is(&rec(who), &(id, expiry, mac_b)));
+                        tk.consume(id, expiry);
+                        r.honoured += 1;
+                    }
+                    None if full => r.full += 1,
+                    None => {}
+                }
+            }
+            if is.allow(&rec(who), at) {
+                held[who] = tk.issue(&rec(who), now);
+                is.note(rec(who), at);
+            } else {
+                r.withheld += 1;
+            }
+            if sec >= TICKET_LIFETIME {
+                r.peak = r.peak.max(tk.consumed.values().filter(|e| e.expiry > now).count());
             }
         }
+        r
+    }
+
+    /// A deterministic generator (the simulation must not depend on the OS generator).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Honest miners at intervalSec ± jitterSec (§8.3 policy bounds 300–3600 s, jitter at most a quarter), each from a
+    /// random phase, for 4 h: unexpired ids per miner, and so the miners one observer's table holds with every
+    /// ticket honoured.
+    fn honest(n: usize, interval: u64, jitter: u64) -> (Run, f64, usize) {
+        let mut g = Lcg(interval * 31 + jitter);
+        let mut events = Vec::new();
+        for m in 0..n {
+            let mut t = g.next(interval);
+            while t < 4 * 3600 {
+                events.push((t, m));
+                t += interval - jitter + g.next(2 * jitter + 1);
+            }
+        }
+        let r = run(events, n);
+        let per = r.peak as f64 / n as f64;
+        (r, per, (TICKET_IDS as f64 / per) as usize)
+    }
+
+    #[test]
+    fn honest_capacity_of_the_ticket_table() {
+        for (interval, jitter) in [(300, 75), (600, 120), (1800, 450), (3600, 900)] {
+            let (r, per, cap) = honest(1_000, interval, jitter);
+            eprintln!(
+                "B5 TICKETS honest: intervalSec {interval} jitterSec {jitter}: {:.2} unexpired ids per miner at most; one observer's table holds {cap} such miners with every ticket honoured; {} check-ins, {} honoured, {} without a new ticket (TICKET_GAP)",
+                per, r.checkins, r.honoured, r.withheld
+            );
+            assert_eq!(r.full, 0);
+            assert!(per <= (TICKET_LIFETIME / TICKET_GAP) as f64, "{per}");
+            if interval >= 600 {
+                assert_eq!(r.withheld, 0, "a miner at intervalSec >= 600 gets a ticket at every check-in");
+            }
+        }
+        // The default policy (600 ± 120): about 11 ids per miner, so about 2,900 miners per observer.
+        let (_, _, cap) = honest(1_000, 600, 120);
+        assert!(cap >= 2_500, "{cap}");
+    }
+
+    #[test]
+    fn adversarial_exhaustion_of_the_ticket_table() {
+        // A record is issued at most one ticket per TICKET_GAP and each expires after TICKET_LIFETIME, so it holds at
+        // most 24 unexpired ids: filling 32,768 takes at least 1,366 eligible (bonded) records, each checking in at
+        // every issuance and again RECORD_GAP later (the earliest its record gap allows) to consume the new ticket.
+        let attack = |records: usize, until: u64| -> Run {
+            let mut events = Vec::new();
+            for m in 0..records {
+                let mut t = (m as u64) % TICKET_GAP;
+                while t < until {
+                    events.push((t, m));
+                    // Faster check-ins (every RECORD_GAP) add no id: the extra ones get no ticket.
+                    events.push((t + RECORD_GAP, m));
+                    t += TICKET_GAP;
+                }
+            }
+            run(events, records)
+        };
+        let below = attack(1_350, 3 * 3600);
+        eprintln!("B5 TICKETS adversary: 1,350 records, each checking in at every issuance and 60 s later, for 3 h: at most {} unexpired ids of {TICKET_IDS}; {} not honoured for a full table", below.peak, below.full);
+        assert_eq!(below.full, 0, "{below:?}");
+        assert!(below.peak <= 1_350 * 24);
+        let above = attack(1_380, 3 * 3600);
+        eprintln!("B5 TICKETS adversary: 1,380 records the same way: the table fills ({} unexpired at most); {} tickets not honoured (their holders served as ones without a ticket)", above.peak, above.full);
+        assert!(above.full > 0, "{above:?}");
+        assert!(above.peak <= TICKET_IDS);
+    }
+
+    #[test]
+    fn a_full_table_drains_by_expiry_and_honours_again() {
+        let (mut tk, _) = table();
+        let now = 1_900_000_000u64;
+        // Fill the table with ids that expire over the next two hours.
+        for k in 0..TICKET_IDS {
+            let t = tk.issue(&rec(k), now - (k as u64 % TICKET_LIFETIME));
+            let (id, expiry, _) = tk.check(&t, now).unwrap();
+            tk.consume(id, expiry);
+        }
+        let fresh = tk.issue(&rec(0), now);
+        assert!(tk.check(&fresh, now).is_none(), "full: not honoured");
+        // Replay of a consumed id is refused whatever the table's state.
+        let old = tk.issue(&rec(1), now);
+        let (id, expiry, _, _) = wire::ticket_parts(&old).unwrap();
+        tk.consumed.insert(id, Spent { expiry, givebacks: 0, out: true });
+        // Pruning before anything expired forgets nothing.
+        let n = tk.consumed.len();
+        tk.prune(now);
+        assert_eq!(tk.consumed.len(), n);
+        assert!(tk.check(&old, now).is_none());
+        // Half the lifetime later about half the ids have expired: pruned, and a new ticket is honoured again.
+        let later = now + TICKET_LIFETIME / 2;
+        tk.prune(later);
+        assert!(tk.consumed.len() < TICKET_IDS);
+        assert!(tk.consumed.values().all(|e| e.expiry > later));
+        let t = tk.issue(&rec(5), later);
+        assert!(tk.check(&t, later).is_some());
+        assert!(tk.check(&old, later).is_none(), "the consumed id is still remembered until its expiry");
+    }
+
+    /// A ticket is given back at most GIVEBACKS_MAX times (owner decision 2026-12-05 item 3): a holder looping Hello
+    /// + GetConfig, or meeting the observer's own refusals again and again, claims the reserved share at most three
+    /// times per ticket.
+    #[test]
+    fn a_ticket_is_given_back_a_bounded_number_of_times() {
+        let (mut tk, _) = table();
+        let now = 1_900_000_000u64;
+        let t = tk.issue(&rec(1), now);
+        let mut honoured = 0;
+        let mut given_back = 0;
+        for _ in 0..10 {
+            // Hello: honoured and consumed when its Challenge is granted; then GetConfig gives it back.
+            let Some((id, expiry, mac_b)) = tk.check(&t, now) else { break };
+            honoured += 1;
+            tk.consume(id, expiry);
+            let back = tk.restore(Some((id, expiry, mac_b)));
+            if !back.is_empty() {
+                assert_eq!(back, t, "the same bytes, nothing minted");
+                given_back += 1;
+            }
+        }
+        assert_eq!((honoured, given_back), (GIVEBACKS_MAX as usize + 1, GIVEBACKS_MAX as usize));
+        // The id stays remembered (in use) until its expiry, then is pruned like any other.
+        let (id, ..) = wire::ticket_parts(&t).unwrap();
+        assert!(tk.consumed[&id].out);
+        // A ticket given back is honoured even with the table full (it already holds its entry); a new one is not.
+        let u = tk.issue(&rec(2), now);
+        let (uid, ue, ub) = tk.check(&u, now).unwrap();
+        tk.consume(uid, ue);
+        tk.restore(Some((uid, ue, ub)));
+        tk.cap = tk.consumed.len();
+        assert!(tk.check(&u, now).is_some());
+        assert!(tk.check(&tk.issue(&rec(3), now), now).is_none());
+        // The clock: a later process-monotonic second, never a step back.
+        assert!(tk.now() >= tk.clock.0);
+    }
+
+    #[test]
+    fn issuance_gap_is_per_record_and_bounded() {
+        let mut is = Issued { last: HashMap::new(), gap: Duration::from_secs(TICKET_GAP), cap: 2 };
+        let t0 = Instant::now();
+        assert!(is.allow(&rec(1), t0));
+        is.note(rec(1), t0);
+        assert!(!is.allow(&rec(1), t0 + Duration::from_secs(TICKET_GAP - 1)));
+        assert!(is.allow(&rec(1), t0 + Duration::from_secs(TICKET_GAP)));
+        assert!(is.allow(&rec(2), t0), "another record has its own gap");
+        is.note(rec(2), t0);
+        assert!(!is.allow(&rec(3), t0), "a full table issues no ticket to a new record rather than forget one");
+        is.prune(t0 + Duration::from_secs(TICKET_GAP));
+        assert!(is.last.is_empty());
+        assert!(is.allow(&rec(3), t0 + Duration::from_secs(TICKET_GAP)));
     }
 }
