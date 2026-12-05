@@ -1460,3 +1460,339 @@ reader itself (CI checks it byte for byte).
    - Country codes are not checked against the ISO list: any two upper-case letters other than `ZZ` pass, as in
      Python.
    - The bound applies to one open database; B5 decides how many it holds during a release changeover.
+
+### 8.21 The B5 implementation and its choices (for review)
+`pocold::node::observer` is observer mode (revision 4 §7, revision 5 §3, this section's §8.10–§8.12). It is node-local
+and off by default: with `node::Limits::observer` unset (every node, including every miner) nothing of it runs, no
+thread is started and nothing is allocated or counted in A13. The owner's decisions of 2026-12-04 (D1–D7, the
+admission constants and the Unix-only platform) are recorded in
+[OWNER-DECISIONS-2026-12-04.md](decisions/OWNER-DECISIONS-2026-12-04.md), and the corrections of 2026-12-05 (two-hour
+tickets, one ticket per record every 5 minutes, tickets while the observer cannot attest, the batch sequence state,
+the B6 obligations and the accepted limitations) in [OWNER-DECISIONS-2026-12-05.md](decisions/OWNER-DECISIONS-2026-12-05.md).
+Tests: `tests/observer_wire.rs` (every B1
+frame, Hello, Challenge, Presence, batch and ticket vector) and `tests/observer.rs` (an in-process devnet node with the
+B3 beacon reader, miners checking in over TCP).
+1. **Activation (D1).** `pocold run` validates `--observer-key-credential NAME`, `--checkin-listen ADDR`,
+   `--checkin-public IP:PORT` (1 to 4), `--geoip FILE` and `--observer-id ID`, then refuses them in order: on Windows
+   (P), with `--miner`, `--miner-key-file` or `--mine-threads`, on the Mainnet identity (chain id and genesis hash; this
+   guard stays until gate G5 and the owner's approval), and without compiled presence anchors (G3; no build has them,
+   so every build refuses). No key is read and no socket opened before these checks. Observer mode also needs the B3
+   reader (`Limits::beacon`), whose adopted configuration and revoked set it reads; `Node::open` refuses it without.
+2. **Threads and isolation.** Two threads: `observer` (the listener) and `observer-geoip` (the GeoIP manager). The
+   consensus thread does one thing per new head (`Link::on_head`, panic-guarded, never waiting on the observer): it
+   reads the head state's active list and each member's status word, publishes the eligible set (status 1, not a
+   tomb, bond state HELD or ACCRUING: the same records `pocol_getMiners` shows with those values, tested), and records
+   the newly canonical (hash, time) pairs in a ring of 12,288 anchors (a reorg drops the abandoned ones). Its cost is
+   measured in status (`hook`). `pocol_presence` and `pocol_presenceVerify` run on the work port's connection threads,
+   never on the consensus thread. Every observer failure (settings, bind, a batch file, GeoIP, a panic) changes only
+   `pocol_status.observer`.
+3. **The listener** (Unix: one `poll` loop over non-blocking sockets; existing `libc` only). In order:
+   - a place (256 at most; the excess waits in the kernel's backlog, unread);
+   - a place of the source group (IPv4 /16, IPv6 /32; 16 at most, C): the group is kept only as 8 bytes of
+     HMAC-SHA256 under a key replaced every hour (the table starts over then); at most 64 connections are accepted per
+     turn of the loop, and running out of descriptors or memory pauses accepting for 100 ms instead of spinning (other
+     accept errors are retried at once, as accept(2) advises);
+   - a Hello within 500 ms of the accept (the pre-ticket stage);
+   - X in S (D4: each `--checkin-public` address and the `64:ff9b::/96` form of each IPv4 one), else Result 4;
+   - the observer's standing under the adopted state: a revoked entry or key closes the connection without an
+     answer; no adopted configuration, no entry or an unlisted key answers Result 1;
+   - the anchor (the newest canonical block; a Challenge is never issued when now + 2 s would pass `notAfter` =
+     anchor time + 240 s), else Result 1;
+   - room for the attestation (2,000 waiting at most, plus up to 200 of a stale batch put back for re-signing) and
+     for the answered sNonces, else Result 1;
+   - a ticket, if any, checked (macA, expiry, an id not seen) only while the observer can attest: its key active
+     and inside its window under an unexpired configuration, an eligible GeoIP database, batching on (item 6) and
+     room in the record table (owner decision 2026-12-05 item 3). Otherwise the Hello is served as one without a
+     ticket (the non-ticket buckets, no reserved share) and the ticket is neither checked nor consumed
+     (`ticketsDeferred`): an observer that answers Hellos but cannot attest never spends the reserved share, and the
+     miner keeps its ticket. A checked ticket is consumed only when its Challenge is granted;
+   - the challenge budget: a global bucket (128 a second, 256 deep) of which 25% is reserved for ticket holders (C),
+     and two buckets per source group (4 a second, 16 deep each): one for its Hellos without a ticket, one for its
+     ticket holders, so a group gets at most 4 Challenges a second of each kind after a burst of 16; else Result 1
+     with a retry of 5 to 30 s. A Hello refused for budget costs nothing, so an honest group above its rate (a carrier-grade NAT) is still
+     served at its rate.
+
+   Failures are charged to the source group, never to a record: a bad frame, a late Hello, X not in S, a Challenge
+   closed without an answer (an honest miner does so only when its own checks fail, §8.11), a late, expired or
+   `not-eligible` Presence (this node's head may lag a new bond) one token each; a Presence that is provably not the
+   miner's (a bad signature, another record, a replayed sNonce, another record's ticket) three (`FAIL_PENALTY`); a
+   bucket goes no lower than minus its depth. A bad frame is charged once (an unsupported version answering a
+   Challenge counts as one). A Challenge answered with GetConfig costs only its grant token: a configuration fetch is
+   legitimate and needs no record. A connection is held at most 3 s
+   (a configuration fetch 15 s); a frame longer than 512 bytes closes it; nothing more is read after the observer
+   answered (its last frame may take another 0.5 s to leave). Unsupported versions get Result 5. The secrets (group
+   key, ticket key) and every sNonce and ticket id come from the OS generator: if it fails at start the listener does
+   not start (`randomness`); for an sNonce it answers Result 1 without charging anyone; for a ticket id the answer
+   carries no ticket; at the hourly rotation the previous key is kept. A group may be served at most 2 of the 16
+   configuration fetches at once (connections accepted under the previous hour's key, at most 3 s old at the
+   rotation, are counted only globally).
+4. **Presence.** Only under the entry's active key, with an unexpired configuration and the entry inside its window
+   (else Result 3), and with the Challenge's `configSequence` still the adopted one. `late` is measured on the
+   monotonic clock from the moment the Challenge was written (more than 2 s: Result 3), then the checks of §8.11 in
+   order (`replay`, `late`, `expired`, `presence-sig`, `record-mismatch`, `not-eligible`: Result 3, or 2 for
+   `not-eligible`; the whole-second rule sees the monotonic elapsed time); a ticket presented at Hello must carry this
+   record's macB. A record already attested within the last 60 s on the monotonic clock (`RECORD_GAP`; a miner checks
+   in once per `intervalSec`) gets Result 1 with the remaining wait, no attestation and no ticket, so one bonded
+   record can fill neither the attestation queue nor the ticket table (it still spends challenge tokens of its
+   groups, as any Hello does). When the observer refuses a Presence for its own reasons (its state changed in the
+   seconds since the Hello: its standing, its database, batching, a full queue or record table, no view) or the
+   Challenge ends in a configuration fetch (which issues no ticket), the ticket consumed at Hello is given back
+   unchanged, without charge and without minting anything, **at most twice per ticket id** (`GIVEBACKS_MAX`, owner
+   decision 2026-12-05 item 3), whether the fetch was served or refused for slots: after that the id stays consumed
+   whatever follows, so one ticket claims the reserved share at most three times, and a loop of Hello and GetConfig
+   on one ticket gains nothing more. Two give-backs cover the honest worst case: a Presence refused because the
+   configuration changed, the fetch of the new one, then the check-in. Ticket times run on a
+   process-monotonic clock (the wall clock at start plus the monotonic time since): a wall-clock step can neither
+   expire a consumed id early, which would allow its replay, nor stretch a ticket's life. (§8.11 says an id is consumed "at
+   Hello"; B5 consumes it when that Hello is granted its Challenge, owner decision C.) The queue's bound is checked
+   under the queue's lock. With batching off (item 6) the Presence is answered Result 1 (`batchingOff`). Then the
+   GeoIP database must be eligible now (else Result 1), and the country is `locate(address)`: an address that is not
+   public unicast is never looked up and is attested `not-locatable`. The attestation carries the observer's own X,
+   never the miner's address. Result 0 carries a new ticket valid for two hours (`TICKET_LIFETIME`), at most one per
+   record every 5 minutes on the monotonic clock (`TICKET_GAP`, owner decision 2026-12-05 item 1), counted at
+   issuance whatever the record's attestations; an accepted Presence within that gap, or with the issuance table
+   (one entry per eligible record, at most 65,536) full, gets Result 0 without a ticket (`ticketsWithheld`). No
+   Presence is refused because no ticket can be issued.
+5. **Revocation.** The listener reads the beacon reader's published view at every Hello and every Presence, and closes
+   every open connection as soon as a new view revokes its key or entry (the last view seen is held as a weak
+   reference and compared with `Weak::ptr_eq`: its allocation cannot be reused while held, and no superseded view
+   is kept alive) (tested: a miner holding a Challenge when the
+   notice lands gets no Result; the next Hello gets no Challenge). `pocol_presence` signs nothing under a revoked key
+   and drops its outstanding batch.
+6. **Batches and `pocol_presence` (D2).** On the loopback work port only (`--work-rpc`), never the main port (-32601
+   there, so no reverse proxy or gateway allowlist reaches it). `{"ackThrough"?: n}`:
+   - an `ackThrough` above the highest batchSeq handed out since this start is refused (-32602): nothing is deleted
+     that was not sent; at or above the outstanding batch's sequence it deletes that batch; below, nothing changes
+     (repeated acknowledgements are idempotent);
+   - with no batch outstanding, a batch is made when attestations wait or a heartbeat is due (`intervalSec`): up to
+     200 attestations and 65,536 bytes, `batchSeq = max(last persisted + 1, createdAt · 2^16)`, written atomically to
+     `observer-batches.json` with the batch **before** it is handed out (a failed write hands out nothing and keeps
+     the attestations);
+   - the same outstanding batch is handed out until acknowledged (one at a time); one about to be stale at the
+     aggregator (`createdAt + freshSec − 120 s`) is re-signed under a new batchSeq, keeping only attestations the
+     aggregator would still accept; attestations older than `freshSec − 60 s` are dropped and counted;
+   - after a restart the outstanding batch is handed out again (an acknowledgement before that is refused), and a
+     heartbeat may follow at once;
+   - the sequence state (owner decision 2026-12-05 item 4, the B2/B3 creation-marker approach):
+     `observer-batches.created` is written once, before the first batch state is persisted (no batch is handed out
+     while it cannot be written; a state loaded without it gets it then). At start, a missing `observer-batches.json` without the marker is
+     a first start (sequence 0). A missing file with the marker (`batch-state-lost`), or an unreadable or malformed
+     one (`batch-state`), is never reset: batching fails closed, across restarts, until the owner recovers it.
+     `pocol_presence` then refuses (-32000, with the code and the recovery), Presences are answered Result 1 (the
+     observer's own reason: no charge, the ticket not looked at), and configuration fetches, `pocol_presenceVerify`
+     and the node go on; status shows `batches.failed` with the code, the detail and the recovery. With the file
+     present, `batchSeq = max(last + 1, createdAt · 2^16)` only grows, whatever the clock does: a clock set back
+     continues from the file (tested with a persisted sequence far above the clock's floor);
+   - **recovery of a lost or unreadable sequence state** (the owner, the node stopped). Two numbers differ: the
+     highest batchSeq the aggregator *accepted* and the highest the observer ever *issued* (handed out). They differ by
+     any batch handed out and never accepted: in flight, refused, or the outstanding batch lost with the state. N
+     must be at least the highest batchSeq this observer **issued** under any of its keys, taken as the largest of:
+     the aggregator's highest accepted batchSeq for this observer (D2's persistent replay state); the highest
+     batchSeq the gateway or aggregator has received or holds for it in any state (pending, refused, queued); any
+     surviving copy (`observer-batches.json.tmp`, a backup, a log of `pocol_presence` answers); and, if the observer's
+     clock may ever have run ahead of the present, `(t + 1) · 2^16` for the latest time t it may have shown. Write
+     `observer-batches.json` as `{"version":1,"lastBatchSeq":N,"outstanding":null}`, owned by the node's user, mode
+     0600; start the node. The next batch is `max(N + 1, now · 2^16)`. The attestations of a lost outstanding batch
+     are lost (the miners' next check-ins replace them). `batch-state-lost` can also follow a first write that failed
+     or was interrupted after the marker; N = 0 is right only when it is known that nothing was handed out (no
+     `writeError` was reported, and the gateway and the aggregator hold no batch from this observer), otherwise N
+     comes from the sources above. Deleting the marker as well is
+     not a recovery: the state would then start from the clock alone.
+     **What is and is not guaranteed.** While the file survives and every write of it was durable (no `writeError`),
+     the sequence never repeats (it only grows, whatever the clock does). After a loss, B5 cannot prove that a batchSeq issued but never accepted is not issued again: with N
+     from the aggregator's accepted sequence alone, a repeat needs a batch issued above N and never accepted, *and* a
+     recovery-time `now · 2^16` not above it, that is, a clock that ran ahead before the loss (or more than 65,536
+     batches within one second, which one outstanding batch at a time rules out in practice). What D2 enforces is
+     unchanged: for each (observer, key) the aggregator never accepts a batchSeq at or below the last one it accepted
+     (`batch-replay`), and never accepts an sNonce twice (`duplicate`), whatever the batch. So a repeated sequence
+     under the same key arriving after an accepted batch with it is refused; under another key (a rotation), or when
+     the first copy was refused for another reason (`batch-stale`), both copies are judged on their own merits, and
+     only attestations not accepted before can be accepted. No attestation is ever counted twice; a batch refused as
+     a replay loses its attestations (their miners check in again). A smaller N than the observer issued risks such a
+     repeat; a larger one only skips sequence numbers;
+   - without a published view (the presence state not loaded yet, or unreadable) or without an adopted configuration
+     nothing is signed and the outstanding batch is withheld (`withheld` in the answer), never deleted;
+   - the outstanding batch is judged by its own signer (its observer id and key), not by the key configured now
+     (Codex review, PR #134): restored after a restart under another key (a rotation), it is handed out while its own
+     key is still listed and not revoked (`batchKey` in the answer); it is dropped (`droppedInvalid`, `lastDropped` in
+     status) only when the adopted state revokes its key or entry or no longer lists them, so a batch of a revoked or
+     removed key never blocks new batches; dropping it keeps the sequence floor (`lastBatchSeq` unchanged). A
+     configured key that is revoked or unlisted signs nothing, but a batch outstanding under another valid key is still
+     handed out;
+   - a write whose durability is unconfirmed (renamed into place, but a directory sync failed) is the state, as for
+     every presence file (§8.18 item 2): the batch is handed out and `writeError` reports it in status; a failed write
+     hands nothing out, and a batch being re-signed then stays outstanding;
+   - the methods are answered only to loopback peers without an `Origin` header (a browser page's cross-origin
+     simple POST, which needs no preflight, would otherwise reach them).
+
+   The gateway (D2) acknowledges only after it has stored the batch's evidence, its replay state and its nonces
+   durably and atomically.
+7. **`pocol_presenceVerify` (D3).** `{"batch": hex, "lastBatchSeq": n|null, "acceptedSNonces"?: [hex] (at most
+   1,024)}`, at most two at a time (-32005 beyond): `verify_batch` of §8.12 against the adopted configuration, the
+   revoked set and the anchor ring. Answer: `{"ok":false,"code"}` for a refused batch, else every attestation's
+   verdict with its record, country, release, `observedAt`, `notAfter` and sNonce (the caller's nonce store), and the
+   configuration sequence used. Two informational fields, which change no verdict of §8.12, answer the owner's D3
+   "eligibility": `entryActive` (the configuration unexpired and the batch's entry inside its window now) and, per
+   attestation, `recordEligibleAtHead` (the record in the node's eligible set at its head, `headHeight`;
+   `eligibleTruncated` if the active list was cut, and nothing is eligible before the first head). The B1 verdict
+   contract is unchanged (owner decision 2026-12-05 item 2): both fields stay informational; an attestation is never
+   refused because its record's eligibility or the entry's window changed after it was made; every rule of §8.12,
+   revocations included, still applies. Checking eligibility at the attestation's anchor would be a separate
+   specification proposal. The caller keeps the last accepted batchSeq per (observer, key) and the accepted sNonces,
+   and serializes its own decisions per (observer, key).
+8. **GeoIP (D5, D6).** The manager checks the file at start, every ten minutes, and when the adopted configuration
+   changes:
+   - a file whose identity differs from the one the database in use was adopted from (device, inode, size,
+     modification and change times: an atomic replacement gets a new inode, an in-place write a new change time), or
+     any file while none is eligible, is a candidate. A refused candidate is never taken for an adopted one (Codex
+     review, PR #134): its identity is not recorded, so it is read again at every later check, since what refused it
+     may change without the file changing (a `db-future` release at a month boundary, a directory's owner or mode
+     corrected, the adopted configuration, a transient I/O error). Checks run every ten minutes and on each change of
+     the adopted configuration, so retries are bounded (`refusedLoads` in status), and a candidate is never loaded
+     beside more than the one database in use (the two buffers A13 counts);
+   - provenance first: the given path is walked from the root, component by component: every directory owned by the
+     node's user or root and writable by neither group nor others (or sticky with such an owner, as `/tmp`), every
+     symlink owned by the node's user or root (its target walked the same way, at most 16 links); then the opened
+     descriptor itself (`provenance` otherwise);
+   - then the full B4 validation and the release rule; the database in use keeps serving while a candidate loads (two
+     databases at once, both counted in A13), and is replaced only by an eligible one;
+   - the database in use is re-checked at every check and at every Presence; when it is no longer eligible it is
+     released, check-ins answer Result 1, and status shows `no-eligible-database` with the reason and the last
+     refusal. Status also shows the release, source and records SHA-256 (no address).
+
+   The source SHA-256 is not proof of authenticity: the installation procedure verifies the DB-IP file and the built
+   database before publishing it atomically (Stage 3 runbook).
+9. **The notice archive (D7).** `observer-notices.json` in the engine home holds the last 16 revocation notices the
+   beacon reader verified and applied (at most 1 MiB, written atomically by the reader's thread after the revocation
+   is in effect). Before a configuration fetch serves them, each is verified again under the adopted roots, chain,
+   genesis and epoch, and served only if the adopted state holds its key as revoked (newest first). A missing,
+   unreadable or corrupt archive is an empty one; it never restores or removes a revocation (`observers-state.json`
+   stays authoritative; tested across restarts). A configuration fetch (GetConfig after a Challenge, active or
+   standby key) gets the adopted signed document if newer than `haveSequence`, then the notices, then the close.
+10. **Privacy.** The peer's address lives in the connection only (the group hash at accept, `locate` at Presence). It
+    is in no log line, status field, table, batch, file or answer (tested on status, the node's status, both files
+    and the batch bytes).
+11. **A13** (`resources::observer_memory`, with `Limits::observer` only): two GeoIP buffers of 64 MiB and the
+    validation overhead; the listener's places, frame buffers and configuration fetches; the group, ticket and
+    sNonce tables; the waiting attestations, one outstanding batch and the one being made; the eligible snapshot
+    (twice) and the anchor ring; the records within the record gap and those issued a ticket within the ticket gap;
+    one frame set per configuration fetch; two verify calls. About 202 MiB in all at the defaults, 128 MiB of it the
+    two database buffers; two threads of 1 MiB stack. **Operator note:** on the Mainnet profile (store mode with its
+    files, M_max 10,000) the node's whole A13 bound with this term is 5,775,141,105 B, which needs 6,600,161,263 B
+    with the 1/8 reserve: above the default 6 GiB budget, so `Node::open` refuses observer mode there until the
+    operator raises `--memory-budget-bytes` (or `POCOL_MEMORY_BUDGET_BYTES`) to at least that (the measurement of
+    item 12 uses 7 GiB). Without observer mode the same node fits the default budget. This held at the earlier
+    193 MiB term too.
+12. **Measurements** (`tests/observer.rs` and the listener's unit tests, one 4-core host, release build). Two kinds of
+    throughput are reported apart: the **short-burst benchmark** raises the test's challenge budgets so that only CPU
+    limits it (it measures the cost of a check-in, not what an observer admits), while the **sustainable production
+    throughput** is the one at `Tune::default()`, the production buckets and limits (owner decision 2026-12-05
+    item 7).
+    - Short-burst benchmark (`measurements_under_load`, budgets raised): 400 check-ins from 8 client threads in 40
+      source groups in 0.05–0.07 s (5,900–7,500 a second), 0.22–0.25 ms of process CPU per check-in (client side
+      included), latency p50 1.0–1.2 ms, p99 1.9–3.3 ms, at most 5.0 ms; the listener's longest turn 15–32 ms; all
+      256 places held by idle connections from 16 groups: an honest check-in got in after 357–403 ms (the pre-ticket
+      stage); exactly the two observer threads; allocation peak about 0.3 MiB above the node's.
+    - Sustainable production throughput (`sustained_load_and_floods_at_the_production_limits`, `Tune::default()`,
+      256 eligible records, 64 source groups, 16 clients offering about 43,000 Hellos a second for 20 s): 2,751
+      Challenges granted, 319 in the first second (the bucket's 192 unreserved tokens, 256 less the 64 kept for ticket
+      holders, plus the rate), then **128.0 a second**
+      sustained, exactly `CHALLENGE_RATE` (two runs); each group got between 27 and 61 over the 20 s (its own bound
+      `GROUP_BURST` + 4 a second = 96); each record was attested once within its 60 s record gap; refused Hellos cost
+      about 0.05 ms of process CPU each, client side included; the listener's longest turn 3.6–9.0 ms. So one
+      observer admits at most 128 check-ins a second, about 76,800 per default `intervalSec` (600 s).
+    - A flood at the production limits: 16 clients in 64 other groups offering about 41,000 Hellos a second for 15 s
+      were granted 139 Challenges a second (the non-ticket share and the burst) and refused about 618,000; meanwhile 32
+      ticket holders in 8 groups checked in one every 250 ms: **32 of 32 accepted on the first attempt** (two runs),
+      latency p50 0.7–0.8 ms, at most 1.5 ms (the reserved share).
+    - The ticket table at its full size (`listen.rs` unit tests, simulated clocks, the real table of 32,768 ids,
+      every prune checked to forget no unexpired id). Honest load, 1,000 miners from random phases over 4 h: at
+      `intervalSec` 600 ± 120 (the default) 11.05 unexpired ids per miner at most, so **about 2,960 miners** per
+      observer keep every ticket honoured; at 300 ± 75, 15.6 ids (about 2,100 miners; check-ins less than 5 minutes
+      apart get no new ticket, a third of them here); at 1,800 ± 450, 3.0 (about 10,800); at 3,600 ± 900, 1.0 (about
+      31,500). Adversarial load: a record holds at most 24 unexpired ids (one per 5 minutes for 2 hours), so filling
+      the table takes **at least 1,366 eligible (bonded) records**, each checking in at every issuance and again 60 s
+      later to consume the new ticket: 1,350 such records reached 32,160 ids and none was refused, 1,380 filled it
+      (893 otherwise valid tickets then not honoured, their holders served as miners without a ticket). A ticket is
+      given back at most twice (unit test `a_ticket_is_given_back_a_bounded_number_of_times`; integration: a loop of
+      Hello and GetConfig is honoured three times, then never). Under the 24-hour lifetime
+      about 23 records sufficed.
+    - The consensus thread's head hook: 5–7 µs with one member; on a 256-member registry 162–191 µs on average and
+      183–335 µs at most per new head; at the largest eligibility snapshot the Mainnet profile admits (M_max 10,000
+      members, all eligible; `the_head_hook_at_the_largest_eligibility_snapshot`, run on request because the
+      10,000-member genesis takes the chain's admission gate about 100 s; store mode with its files, as a Mainnet node
+      runs): all 10,000 eligible, not truncated, **47 ms on average and 115 ms at most per new head** (5 heads, the
+      first one cold), about 4.7 µs per member as the status words are read from the state store. That time is spent
+      on the consensus thread once per head (about 0.5% of T_blk 10 s on average). The observer's own bound,
+      ELIGIBLE_MAX 65,536, is above any admissible M_max (a u16 below it); beyond it the snapshot is truncated and
+      flagged.
+    - A13 at the defaults: about 202 MiB (128 MiB of it the two GeoIP buffers); the measured allocation peak stays far
+      below it.
+13. **Independent review.** Three reviewers (protocol and revocation; denial of service and bounds; interfaces,
+    storage, GeoIP and privacy), then two adversarial verification rounds of the fixes (seven and five agents). The
+    first round of fixes overreached (a token charged for every refused Hello made a busy shared group collapse; a
+    penalized group was held to fewer places than the owner approved); the second round removed both and is what
+    this section describes. Every finding is fixed as described above, except those listed below. The corrections
+    of 2026-12-05 had their own review (three reviewers: tickets, the batch sequence state, documentation and tests)
+    and two verification rounds. It found that a configuration fetch gave a ticket back every time (one ticket could
+    loop Hello and GetConfig on the reserved share; now at most two give-backs per id), that a batch could be handed
+    out while the creation marker could not be written (now refused), that ticket expiry followed the wall clock (now
+    a process-monotonic clock), and documentation errors; all fixed. The PR #134 follow-up (an outstanding batch judged
+    by its own key, refused GeoIP candidates retried, the batch recovery text) had its own review (three reviewers and
+    adversarial judges): it found a rare race in a GeoIP test step and recovery text that overstated what D2 refuses;
+    both fixed.
+14. **Residuals.**
+    - Challenges are unauthenticated by design (the record is proven only by the Presence, and a configuration fetch
+      needs none). A Challenge answered with GetConfig costs its group one token, so an attacker controlling about
+      32 source groups (/16 or /32) can keep the non-ticket share of the global budget (128 a second ÷ 4 a group) and
+      delay miners without a ticket; ticket holders keep the reserved part of the bucket (measured above). Eight groups
+      can hold the 16 configuration-fetch slots (each held up to 15 s by a reader that does not read), delaying
+      configuration fetches (miners fall back to HTTPS).
+    - The ticket table under adversarial load: at least 1,366 bonded records, each checking in twice every 5 minutes,
+      fill it; while that lasts no new ticket is honoured at this observer (nobody is excluded or replayed; the
+      reserved share is lost to honest miners).
+    - A ticket given back (a configuration fetch, or the observer's state changing between the Hello and the
+      Presence) can claim the reserved share again, at most three times in all; while the observer cannot attest at
+      Hello, no ticket is used at all (item 3). Before 2026-12-05 a configuration fetch gave the ticket back every
+      time, so one ticket could loop Hello and GetConfig on the reserved share (found by the review of these
+      corrections; fixed).
+    - Miners checking in less than 5 minutes apart (`intervalSec` 300 with jitter) get a new ticket at about two
+      check-ins in three; the others are admitted without priority.
+    - A group's failures (late Hellos, bad frames) are charged to everyone in it, so an attacker inside a shared /16
+      or /32 can reduce that group's Challenges (§8.11's design: failures are charged to the source group).
+    - **Batch sequence after a loss** (item 6): B5 guarantees a sequence that never repeats while its state file
+      survives; after a loss it relies on the recovery N and on the clock. A batchSeq issued but never accepted can be
+      issued again for other content when N is taken from the aggregator's accepted sequence alone and the observer's
+      clock had run ahead; D2 still accepts no attestation twice (per key, nothing at or below the last accepted
+      batchSeq; across keys, no sNonce twice), but the two batches may both be judged, or one refused as a replay with
+      its attestations lost. The same holds for a state lost together with its marker (the whole engine home lost, or
+      both deleted: a first start, its sequence resting on the clock), and for a power loss after a write whose
+      directory sync failed (status `writeError`): the file may then come back as of the last write whose directory sync
+      succeeded (possibly several writes older); the next sequence still starts above it at `max(last + 1, now · 2^16)`, so only a clock set back since can repeat a sequence.
+      An operator who sees `writeError` followed by a crash treats the state as suspect and applies item 6's recovery
+      with N from every source it lists.
+    - The provenance walk and the open are not one atomic step: a trusted owner of a directory or symlink on the path
+      can still swap the file between them (the opened descriptor is checked again, so only for another file owned by
+      the node's user or root). Accepted (item 15).
+    - **The eligible set is read per head on the consensus thread** (for the owner): one storage word per active-list
+      member, 47 ms on average and 115 ms at most per head at 10,000 members in store mode (item 12), during which the
+      consensus thread does nothing else. Reading it on the observer's own thread from a published state, or
+      incrementally, would remove that, but is a larger change than these corrections; it is not made here.
+15. **Owner decisions of 2026-12-05 for B6, and the accepted limitations.**
+    - **Mandatory B6 requirements** (not implemented in B5):
+      1. The miner skips the observer active-window check only on the approved expired-configuration fetch path
+         (§8.10). B1's `miner_check_challenge` skips it whenever `config_fetch_only` is set, so B6 sets that flag only
+         on that path (or splits the flag).
+      2. A Result 1 answer (retry) to a configuration fetch, such as all fetch slots busy, does not consume the
+         miner's single configuration-fetch opportunity for that sequence.
+    - **A further B6 requirement from B5's design** (not one of the owner's two; recorded so B6 implements it): a
+      Result without a ticket leaves the miner's stored ticket in place (TICKET_GAP answers Result 0 without one, and
+      the observer's own refusals may too); a stored ticket already consumed is then simply not honoured again, at no
+      cost. §8.11 does not state this rule yet.
+    - **Accepted limitations:** observer mode is Unix only (P; on Windows the options are refused and `Link::start`
+      reports `platform`); tickets lapse on every restart (their secret is in memory; holders are then admitted as new
+      miners); attestations not yet batched are lost on a restart (at most the time between two `pocol_presence`
+      calls), while the outstanding batch and the sequence state stay protected (item 6); GeoIP provenance includes
+      trusted filesystem administration (item 8 and the walk residual above).
+    - Unchanged: observer mode is off by default, `pocold run` refuses every observer option without compiled
+      presence anchors and on the Mainnet identity (item 1), and G1, G2 and G5 come before any production enablement.

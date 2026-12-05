@@ -212,6 +212,41 @@ pub fn io_threads(inbound:usize,dials:usize,slots:usize,conn_max:usize,mine_thre
 /// Stage 4 PR B3: the chain beacon reader's worker thread (`beacon`), with `node::Limits::beacon` only (A13 thread
 /// inventory; its stack is `node::beacon::STACK`, counted in `memory_model`).
 pub fn beacon_threads(limits:&node::Limits)->u128{u128::from(limits.beacon.is_some())}
+/// Stage 4 PR B5: observer mode's threads (`observer`, the check-in listener, and `observer-geoip`, the GeoIP
+/// manager), with `node::Limits::observer` only (A13 thread inventory; stacks `node::observer::STACK`, counted in
+/// `memory_model`). The work port's connection threads that answer pocol_presence are counted with the work port.
+pub fn observer_threads(limits:&node::Limits)->u128{if limits.observer.is_some(){2}else{0}}
+/// Stage 4 PR B5 (D6, A13): observer mode's memory, with `node::Limits::observer` only (none is reserved otherwise):
+/// - two GeoIP databases at once during a reload (the one serving and the candidate being validated, each at most
+///   geoip::MAX_BYTES) and the validation overhead (GEOIP_OVERHEAD);
+/// - the listener: `places` connections with their state, one inbound frame buffer each, and the configuration
+///   fetches (CONFIG_SERVING_MAX) each holding one Config frame (65,552 bytes) besides the shared documents; the
+///   adopted document and the archive (NOTICES_FILE_MAX) shared once, and the validated copy of the archive;
+/// - the source groups (GROUPS_MAX + 1), consumed ticket ids (`ticket_ids`), answered sNonces (SNONCES_MAX), the
+///   records attested within the record gap and the records issued a ticket within the ticket gap (at most
+///   ELIGIBLE_MAX each, at twice their slot);
+/// - attestations waiting (`pending_max`) and one outstanding batch, its encoding and its hex answer, and the batch
+///   being built; the batch file's write;
+/// - the head snapshot (ELIGIBLE_MAX records) twice (published and being built), and the anchors (RING);
+/// - pocol_presenceVerify: VERIFY_ACTIVE calls, each holding one batch (decoded twice), its hex, its accepted
+///   sNonces and its answer.
+pub fn observer_memory(limits:&node::Limits)->Option<u128>{
+    use crate::node::observer::*;use crate::node::observer::wire::{BATCH_MAX_BYTES,MAX_FRAME_CONFIG,MAX_FRAME_MESSAGE,BATCH_MAX_ITEMS};
+    let Some(o)=&limits.observer else{return Some(0)};let t=&o.tune;
+    let geo=add(&[mul(2,crate::node::geoip::MAX_BYTES as u128)?,GEOIP_OVERHEAD as u128])?;
+    let conns=add(&[mul(t.places as u128,(CONN_BYTES+2*(MAX_FRAME_MESSAGE+4)) as u128)?,mul(CONFIG_SERVING_MAX as u128,2*MAX_FRAME_CONFIG as u128)?,
+        3*NOTICES_FILE_MAX as u128,3*MAX_FRAME_CONFIG as u128,
+        // A fetch keeps the frame set it started with (CONFIG_HOLD) while views may change: one set per fetch at most.
+        mul(CONFIG_SERVING_MAX as u128,NOTICES_FILE_MAX as u128+MAX_FRAME_CONFIG as u128)?])?;
+    let tables=add(&[mul(GROUPS_MAX as u128+1,GROUP_BYTES as u128)?,mul(t.ticket_ids as u128,TICKET_ID_BYTES as u128)?,mul(SNONCES_MAX as u128,SNONCE_BYTES as u128)?,
+        mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?,mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?])?;
+    let batch=4*BATCH_MAX_BYTES as u128;
+    // The inbox and the pending queue at their capacity (doubling, and re-signed attestations pushed back in front).
+    let batches=add(&[mul(4*(t.pending_max as u128)+2*(BATCH_MAX_ITEMS as u128),ATTESTATION_BYTES as u128)?,mul(3,batch)?])?;
+    let head=add(&[mul(2*ELIGIBLE_MAX as u128,ELIGIBLE_BYTES as u128)?,mul(RING as u128,ANCHOR_BYTES as u128)?])?;
+    let verify=mul(VERIFY_ACTIVE as u128,add(&[mul(2,batch)?,mul(BATCH_MAX_ITEMS as u128,ATTESTATION_BYTES as u128+ANCHOR_BYTES as u128)?,mul(ACCEPTED_SNONCES_MAX as u128,SNONCE_BYTES as u128)?])?)?;
+    add(&[geo,conns,tables,batches,head,verify])
+}
 /// The tasks the A13 thread inventory needs at its peak: the I/O threads (`io_threads` at every physical inbound place,
 /// `net::Limits::inbound_max`) and the consensus and main threads. 144 at the defaults (32 + 8 inbound, 2 configured
 /// peers, S = 5 automatic slots with the spare, 32 RPC connections, one miner thread), 368 at PEERS_MAX_LIMIT with 7
@@ -886,6 +921,10 @@ pub fn derive(cp:&ConsensusParams,k_hist:u32,side_max:u32,limits:&Limits,dials:u
             ("queues/beacon: presence state",STATE_PEAK as u128)];
         queues=add(&[queues,add(&b.map(|x|x.1))?])?;items.extend(b);
     }
+    // Stage 4 PR B5, observer mode (node::observer), with `Limits::observer` only: see `observer_memory`.
+    if limits.observer.is_some(){
+        let m=observer_memory(limits)?;queues=add(&[queues,m])?;items.push(("queues/observer: GeoIP (two databases during a reload), listener, tables, batches, snapshot, verify",m));
+    }
     // RPC (rpc::conn): per connection its header buffer (HEAD_MAX+READ_CHUNK, and its lossy UTF-8
     // copy, up to 3 bytes per input byte) and a body of exactly Content-Length <= REQ_BUF bytes. Answers held
     // by connections are within the response pools (rpc::answer: light (conn_max+1) x
@@ -927,6 +966,9 @@ pub fn derive(cp:&ConsensusParams,k_hist:u32,side_max:u32,limits:&Limits,dials:u
     let mut threads=add(&th.map(|x|x.1))?;items.extend(th);
     if limits.beacon.is_some(){
         let t=node::beacon::STACK as u128+THREAD_HEAP;threads=threads.checked_add(t)?;items.push(("threads/beacon worker stack and heap (B3)",t));
+    }
+    if limits.observer.is_some(){
+        let t=mul(observer_threads(limits),node::observer::STACK as u128+THREAD_HEAP)?;threads=threads.checked_add(t)?;items.push(("threads/observer listener and GeoIP manager stacks and heap (B5)",t));
     }
     // EVM execution buffers, journal, transient storage and loaded state (A13 obligation 4).
     let (gas,code_max)=(memory::execution_gas(cp.GAS_LIMIT),u128::from(cp.B_code_max));

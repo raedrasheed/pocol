@@ -157,7 +157,24 @@ pub struct View {
     pub roots: Roots,
     pub sequence: u64,
     pub adopted: Option<Config>,
+    /// B5: the adopted configuration's signed document, as served in a check-in configuration fetch.
+    pub document: Option<Arc<Vec<u8>>>,
     pub revoked: BTreeMap<[u8; 20], RevokedKey>,
+}
+
+/// B5: a verified revocation notice's document is handed to this sink (the observer's notice archive, D7), on the
+/// worker thread, after the notice took effect in the state. The archive never grants trust: it only serves.
+pub type NoticeSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// B5: a handle on the published view that other threads keep (the observer's verifier and listener).
+#[derive(Clone)]
+pub struct ViewSource(Arc<Shared>);
+
+impl ViewSource {
+    /// The adopted state as last published (None until the state file loaded).
+    pub fn view(&self) -> Option<Arc<View>> {
+        self.0.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 #[derive(Default)]
@@ -172,6 +189,8 @@ struct Shared {
     at_head: AtomicBool,
     /// The link was dropped: the worker stops waiting for a read and exits (after writing its cursor).
     stop: AtomicBool,
+    /// B5: where verified notices go (observer mode only).
+    sink: Mutex<Option<NoticeSink>>,
 }
 
 /// The node's side: the hook's queue and the published status and view. Dropping it stops the worker (it writes its
@@ -383,6 +402,16 @@ impl Link {
     /// The adopted state as last published (None until the state file loaded).
     pub fn view(&self) -> Option<Arc<View>> {
         self.shared.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// B5: a handle on the published view for another thread.
+    pub fn view_source(&self) -> ViewSource {
+        ViewSource(self.shared.clone())
+    }
+
+    /// B5: hands every revocation notice verified from now on to `sink` (observer mode's notice archive).
+    pub fn set_notice_sink(&self, sink: NoticeSink) {
+        *self.shared.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
     /// Whether the walk has reached the head the worker knows of (one of the synced-before-check-in conditions).
@@ -697,8 +726,12 @@ impl Worker {
             }
             seen += 1;
             match self.st.accept_notice_early(address(), call, wall, head) {
-                Ok(Some(r)) if !r.already_revoked => self.counters.early += 1,
-                Ok(Some(_)) => {}
+                Ok(Some(r)) => {
+                    if !r.already_revoked {
+                        self.counters.early += 1;
+                    }
+                    self.archive(call);
+                }
                 Ok(None) => self.counters.early_deferred += 1,
                 // A local failure: the walk applies these in order; nothing more is tried now.
                 Err(e) => {
@@ -807,6 +840,15 @@ impl Worker {
         Ok(reasons)
     }
 
+    /// B5: a verified notice (already in effect in the state) goes to the observer's archive, if any. A failure or a
+    /// panic there changes nothing here.
+    fn archive(&self, call: &[u8]) {
+        let sink = self.shared.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let (Some(sink), Ok((config::KIND_REVOCATION, doc))) = (sink, config::decode_beacon(address(), call)) {
+            let _ = catch_unwind(AssertUnwindSafe(|| sink(doc)));
+        }
+    }
+
     fn one(&mut self, call: &[u8]) -> Outcome {
         let (wall, head) = (now_s(), self.head.map_or(0, |h| h.ts));
         let to = address();
@@ -828,6 +870,7 @@ impl Worker {
                 if !r.already_revoked {
                     self.counters.revoked += 1;
                 }
+                self.archive(call);
                 Outcome::Done
             }
             Err(r) => {
@@ -1135,6 +1178,7 @@ impl Worker {
                 roots: self.st.roots().clone(),
                 sequence: self.st.sequence(),
                 adopted: self.st.adopted().map(|(_, c)| c.clone()),
+                document: self.st.adopted().map(|(d, _)| Arc::new(d.to_vec())),
                 revoked: self.st.revoked().clone(),
             };
             *self.shared.view.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(v));
