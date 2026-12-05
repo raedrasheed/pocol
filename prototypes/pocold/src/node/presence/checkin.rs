@@ -18,7 +18,7 @@ use super::client::{self, GateInput, GateOutput, Reaction, Source, SourceInput};
 use super::config::{Channel, Config, Observer};
 use crate::node::beacon::{SubmitKind, Submitted, Submitter, View};
 use crate::node::presence::store::RevokedKey;
-use crate::node::observer::wire::{self, Challenge, Msg, MinerContext};
+use crate::node::observer::wire::{self, Msg, MinerContext};
 use crate::node::{now_s, Node};
 use pocol_lp4_execution::txsign::Key;
 use revm::primitives::B256;
@@ -50,6 +50,11 @@ pub const STACK: usize = 1 << 20;
 /// A13 (VA-SPEC §8.22): a parsed configuration held in memory, at most this (a document is at most 65,536 bytes; its
 /// strings, vectors and maps at most four times that).
 pub const CONFIG_COPY_BYTES: usize = 4 * super::json::MAX_DOCUMENT;
+/// A13: one beacon view (`beacon::View`): a parsed configuration, its signed document, and the revoked set at its
+/// bound (listed, unlisted and earlier-epoch keys, about 128 bytes each in the map).
+pub const VIEW_BYTES: usize = CONFIG_COPY_BYTES
+    + super::json::MAX_DOCUMENT
+    + (super::store::MAX_LISTED_KEYS + super::config::REVOKED_UNLISTED_MAX + super::store::EPOCH_REVOKED_MAX) * 128;
 /// A13: one observer's memory-only state (ticket, address, marks, codes) and its task and status entries.
 pub const OBSERVER_STATE_BYTES: usize = 1_024;
 /// A13: the status object (at most MAX_OBSERVERS observers listed) and one copy of it handed to RPC.
@@ -60,7 +65,10 @@ pub const STATUS_BYTES: usize = 64 << 10;
 ///   and the worker's parse of it;
 /// - an incoming file, the consent file, the marker (read and written), the refresh metadata and the fetch limits
 ///   (read and written);
-/// - the configurations it holds at once: two sources in one pass and the compiled default;
+/// - the configurations it holds at once: a source in its pass, one built by a concurrent status reader, the
+///   compiled default and one spare;
+/// - the beacon views it keeps alive (its pass, a reconnect, a status reader), each possibly superseded by a newer
+///   one the worker published meanwhile (VIEW_BYTES);
 /// - the per-observer table, tasks and assignments (MAX_OBSERVERS);
 /// - the head facts three times (published, being built, the client's), each with its window of anchors;
 /// - one resolver answer (at most 64 addresses) and its filtered copy; the status and one copy of it.
@@ -68,7 +76,7 @@ pub fn memory_bound() -> u128 {
     use super::config::MAX_OBSERVERS;
     let frames = 3 * wire::MAX_FRAME_CONFIG + CONFIG_COPY_BYTES;
     let files = super::json::MAX_DOCUMENT + 1 + client::CONSENT_MAX + 2 * 4_096 + 256 + 2 * LIMITS_MAX;
-    let configs = 3 * CONFIG_COPY_BYTES;
+    let configs = 4 * CONFIG_COPY_BYTES + 3 * VIEW_BYTES;
     let table = MAX_OBSERVERS * OBSERVER_STATE_BYTES;
     let facts = 3 * (client::SYNC_WINDOW_BLOCKS as usize * 40 + 256);
     let dns = 2 * 64 * std::mem::size_of::<SocketAddr>();
@@ -201,8 +209,11 @@ struct Shared {
     /// The armed key's record, for the head hook (no key material).
     record: Mutex<Option<[u8; 20]>>,
     role: AtomicBool,
-    /// The consent file changed (set_presence, `pocol presence`): the client reads it again at its next pass.
+    /// The consent file changed (set_presence): the client reads it again at its next pass.
     consent_dirty: AtomicBool,
+    /// Consent was withdrawn in this run (set_presence off, even when the file could not be rewritten): off until a
+    /// consent is given and saved again.
+    withdrawn: AtomicBool,
     facts: Mutex<Arc<HeadFacts>>,
     /// Bumped on every gate-relevant change (key, role, consent signal, eligibility): work in flight is cancelled and
     /// late answers are discarded.
@@ -267,6 +278,7 @@ impl Link {
             record: Mutex::new(None),
             role: AtomicBool::new(role),
             consent_dirty: AtomicBool::new(true),
+            withdrawn: AtomicBool::new(false),
             facts: Mutex::new(Arc::new(HeadFacts::default())),
             generation: AtomicU64::new(0),
             wake: Condvar::new(),
@@ -281,6 +293,12 @@ impl Link {
         let thread = match crate::threads::spawn("presence", STACK, move || {
             let sh2 = sh.clone();
             if catch_unwind(AssertUnwindSafe(move || Client::new(sh2).run())).is_err() {
+                // Nothing of the client may outlive it: the open connection, the key copy, the marker.
+                if let Some(c) = lock(&sh.sock).take() {
+                    let _ = c.shutdown(Shutdown::Both);
+                }
+                *lock(&sh.key) = None;
+                remove_marker_in(&sh.s.home);
                 *lock(&sh.status) = json!({"state":"failed","code":"panic"});
             }
         }) {
@@ -314,11 +332,23 @@ impl Link {
         }
     }
 
-    /// `presence.json` was written (set_presence, `pocol presence`): read again now; a withdrawal cancels at once.
+    /// `presence.json` was written (set_presence): read again now; a withdrawal cancels at once. A consent saved
+    /// as on clears an earlier in-memory withdrawal.
     pub fn consent_changed(&self) {
         self.shared.consent_dirty.store(true, Ordering::SeqCst);
         let on = client::read_consent(&self.shared.s.home);
+        if on {
+            self.shared.withdrawn.store(false, Ordering::SeqCst);
+        }
         self.shared.signal(!on);
+    }
+
+    /// Consent withdrawn (set_presence off): off at once and for the rest of this run, whether or not the file could
+    /// be rewritten.
+    pub fn withdraw(&self) {
+        self.shared.withdrawn.store(true, Ordering::SeqCst);
+        self.shared.consent_dirty.store(true, Ordering::SeqCst);
+        self.shared.signal(true);
     }
 
     /// The consensus thread's hook (A4): the head, the signed-block window and the armed record's eligibility, from
@@ -362,7 +392,7 @@ impl Link {
         // The gate and the configuration as they are now (the client may be waiting with its gate closed); the
         // consent file is read only when the key and role would let it matter.
         let sh = &self.shared;
-        let consent = lock(&sh.key).is_some() && sh.role.load(Ordering::SeqCst) && client::read_consent(&sh.s.home);
+        let consent = lock(&sh.key).is_some() && sh.role.load(Ordering::SeqCst) && consent_now(sh);
         let (gi, view) = gate_now(sh, consent);
         let source = source_now(sh, &view);
         let live = live_json(sh, &gi, &source, &view);
@@ -376,6 +406,11 @@ impl Link {
             }
             m.entry("observers").or_insert(json!({}));
             m.insert("lastOutcome".into(), json!(*lock(&sh.last_outcome)));
+        }
+        // A client that failed stays reported as failed (the live gate says nothing about a dead thread).
+        let failed = lock(&self.shared.status).get("state").and_then(|x| x.as_str()) == Some("failed");
+        if failed {
+            v["state"] = json!("failed");
         }
         let c = &self.shared.counters;
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -445,8 +480,10 @@ impl Dns {
                         (host.as_str(), port).to_socket_addrs().map(|i| i.take(64).collect()).map_err(|e| e.to_string())
                     }
                 };
-                b.store(false, Ordering::SeqCst);
+                // The answer first, then not busy: a new lookup never finds the channel holding a stale answer it
+                // could be confused with (its id is checked anyway).
                 let _ = tx_resp.try_send((id, r));
+                b.store(false, Ordering::SeqCst);
             }
         })
         .ok()?;
@@ -455,7 +492,7 @@ impl Dns {
 
     /// One lookup under `deadline`; a late answer of an abandoned lookup is discarded by its id. While a hung lookup
     /// is outstanding no new one starts (`dns-busy`): exactly one helper, never a replacement thread.
-    fn lookup(&mut self, host: &str, port: u16, deadline: Instant, late: &AtomicU64) -> Result<Vec<SocketAddr>, &'static str> {
+    fn lookup(&mut self, host: &str, port: u16, deadline: Instant, late: &AtomicU64, cancel: &dyn Fn() -> bool) -> Result<Vec<SocketAddr>, &'static str> {
         while let Ok(_stale) = self.rx.try_recv() {
             late.fetch_add(1, Ordering::Relaxed);
         }
@@ -470,12 +507,19 @@ impl Dns {
         }
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
+            if left.is_zero() {
+                return Err("dns-timeout");
+            }
+            if cancel() {
+                return Err("cancelled");
+            }
+            match self.rx.recv_timeout(left.min(Duration::from_millis(50))) {
                 Ok((got, r)) if got == id => return r.map_err(|_| "dns-failed"),
                 Ok(_) => {
                     late.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(_) => return Err("dns-timeout"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("dns-failed"),
             }
         }
     }
@@ -488,8 +532,9 @@ impl Dns {
 /// Per observer, memory only (A8).
 #[derive(Default)]
 struct ObsState {
-    /// The last ticket and when it arrived (dropped TICKET_KEEP_SECS after).
-    ticket: Option<(Vec<u8>, Instant)>,
+    /// The last ticket, when it arrived (dropped TICKET_KEEP_SECS after) and the record it was issued for (presented
+    /// only while that record is armed).
+    ticket: Option<(Vec<u8>, Instant, [u8; 20])>,
     /// The address that last produced a verified Challenge, and when.
     addr: Option<(SocketAddr, Instant)>,
     /// The advertised sequence whose fetch opportunity was consumed.
@@ -554,6 +599,10 @@ struct Client {
     dns: Option<Dns>,
     gate: GateOutput,
     reason: &'static str,
+    /// The source kind the queued tasks were planned under (a change drops them).
+    seen_kind: &'static str,
+    /// Why `incoming/` is not read (None: read normally), shown in status.
+    incoming_state: Option<&'static str>,
 }
 
 static NO_REVOKED: BTreeMap<[u8; 20], RevokedKey> = BTreeMap::new();
@@ -600,6 +649,8 @@ impl Client {
             dns: None,
             gate: GateOutput::default(),
             reason: "starting",
+            seen_kind: "none",
+            incoming_state: None,
         }
     }
 
@@ -619,6 +670,12 @@ impl Client {
         self.remove_marker();
     }
 
+    /// The attempt may go on: nothing gate-relevant changed (generation), consent still on in the file (read now: a
+    /// `pocol presence off` written by another process counts at once), and the configuration is still `seq`.
+    fn still(&self, gen: u64, seq: u64) -> bool {
+        self.sh.generation.load(Ordering::SeqCst) == gen && consent_now(&self.sh) && self.view().as_ref().map_or(0, |v| v.sequence) == seq
+    }
+
     fn view(&self) -> Option<Arc<View>> {
         self.sh.beacon.view()
     }
@@ -626,10 +683,11 @@ impl Client {
     fn gate_input(&mut self, force_consent: bool) -> (GateInput, Option<Arc<View>>) {
         let armed = lock(&self.sh.key).is_some();
         let role = self.sh.role.load(Ordering::SeqCst);
-        let due = self.consent_read.is_none_or(|t| t.elapsed() >= self.sh.s.tune.consent_reread);
-        let dirty = self.sh.consent_dirty.swap(false, Ordering::SeqCst);
-        if armed && role && (force_consent || due || dirty) {
-            self.consent = client::read_consent(&self.sh.s.home);
+        // The file is read at every pass while it can matter (at most 4,096 bytes), so a withdrawal written by any
+        // process counts at the next pass; the client wakes at least every `consent_reread`.
+        let _ = (force_consent, self.sh.consent_dirty.swap(false, Ordering::SeqCst));
+        if armed && role {
+            self.consent = consent_now(&self.sh);
             self.consent_read = Some(Instant::now());
         }
         if !(armed && role) {
@@ -666,31 +724,46 @@ impl Client {
             return (gi.mining_key_armed && gi.miner_role).then_some(self.sh.s.tune.consent_reread);
         }
         let seq = view.as_ref().map_or(0, |v| v.sequence);
-        if seq != self.seen_sequence {
-            self.seen_sequence = seq;
-            for o in self.obs.values_mut() {
-                o.unusable_at = None;
+        let kind = source_kind(&source);
+        if seq != self.seen_sequence || kind != self.seen_kind {
+            // Work planned under another configuration or source is dropped (its ids, windows and addresses belong
+            // to that one; mandatory item 1: windows are skipped only on the expired path).
+            self.tasks.clear();
+            self.round_failover.clear();
+            self.next_round = Some(Instant::now());
+            if seq != self.seen_sequence {
+                for o in self.obs.values_mut() {
+                    o.unusable_at = None;
+                    o.addr = None;
+                }
+                self.expired_ended = None;
+                self.backoff = Duration::ZERO;
+                // Per-observer state is kept for the configuration's observers and for rows with fetch limits only.
+                if let Some(cfg) = Self::cfg_of(&source) {
+                    self.obs.retain(|id, o| cfg.observers.iter().any(|e| &e.id == id) || o.fetched.is_some() || o.ban_until.is_some() || o.last_equal_fetch.is_some());
+                }
             }
-            self.expired_ended = None;
-            self.backoff = Duration::ZERO;
+            self.seen_sequence = seq;
+            self.seen_kind = kind;
         }
         self.drop_old_tickets();
-        self.incoming(&view);
+        self.incoming(gen);
         self.marker(&source, &view);
         let now = Instant::now();
         if self.tasks.is_empty() && self.next_round.is_none_or(|t| now >= t) {
             self.plan(&gi, &source, &view);
         }
-        if let Some(t) = self.tasks.front() {
-            if t.at <= Instant::now() {
-                let t = self.tasks.pop_front().unwrap();
-                self.attempt(t, gen, &source, &view);
-            }
+        // The task due first (tasks are queued with different times: a retry later than a failover queued after it).
+        let due = self.tasks.iter().enumerate().min_by_key(|(_, t)| t.at).filter(|(_, t)| t.at <= Instant::now()).map(|(i, _)| i);
+        if let Some(i) = due {
+            let t = self.tasks.remove(i).unwrap();
+            self.attempt(t, gen, &source, &view);
         }
+        drop((source, view));
         let (gi, view) = self.gate_input(false);
         let source = self.source_of(&view);
         self.publish(&gi, &source, &view);
-        let next = self.tasks.front().map(|t| t.at).into_iter().chain(self.next_round).min();
+        let next = self.tasks.iter().map(|t| t.at).min().into_iter().chain(self.next_round).min();
         let wait = next.map_or(self.sh.s.tune.consent_reread, |t| t.saturating_duration_since(Instant::now()));
         Some(wait.min(self.sh.s.tune.consent_reread))
     }
@@ -772,6 +845,15 @@ impl Client {
     /// One attempt at one observer, then what follows from its outcome (failover, retry, nothing).
     fn attempt(&mut self, t: Task, gen: u64, source: &Source, view: &Option<Arc<View>>) {
         let Some(cfg) = Self::cfg_of(source) else { return };
+        let expected = match source {
+            Source::Adopted(_) => Mode::CheckIn,
+            Source::Bootstrap(_) => Mode::Bootstrap,
+            Source::Expired(_) => Mode::Expired,
+            Source::None(_) => return,
+        };
+        if t.mode != expected {
+            return;
+        }
         let Some(entry) = client::entry(cfg, &t.id).cloned() else { return };
         let seq = view.as_ref().map_or(0, |v| v.sequence);
         if self.obs.get(&t.id).is_some_and(|o| o.unusable_at == Some(seq)) {
@@ -848,7 +930,7 @@ impl Client {
     fn drop_old_tickets(&mut self) {
         let keep = Duration::from_secs(client::TICKET_KEEP_SECS);
         for o in self.obs.values_mut() {
-            if o.ticket.as_ref().is_some_and(|(_, at)| at.elapsed() >= keep) {
+            if o.ticket.as_ref().is_some_and(|(_, at, _)| at.elapsed() >= keep) {
                 o.ticket = None;
             }
         }
@@ -877,7 +959,10 @@ impl Client {
                         self.dns = Dns::start(self.sh.s.tune.net.clone());
                     }
                     let Some(dns) = self.dns.as_mut() else { return Err("dns-thread") };
-                    match dns.lookup(&h, p, deadline, &self.sh.counters.dns_late_discarded) {
+                    let sh = self.sh.clone();
+                    let cancel = move || sh.stop.load(Ordering::SeqCst) || sh.generation.load(Ordering::SeqCst) != gen;
+                    match dns.lookup(&h, p, deadline, &self.sh.counters.dns_late_discarded, &cancel) {
+                        Err("cancelled") => return Err("cancelled"),
                         Ok(v) => (v.into_iter().map(|a| a.ip()).collect(), p),
                         Err(code) => {
                             self.sh.counters.dns_failed.fetch_add(1, Ordering::Relaxed);
@@ -934,8 +1019,9 @@ impl Client {
             }
         };
         let mut last = Outcome::Reacted(Reaction::Failover);
+        let seq = view.as_ref().map_or(0, |v| v.sequence);
         for a in addrs {
-            if self.sh.generation.load(Ordering::SeqCst) != gen {
+            if !self.still(gen, seq) {
                 return Outcome::Cancelled;
             }
             let Some(s) = self.dial(a) else {
@@ -944,6 +1030,11 @@ impl Client {
                 continue;
             };
             *lock(&self.sh.sock) = s.try_clone().ok();
+            // A cancellation during the connect found no socket to shut: checked again before anything is sent.
+            if !self.still(gen, seq) {
+                *lock(&self.sh.sock) = None;
+                return Outcome::Cancelled;
+            }
             let r = self.exchange(s, a, entry, mode, gen, cfg, view);
             *lock(&self.sh.sock) = None;
             match r {
@@ -967,24 +1058,59 @@ impl Client {
         s.write_all(&f).is_ok()
     }
 
-    /// One frame: a Config (up to 65,552 bytes) or any of `small` (512); Err("closed") at a clean end of stream.
-    fn recv(&self, s: &mut TcpStream, small: &[u64]) -> Result<Msg, &'static str> {
+    /// One frame by `deadline` (the whole message, however slowly it arrives): a Config (at most 65,552 bytes) only
+    /// where `expect` allows one, otherwise at most 512 bytes, refused by its length before its body is read.
+    /// Err("closed") only at an end of stream before any byte of the frame; a frame cut short is Err("io").
+    fn recv(&self, s: &mut TcpStream, expect: &[u64], deadline: Instant) -> Result<Msg, &'static str> {
         let mut len = [0u8; 4];
-        match s.read_exact(&mut len) {
+        match read_by(s, &mut len, deadline) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err("closed"),
+            Err(0) => return Err("closed"),
             Err(_) => return Err("io"),
         }
         let n = u32::from_be_bytes(len) as usize;
-        if n + 4 > wire::MAX_FRAME_CONFIG {
+        let cap = if expect.contains(&wire::MSG_CONFIG) { wire::MAX_FRAME_CONFIG } else { wire::MAX_FRAME_MESSAGE };
+        if n.saturating_add(4) > cap {
             return Err("frame");
         }
         let mut f = len.to_vec();
         f.resize(4 + n, 0);
-        s.read_exact(&mut f[4..]).map_err(|_| "io")?;
+        read_by(s, &mut f[4..], deadline).map_err(|_| "io")?;
         self.sh.counters.bytes_in.fetch_add(f.len() as u64, Ordering::Relaxed);
-        let expect: &[u64] = if n + 4 > wire::MAX_FRAME_MESSAGE { &[wire::MSG_CONFIG] } else { small };
+        let expect: &[u64] = if n + 4 > wire::MAX_FRAME_MESSAGE { &[wire::MSG_CONFIG] } else { expect };
         wire::decode(&f, expect)
+    }
+
+    fn msg_deadline(&self) -> Instant {
+        Instant::now() + self.sh.s.tune.read_timeout
+    }
+
+    /// B7 (owner decision 2026-12-05 B6): an anchor this node knows to be non-canonical is refused; one it cannot
+    /// place is counted apart, never as verified. Applied to every Challenge the miner answers.
+    fn anchor_ok(&mut self, id: &str, c: &wire::Challenge) -> bool {
+        let facts = lock(&self.sh.facts).clone();
+        match client::anchor_check(&facts.recent, &c.anchor_hash, c.anchor_time) {
+            client::Anchor::NotCanonical => {
+                self.sh.counters.challenge_refused.fetch_add(1, Ordering::Relaxed);
+                self.sh.counters.anchor_not_canonical.fetch_add(1, Ordering::Relaxed);
+                self.note(id, "anchor-not-canonical");
+                false
+            }
+            client::Anchor::Canonical => {
+                self.sh.counters.anchor_canonical.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            client::Anchor::Unknown => {
+                self.sh.counters.anchor_unknown.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+    }
+
+    /// The ticket to present to `id`: only one issued for the record armed now.
+    fn ticket_for(&self, id: &str) -> Vec<u8> {
+        let record = *lock(&self.sh.record);
+        self.obs.get(id).and_then(|o| o.ticket.as_ref()).filter(|t| Some(t.2) == record).map(|t| t.0.clone()).unwrap_or_default()
     }
 
     /// The exchange on one connection. None: the connection failed before a verified Challenge (try the next
@@ -1001,17 +1127,19 @@ impl Client {
             return Some(Outcome::Reacted(Reaction::Failover));
         }
         let ticket = match mode {
-            Mode::CheckIn => self.obs.get(&entry.id).and_then(|o| o.ticket.as_ref().map(|t| t.0.clone())).unwrap_or_default(),
+            Mode::CheckIn => self.ticket_for(&entry.id),
             _ => Vec::new(),
         };
         if !self.send(&mut s, &Msg::Hello { c_nonce, x, ticket }) {
             return None;
         }
-        let c = match self.recv(&mut s, &[wire::MSG_CHALLENGE, wire::MSG_RESULT]) {
+        let deadline = self.msg_deadline();
+        let c = match self.recv(&mut s, &[wire::MSG_CHALLENGE, wire::MSG_RESULT], deadline) {
             Ok(Msg::Challenge(c)) => *c,
-            Ok(Msg::Result { status, retry_after, .. }) => {
+            // Unauthenticated: it changes nothing for the observer; the next address is tried (VA-SPEC §8.22 item 7).
+            Ok(Msg::Result { .. }) => {
                 self.note(&entry.id, "result-before-challenge");
-                return Some(Outcome::Reacted(client::reaction(status, retry_after, false, cfg.policy.retry_cap_sec)));
+                return None;
             }
             // Silent close (a revoked observer closes without an answer), timeout or garbage.
             _ => {
@@ -1044,22 +1172,8 @@ impl Client {
                 return Some(if mode == Mode::Expired { Outcome::PathEnded } else { Outcome::Reacted(Reaction::Failover) });
             }
         };
-        // B7 (owner 2026-12-05): an anchor this node knows to be non-canonical is refused; one it cannot place is
-        // not claimed verified (counted apart).
-        let facts = lock(&self.sh.facts).clone();
-        match client::anchor_check(&facts.recent, &c.anchor_hash, c.anchor_time) {
-            client::Anchor::NotCanonical => {
-                self.sh.counters.challenge_refused.fetch_add(1, Ordering::Relaxed);
-                self.sh.counters.anchor_not_canonical.fetch_add(1, Ordering::Relaxed);
-                self.note(&entry.id, "anchor-not-canonical");
-                return Some(if mode == Mode::Expired { Outcome::PathEnded } else { Outcome::Reacted(Reaction::Failover) });
-            }
-            client::Anchor::Canonical => {
-                self.sh.counters.anchor_canonical.fetch_add(1, Ordering::Relaxed);
-            }
-            client::Anchor::Unknown => {
-                self.sh.counters.anchor_unknown.fetch_add(1, Ordering::Relaxed);
-            }
+        if !self.anchor_ok(&entry.id, &c) {
+            return Some(if mode == Mode::Expired { Outcome::PathEnded } else { Outcome::Reacted(Reaction::Failover) });
         }
         {
             let o = self.obs.entry(entry.id.clone()).or_default();
@@ -1073,6 +1187,7 @@ impl Client {
         let newer = c.config_sequence > stored && o.fetched != Some(c.config_sequence) && !banned;
         let equal_due = c.config_sequence == stored
             && mode == Mode::CheckIn
+            && !banned
             && client::equal_due(o.last_equal_fetch, wall, cfg.policy.config_fetch_sec);
         match mode {
             Mode::Bootstrap | Mode::Expired => {
@@ -1081,10 +1196,10 @@ impl Client {
                     self.note(&entry.id, "nothing-newer");
                     return Some(Outcome::Reacted(Reaction::Failover));
                 }
-                Some(self.fetch(s, entry, c.config_sequence, stored, view, mode))
+                Some(self.fetch(s, entry, c.config_sequence, stored, view, mode, gen))
             }
             Mode::CheckIn if newer || (standby && equal_due) => {
-                let out = self.fetch(s, entry, c.config_sequence, stored, view, mode);
+                let out = self.fetch(s, entry, c.config_sequence, stored, view, mode, gen);
                 if matches!(out, Outcome::Adopted) {
                     return Some(Outcome::Adopted);
                 }
@@ -1100,22 +1215,34 @@ impl Client {
                 Some(Outcome::Reacted(Reaction::Failover))
             }
             Mode::CheckIn if equal_due => {
-                let out = self.fetch(s, entry, c.config_sequence, stored, view, mode);
+                let out = self.fetch(s, entry, c.config_sequence, stored, view, mode, gen);
                 if matches!(out, Outcome::Adopted) {
                     return Some(out);
                 }
                 self.reconnect_checkin(entry, gen, cfg)
             }
-            Mode::CheckIn => Some(self.presence(s, entry, &c, digest, gen, cfg)),
+            Mode::CheckIn => Some(self.presence(s, entry, digest, gen, cfg)),
         }
     }
 
     /// After a fetch on a check-in round: one new connection for the Presence.
     fn reconnect_checkin(&mut self, entry: &Observer, gen: u64, cfg: &Config) -> Option<Outcome> {
-        let addrs = self.addresses(entry, gen).ok()?;
+        let addrs = match self.addresses(entry, gen) {
+            Ok(a) => a,
+            Err("cancelled") => return Some(Outcome::Cancelled),
+            Err(_) => return Some(Outcome::Reacted(Reaction::Failover)),
+        };
+        let seq = cfg.sequence;
         for a in addrs {
+            if !self.still(gen, seq) {
+                return Some(Outcome::Cancelled);
+            }
             let Some(mut s) = self.dial(a) else { continue };
             *lock(&self.sh.sock) = s.try_clone().ok();
+            if !self.still(gen, seq) {
+                *lock(&self.sh.sock) = None;
+                return Some(Outcome::Cancelled);
+            }
             let r = (|| {
                 let dialled = match &self.sh.s.tune.net {
                     Some(n) => n.dial(a).unwrap_or(a),
@@ -1124,13 +1251,14 @@ impl Client {
                 let x = wire::x_bytes(&dialled);
                 let mut c_nonce = [0u8; 32];
                 getrandom::getrandom(&mut c_nonce).ok()?;
-                let ticket = self.obs.get(&entry.id).and_then(|o| o.ticket.as_ref().map(|t| t.0.clone())).unwrap_or_default();
+                let ticket = self.ticket_for(&entry.id);
                 if !self.send(&mut s, &Msg::Hello { c_nonce, x, ticket }) {
                     return None;
                 }
-                let c = match self.recv(&mut s, &[wire::MSG_CHALLENGE, wire::MSG_RESULT]) {
+                let deadline = self.msg_deadline();
+                let c = match self.recv(&mut s, &[wire::MSG_CHALLENGE, wire::MSG_RESULT], deadline) {
                     Ok(Msg::Challenge(c)) => *c,
-                    Ok(Msg::Result { status, retry_after, .. }) => return Some(Outcome::Reacted(client::reaction(status, retry_after, false, cfg.policy.retry_cap_sec))),
+                    // Unauthenticated: the next address.
                     _ => return None,
                 };
                 let view = self.view();
@@ -1148,7 +1276,8 @@ impl Client {
                     skip_window: false,
                 };
                 match wire::miner_check_challenge(&c, &ctx) {
-                    Ok(d) => Some(self.presence(s.try_clone().ok()?, entry, &c, d, gen, cfg)),
+                    Ok(_) if !self.anchor_ok(&entry.id, &c) => Some(Outcome::Reacted(Reaction::Failover)),
+                    Ok(d) => Some(self.presence(s.try_clone().ok()?, entry, d, gen, cfg)),
                     Err(code) => {
                         self.sh.counters.challenge_refused.fetch_add(1, Ordering::Relaxed);
                         self.note(&entry.id, code);
@@ -1165,7 +1294,7 @@ impl Client {
     }
 
     /// The Presence: the gate is checked again immediately before signing (B11); then sign, send, read the Result.
-    fn presence(&mut self, mut s: TcpStream, entry: &Observer, c: &Challenge, digest: [u8; 32], gen: u64, cfg: &Config) -> Outcome {
+    fn presence(&mut self, mut s: TcpStream, entry: &Observer, digest: [u8; 32], gen: u64, cfg: &Config) -> Outcome {
         let (gi, view) = self.gate_input(true);
         let unchanged = self.sh.generation.load(Ordering::SeqCst) == gen;
         // The configuration this round was planned under is still the adopted one (the observer's own sequence may
@@ -1186,7 +1315,8 @@ impl Client {
         if !self.send(&mut s, &Msg::Presence { record, sig }) {
             return Outcome::Reacted(Reaction::Failover);
         }
-        match self.recv(&mut s, &[wire::MSG_RESULT]) {
+        let deadline = self.msg_deadline();
+        match self.recv(&mut s, &[wire::MSG_RESULT], deadline) {
             Ok(Msg::Result { status, retry_after, ticket }) => {
                 if self.sh.generation.load(Ordering::SeqCst) != gen {
                     return Outcome::Cancelled;
@@ -1194,7 +1324,7 @@ impl Client {
                 let o = self.obs.entry(entry.id.clone()).or_default();
                 // A Result without a ticket keeps the stored one (owner decision 2026-12-05 B6, mandatory item 3).
                 if !ticket.is_empty() && ticket.len() <= wire::TICKET_MAX {
-                    o.ticket = Some((ticket, Instant::now()));
+                    o.ticket = Some((ticket, Instant::now(), record));
                 }
                 o.last_code = match status {
                     0 => "accepted",
@@ -1223,25 +1353,27 @@ impl Client {
     /// configuration was judged, or the observer closed cleanly with nothing newer (B3); Result 1 and transport
     /// failures consume nothing (mandatory item 2). Only an adoption counts as a successful round (A2), reported after
     /// the notices were applied.
-    fn fetch(&mut self, mut s: TcpStream, entry: &Observer, advertised: u64, stored: u64, view: &Option<Arc<View>>, mode: Mode) -> Outcome {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch(&mut self, mut s: TcpStream, entry: &Observer, advertised: u64, stored: u64, view: &Option<Arc<View>>, mode: Mode, gen: u64) -> Outcome {
         self.sh.counters.fetches.fetch_add(1, Ordering::Relaxed);
         let from = view.as_ref().map(|v| v.roots.hash()).unwrap_or([0; 32]);
         if !self.send(&mut s, &Msg::GetConfig { from_root_set_hash: from, have_sequence: stored }) {
             return Outcome::Reacted(Reaction::Failover);
         }
         let by = Instant::now() + self.sh.s.tune.fetch_timeout;
-        let _ = s.set_read_timeout(Some(self.sh.s.tune.fetch_timeout));
-        let (mut adopted, mut refused_doc, mut judged, mut frames) = (false, false, false, 0usize);
+        let (mut adopted, mut refused_doc, mut judged, mut frames, mut notices_ok) = (false, false, false, 0usize, true);
+        let sh = self.sh.clone();
+        let cancel = move || sh.stop.load(Ordering::SeqCst) || sh.generation.load(Ordering::SeqCst) != gen;
         let clean = loop {
-            if Instant::now() >= by || frames >= FETCH_FRAMES_MAX {
+            if Instant::now() >= by || frames >= FETCH_FRAMES_MAX || cancel() {
                 break false;
             }
-            match self.recv(&mut s, &[wire::MSG_CONFIG, wire::MSG_RESULT]) {
+            match self.recv(&mut s, &[wire::MSG_CONFIG, wire::MSG_RESULT], by) {
                 Ok(Msg::Config { kind, document }) => {
                     frames += 1;
                     if kind == 1 && frames == 1 {
                         judged = true;
-                        match self.sh.beacon.submit(document, SubmitKind::Config(Channel::CheckIn)) {
+                        match self.sh.beacon.submit(document, SubmitKind::Config(Channel::CheckIn), &cancel) {
                             Submitted::Adopted(_) => {
                                 adopted = true;
                                 self.sh.counters.adopted.fetch_add(1, Ordering::Relaxed);
@@ -1253,15 +1385,22 @@ impl Client {
                             _ => judged = false,
                         }
                     } else if kind == 2 {
-                        if matches!(self.sh.beacon.submit(document, SubmitKind::Notice), Submitted::Revoked { fresh: true }) {
-                            self.sh.counters.notices.fetch_add(1, Ordering::Relaxed);
+                        match self.sh.beacon.submit(document, SubmitKind::Notice, &cancel) {
+                            Submitted::Revoked { fresh: true } => {
+                                self.sh.counters.notices.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // Not applied (no answer, a local failure): the hold must not end on this round.
+                            Submitted::Unanswered => notices_ok = false,
+                            Submitted::Refused(code) if client::local_refusal(code) => notices_ok = false,
+                            _ => {}
                         }
                     } else {
                         break false;
                     }
                 }
-                Ok(Msg::Result { status: 1, retry_after, .. }) => {
-                    // Busy (fetch slots full): not consumed; retried after its wait.
+                // Busy (fetch slots full) instead of any frame: not consumed, retried after its wait. After frames, a
+                // Result ends the fetch like any other stray message (the frames' verdicts stand).
+                Ok(Msg::Result { status: 1, retry_after, .. }) if frames == 0 => {
                     self.note(&entry.id, "fetch-busy");
                     return Outcome::Reacted(Reaction::RetrySame(retry_after.clamp(5, wire::RETRY_CAP)));
                 }
@@ -1295,8 +1434,11 @@ impl Client {
         if adopted {
             o.last_code = "config-adopted";
             o.last_ok = Some(now_s());
-            // Notices first (above), then the hold may end (A2).
-            self.sh.beacon.round_succeeded();
+            // A2: the round succeeded only when the fetch ended cleanly, every notice served with it was applied, and
+            // nothing changed meanwhile; only then may the hold end. The adoption itself stands either way.
+            if clean && notices_ok && !cancel() {
+                self.sh.beacon.round_succeeded();
+            }
             return Outcome::Adopted;
         }
         o.last_code = if clean { "nothing-newer" } else { "fetch-incomplete" };
@@ -1304,12 +1446,16 @@ impl Client {
     }
 
     fn save_limits(&self) {
-        let rows: Vec<(String, Limits)> = self
+        let view = self.view();
+        let current = |id: &str| view.as_ref().and_then(|v| v.adopted.as_ref()).is_some_and(|c| c.observers.iter().any(|e| e.id == id));
+        let mut rows: Vec<(String, Limits)> = self
             .obs
             .iter()
             .filter(|(_, o)| o.fetched.is_some() || o.ban_until.is_some() || o.last_equal_fetch.is_some())
             .map(|(id, o)| (id.clone(), Limits { fetched: o.fetched, ban_until: o.ban_until, equal_at: o.last_equal_fetch }))
             .collect();
+        // The current configuration's observers first, then the most recent rows (bounded at LIMITS_ROWS).
+        rows.sort_by_key(|(id, l)| (!current(id), std::cmp::Reverse(l.ban_until.max(l.equal_at))));
         let _ = write_limits(&self.sh.s.home, &rows);
     }
 
@@ -1317,16 +1463,18 @@ impl Client {
     // HTTPS: the incoming files (A7) and the fetch-wanted marker (A6, A8).
     // -----------------------------------------------------------------------------------------------------------
 
-    fn incoming(&mut self, _view: &Option<Arc<View>>) {
-        let home = &self.sh.s.home;
+    fn incoming(&mut self, gen: u64) {
+        let home = self.sh.s.home.clone();
         let dir = home.join(INCOMING_DIR);
-        if !dir.exists() && private_dir(&dir).is_err() {
+        if std::fs::symlink_metadata(&dir).is_err() && private_dir(&dir).is_err() {
+            self.incoming_state = Some("cannot-create");
             return;
         }
         if check_private_dir(&dir).is_err() {
-            *lock(&self.sh.status) = json!({"state":"running","incoming":"not-private"});
+            self.incoming_state = Some("not-private");
             return;
         }
+        self.incoming_state = None;
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
         let mut names: Vec<(u64, PathBuf)> = Vec::new();
         for e in rd.take(INCOMING_SCAN_MAX).flatten() {
@@ -1336,25 +1484,40 @@ impl Client {
             }
         }
         names.sort();
-        let mut any = false;
+        let mut verified = false;
+        let sh = self.sh.clone();
+        let cancel = move || sh.stop.load(Ordering::SeqCst) || sh.generation.load(Ordering::SeqCst) != gen;
         for (_, p) in names.into_iter().take(INCOMING_PER_PASS) {
-            let raw = client::read_small(&p, super::json::MAX_DOCUMENT);
-            if let Some(raw) = raw {
-                any = true;
+            if cancel() {
+                return;
+            }
+            let verdict = client::read_small(&p, super::json::MAX_DOCUMENT).map(|raw| {
                 self.sh.counters.incoming_processed.fetch_add(1, Ordering::Relaxed);
-                if let Submitted::Adopted(_) = self.sh.beacon.submit(raw, SubmitKind::Config(Channel::Https)) {
+                self.sh.beacon.submit(raw, SubmitKind::Config(Channel::Https), &cancel)
+            });
+            match verdict {
+                // No verdict (no answer, a local failure): the file stays for a later pass.
+                Some(Submitted::Unanswered) => continue,
+                Some(Submitted::Refused(code)) if client::local_refusal(code) => continue,
+                Some(Submitted::Adopted(_)) => {
                     self.sh.counters.incoming_adopted.fetch_add(1, Ordering::Relaxed);
                     self.sh.counters.adopted.fetch_add(1, Ordering::Relaxed);
                     self.sh.beacon.round_succeeded();
+                    verified = true;
                 }
+                // A verified document that is simply not newer is a successful refresh too.
+                Some(Submitted::Refused("sequence-old")) => verified = true,
+                _ => {}
             }
             // Only the matching name is removed (a symlink is unlinked, never followed); a directory stays.
             if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_dir()) {
                 let _ = std::fs::remove_file(&p);
             }
         }
-        if any {
-            let _ = write_refresh(home, now_s());
+        // The refresh is recorded only after a verified document (A7): garbage, a captive portal's page or a
+        // tampered file never postpones the next download.
+        if verified {
+            let _ = write_refresh(&home, now_s());
         }
     }
 
@@ -1384,10 +1547,7 @@ impl Client {
     }
 
     fn remove_marker(&self) {
-        let p = self.sh.s.home.join(MARKER_FILE);
-        if std::fs::symlink_metadata(&p).is_ok() {
-            let _ = std::fs::remove_file(&p);
-        }
+        remove_marker_in(&self.sh.s.home);
     }
 
     fn publish(&self, gi: &GateInput, source: &Source, view: &Option<Arc<View>>) {
@@ -1399,7 +1559,50 @@ impl Client {
         let mut st = live_json(&self.sh, gi, source, view);
         st["reason"] = json!(if client::gate(gi).activity { self.reason } else { idle_reason(gi) });
         st["observers"] = Value::Object(observers);
+        if let Some(why) = self.incoming_state {
+            st["incoming"] = json!(why);
+        }
         *lock(&self.sh.status) = st;
+    }
+}
+
+/// Reads `data` fully by `deadline`; Err(bytes read) on an end of stream, a timeout or an error.
+fn read_by(s: &mut TcpStream, data: &mut [u8], deadline: Instant) -> Result<(), usize> {
+    let mut got = 0;
+    while got < data.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(got.max(1));
+        }
+        let _ = s.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        match s.read(&mut data[got..]) {
+            Ok(0) => return Err(got),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(got.max(1)),
+        }
+    }
+    Ok(())
+}
+
+/// Consent as it stands: the file says on for the current disclosure and it was not withdrawn in this run.
+fn consent_now(sh: &Shared) -> bool {
+    !sh.withdrawn.load(Ordering::SeqCst) && client::read_consent(&sh.s.home)
+}
+
+fn source_kind(s: &Source) -> &'static str {
+    match s {
+        Source::Adopted(_) => "adopted",
+        Source::Expired(_) => "expired",
+        Source::Bootstrap(_) => "bootstrap",
+        Source::None(_) => "none",
+    }
+}
+
+fn remove_marker_in(home: &Path) {
+    let p = home.join(MARKER_FILE);
+    if std::fs::symlink_metadata(&p).is_ok() {
+        let _ = std::fs::remove_file(&p);
     }
 }
 
@@ -1555,7 +1758,8 @@ pub fn read_refresh(home: &Path, now: u64) -> Option<u64> {
     let raw = client::read_small(&home.join(REFRESH_FILE), 256)?;
     let v = super::json::parse(&raw).ok()?;
     let (last, next) = (v.get("last")?.int()?, v.get("next")?.int()?);
-    if v.get("version")?.int()? != 1 || last > now + 600 || next < last {
+    // `next` is never more than one day plus its 10% jitter after `last` (what write_refresh writes).
+    if v.get("version")?.int()? != 1 || last > now + 600 || next < last || next > last + 86_400 + 8_640 {
         return None;
     }
     Some(next)

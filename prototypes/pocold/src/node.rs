@@ -1425,6 +1425,7 @@ impl Node{
     }
     /// B6: the presence client, when it runs (the wallet's set_presence and role switch reach it through these).
     pub fn presence_consent_changed(&self){if let Some(p)=&self.presence{p.consent_changed();}}
+    pub fn presence_withdraw(&self){if let Some(p)=&self.presence{p.withdraw();}}
     pub fn set_presence_role(&self,miner:bool){if let Some(p)=&self.presence{p.set_role(miner);}}
     pub fn presence_status(&self)->Option<serde_json::Value>{self.presence.as_ref().map(|p|p.status())}
     /// Runs up to LIGHT_TURN waiting light requests, never nested inside a light request. A

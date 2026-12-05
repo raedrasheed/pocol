@@ -586,6 +586,10 @@ struct Script {
     replay: Option<wire::Challenge>,
     /// Sign with a different key than `key` claims (a forgery).
     forge: Option<Arc<Key>>,
+    /// Before any Challenge: declare a long frame and send it one byte every 400 ms (a slow-drip stall).
+    drip: bool,
+    /// The anchor of Challenges after a configuration fetch was served (the reconnect for the Presence).
+    second_anchor: Option<([u8; 32], u64)>,
 }
 
 #[derive(Default)]
@@ -674,6 +678,20 @@ fn serve(s: &mut TcpStream, sc: &Script, seen: &Mutex<Seen>) {
     if let Some((status, retry_after)) = sc.early {
         return send(s, &Msg::Result { status, retry_after, ticket: vec![] });
     }
+    if sc.drip {
+        let _ = s.write_all(&[0, 0, 0x01, 0xf0]);
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(400));
+            if s.write_all(&[2]).is_err() {
+                return;
+            }
+        }
+        return;
+    }
+    let anchor = match sc.second_anchor {
+        Some(a) if seen.lock().unwrap().getconfigs > 0 => a,
+        _ => sc.anchor,
+    };
     let c = match &sc.replay {
         Some(c) => c.clone(),
         None => {
@@ -685,9 +703,9 @@ fn serve(s: &mut TcpStream, sc: &Script, seen: &Mutex<Seen>) {
                 observer_id: sc.id.clone(),
                 key: sc.key.address().0 .0,
                 config_sequence: sc.seq,
-                anchor_hash: sc.anchor.0,
-                anchor_time: sc.anchor.1,
-                not_after: sc.anchor.1 + 230,
+                anchor_hash: anchor.0,
+                anchor_time: anchor.1,
+                not_after: anchor.1 + 230,
                 c_nonce,
                 x,
                 s_nonce,
@@ -747,6 +765,8 @@ impl World {
             silent: false,
             replay: None,
             forge: None,
+            drip: false,
+            second_anchor: None,
         });
         self.net.name(host, &[ip]);
         self.net.route(ip, f.port);
@@ -1516,7 +1536,7 @@ fn a13_counts_the_client_only_when_it_can_run() {
     assert_eq!(pt(&on), 2);
     assert_eq!(presence_memory(&on), checkin::memory_bound());
     eprintln!("B6-A13 threads 2, stacks {} B, memory bound {} B", 2 * checkin::STACK, checkin::memory_bound());
-    assert!(checkin::memory_bound() < 4 << 20, "the client stays small on low-resource devices");
+    assert!(checkin::memory_bound() < 8 << 20, "the client stays small on low-resource devices");
 }
 
 /// Measurements: the client's threads (two, named), its CPU while idle between check-ins and while the gate is
@@ -1588,3 +1608,116 @@ fn measurements() {
     assert!(cpu_ticks("presence") - before <= 1);
     drop(guard);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fixes from the independent review.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// An unauthenticated Result before any Challenge (status 5, 4, 2, even 0) changes nothing for the observer: it is
+/// not marked unusable, its address is kept, no success is counted, and the next round dials it again.
+#[test]
+fn unauthenticated_results_change_nothing() {
+    let mut w = world("unauth", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    for status in [5, 4, 2, 0] {
+        f.edit(|s| s.early = Some((status, 0)));
+        let (h, ok) = (f.seen(|s| s.hellos), counter(&w.status(), "checkinsOk"));
+        w.wait("dialled again and again", 20, |_| f.seen(|s| s.hellos) >= h + 3);
+        assert_eq!(counter(&w.status(), "checkinsOk"), ok, "status {status} before a Challenge is no success");
+        f.edit(|s| s.early = None);
+        w.wait("back", 20, |s| counter(s, "checkinsOk") > ok);
+    }
+}
+
+/// A peer that declares a long frame before any Challenge is refused by the length at once (512 bytes at most
+/// there), and a slow drip never holds the client longer than the message deadline.
+#[test]
+fn slow_and_oversized_frames_are_cut_off() {
+    let mut w = world("drip", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    f.edit(|s| s.drip = true);
+    let h = f.seen(|s| s.hellos);
+    let t = Instant::now();
+    w.wait("next attempts", 20, |_| f.seen(|s| s.hellos) >= h + 2);
+    let per = t.elapsed();
+    eprintln!("B6-DRIP two dripping attempts took {} ms", per.as_millis());
+    assert!(per < Duration::from_secs(10), "each attempt ends by its deadline: {per:?}");
+}
+
+/// A withdrawal written by another process (`pocol presence off` writes the file only) stops the running client
+/// before its next connection, with no signal; Link::withdraw stops it even while the file still says on.
+#[test]
+fn withdrawals_count_without_a_signal_and_survive_a_failed_write() {
+    let mut w = world("withdraw", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-ins", 20, |s| counter(s, "checkinsOk") >= 2);
+    client::write_consent(&w.dirs.miner(), false, client::DISCLOSURE_VERSION).unwrap();
+    w.run_for(Duration::from_millis(500));
+    let h = f.seen(|s| s.hellos);
+    w.run_for(Duration::from_secs(2));
+    assert_eq!(f.seen(|s| s.hellos), h, "no connection after the file said off");
+    assert_eq!(w.status()["state"], "idle");
+    // On again, then withdrawn in memory while the file (as after a failed write) still says on.
+    w.consent(true);
+    let ok = counter(&w.status(), "checkinsOk");
+    w.wait("back", 20, |s| counter(s, "checkinsOk") > ok);
+    w.p().withdraw();
+    w.run_for(Duration::from_millis(300));
+    let h = f.seen(|s| s.hellos);
+    w.run_for(Duration::from_secs(2));
+    assert_eq!(f.seen(|s| s.hellos), h, "withdrawn for this run");
+    assert!(client::read_consent(&w.dirs.miner()));
+    assert_eq!(w.status()["state"], "idle");
+    // A consent saved again lifts it.
+    w.consent(true);
+    let ok = counter(&w.status(), "checkinsOk");
+    w.wait("on again", 20, |s| counter(s, "checkinsOk") > ok);
+}
+
+/// B7 on the reconnect: after a fetch, the Challenge of the new connection is checked against the canonical window
+/// too; a non-canonical anchor there gets no Presence.
+#[test]
+fn the_anchor_rule_applies_to_the_reconnect_check_in() {
+    let mut w = world("reconnect", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    // Advertise 13 with nothing served (clean close), and a non-canonical anchor after that fetch.
+    let head = w.br.head();
+    f.edit(|s| {
+        s.seq = 13;
+        s.config = None;
+        s.second_anchor = Some(([0xcd; 32], head.1));
+    });
+    let p = f.seen(|s| s.presences);
+    w.wait("refused on the reconnect", 20, |s| counter(s, "anchorNotCanonical") >= 1);
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(f.seen(|s| s.presences), p, "no Presence over a non-canonical anchor");
+}
+
+/// Only a verified document records an HTTPS refresh: garbage in `incoming/` is removed and records nothing.
+#[test]
+fn garbage_in_incoming_records_no_refresh() {
+    let mut w = world("garbage", |d| d.config(12), None, |_| {});
+    w.adopt_via_bootstrap_fallback();
+    let inc = w.dirs.miner().join(checkin::INCOMING_DIR);
+    w.wait("incoming", 10, |_| inc.is_dir());
+    let _ = std::fs::remove_file(w.dirs.miner().join(checkin::REFRESH_FILE));
+    std::fs::write(inc.join("observers.7.json"), b"<html>captive portal</html>").unwrap();
+    let by = Instant::now() + Duration::from_secs(10);
+    while inc.join("observers.7.json").exists() {
+        w.n.handle_queued();
+        assert!(Instant::now() < by);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(checkin::read_refresh(&w.dirs.miner(), now()).is_none(), "no refresh recorded");
+    // A refresh file dated within range but far ahead in `next` is not trusted.
+    std::fs::write(w.dirs.miner().join(checkin::REFRESH_FILE), format!("{{\"version\":1,\"last\":{},\"next\":{}}}", now(), now() + 400 * DAY)).unwrap();
+    assert!(checkin::read_refresh(&w.dirs.miner(), now()).is_none());
+}
+

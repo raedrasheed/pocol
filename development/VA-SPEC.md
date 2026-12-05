@@ -1840,8 +1840,10 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    as for B3's own documents (rotation, revocation, anti-rollback and recovery rules unchanged). The client calls
    `round_succeeded` only when the worker answered `Adopted` for a configuration fetched over a check-in connection
    whose Challenge passed every check, or for a file picked up from `incoming/`, and only after the notices served
-   with that fetch were applied. A Result 0, a clean close, an equal sequence, a busy answer, a failure, a timeout, a
-   refusal or an unauthenticated answer never ends it. No protocol extension was needed; the remaining limitation is
+   with that fetch were applied: the fetch must end with the observer's clean close, every notice must have been
+   answered and applied by the worker, and nothing gate-relevant may have changed meanwhile (an adoption over a fetch
+   that timed out, was cancelled or lost a notice stands, but does not end the hold). A Result 0, a clean close, an
+   equal sequence, a busy answer, a failure, a timeout, a refusal or an unauthenticated answer never ends it. No protocol extension was needed; the remaining limitation is
    item 16.
 5. **Challenges (B1, B7, B8; mandatory items 1 and 4).** Every Challenge is checked as §8.11 says
    (`miner_check_challenge`) with `accept_standby` (the standby key, for a configuration fetch only) and `skip_window`
@@ -1859,47 +1861,61 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    (`client::dial_list`, at most 4 addresses); the filter is applied again to every address dialled. Names go to the one
    resolver helper with one lookup outstanding under a 10 s deadline per round; while a hung lookup is outstanding,
    later ones fail at once (`dns-busy`): no second resolver thread is ever started. Answers of abandoned lookups are
-   discarded by request id (`dnsLateDiscarded`), and a gate, key or configuration change between a lookup and its use
-   discards its result. Connect 5 s; Challenge and Result 3 s; a whole fetch 15 s.
+   discarded by request id (`dnsLateDiscarded`), and a gate, key, consent or configuration change between a lookup and
+   its use discards its result (checked again before and right after every dial; a new configuration also clears the
+   cached addresses). Connect 5 s; Challenge and Result 3 s each, as deadlines for the whole message however slowly it
+   arrives; a whole fetch 15 s. A frame's length is checked before its body is read: at most 512 bytes, or 65,552
+   where a Config frame is allowed (after GetConfig only).
 7. **Schedule, Results and tickets (B4–B6; mandatory items 2–4).** The first check-in 0–2 min after the gate opens,
    then every `intervalSec ± jitterSec`, to the record's sticky observers (§8.8); failover to the next observer after
    30–90 s. Results: 1 after a verified Challenge waits its `retryAfter` (capped at `retryCapSec`, at most two retries
-   of that observer per round); a Result before any Challenge is unauthenticated, so its `retryAfter` is ignored and the
-   client fails over; 2 waits for the next interval; 3 fails over; 4 forgets the cached address, then fails over; 5
+   of that observer per round); a Result before any Challenge is unauthenticated, so it changes nothing for the
+   observer (no success, no unusable mark, no address change) and the next address is tried, then the next observer;
+   after a verified Challenge, 2 waits for the next interval; 3 fails over; 4 forgets the cached address, then fails over; 5
    makes the observer unusable until the configuration changes. A fetch's opportunity (per observer and advertised
    sequence) is consumed only when a complete configuration frame was judged by the worker or the observer closed
    cleanly without one; Result 1 (busy) and transport failures never consume it (mandatory item 2). A fetched
    document the worker refuses for itself (not for a local failure, and not as merely not newer: `sequence-old`) bans
    that observer's fetches for 24 hours. Tickets: one per observer, memory only, dropped 7,200 s after receipt (the
    observer's lifetime; its 5-minute issuance gap and bounded reuse are the observer's, mandatory item 4), kept when a
-   Result carries none (mandatory item 3), presented only to the observer that issued it.
+   Result carries none (mandatory item 3), presented only to the observer that issued it and only while the record it
+   was issued for is the armed one. A Result 1 after a configuration frame is not a busy answer (the frames' verdicts
+   stand). The equal-sequence notice fetch honours the 24-hour ban too. Tasks run in the order they are due; work
+   planned under another configuration or source kind is dropped (so `skip_window` is never used outside the
+   expired path).
 8. **Consent and disclosure (A9, B10).** `presence.json` as §8.13, written atomically (private temporary file, sync,
    rename, directory sync). `client::DISCLOSURE_VERSION` = 1 and `client::DISCLOSURE_EN` (revision 5 §5.3 with the
    points A9 lists: optional; the observer sees the connection's IP only to determine its country; no raw IP in any
    PoCol presence record; refusing or withdrawing changes nothing for mining, rewards, balances or the wallet). The
    wallet's `set_presence {consent, disclosure_version}` accepts consent only for the current version (a withdrawal
    always); `pocol presence on|off|status [--home DIR]` prints the disclosure and turns sharing on only after a typed
-   `yes`. Nothing is preselected. There is no `pocol presence import` or `inspect` (B10). A change of the file wakes
-   the client, which reads it again at once; it is also read again at least once a minute and immediately before every
-   Presence.
+   `yes`. Nothing is preselected. There is no `pocol presence import` or `inspect` (B10). The client reads the file
+   at every pass (at least once a minute), before and after every dial and immediately before every Presence, so a
+   withdrawal written by any process stops it before its next connection; `set_presence` also wakes it at once. A
+   withdrawal always takes effect: when the file cannot be rewritten it is removed (a missing file is off), and the
+   running client stays off for the rest of the run whatever the file says, until consent is given and saved again.
 9. **Status (A6).** `pocol_status.presence` and the wallet's `presence` field: the gate with each input, the
    configuration source, sequence, expiry and the hold, the sticky and failover ids, per observer the last success,
    failure and code and whether a ticket is held, the counters (rounds, attempts, check-ins, fetches, adoptions,
    refusals, notices, failovers, Challenge refusals, anchors canonical, unknown and refused, connect and DNS failures,
    late answers discarded, cancellations, incoming files, bytes in and out), the last outcome and the hook's cost. No
-   address, key or ticket. The gate part is computed when status is read, so it is current even while the client waits.
+   address, key or ticket. The gate part is computed when status is read, so it is current even while the client
+   waits; `incoming` names why `incoming/` is not read (`not-private`, `cannot-create`); a client thread that failed
+   stays reported as `failed` (it then leaves no connection, key copy or marker behind).
 10. **HTTPS pickup (A7).** The platform downloads (C1–C3); the engine reads `incoming/observers.<n>.json` (n decimal,
     1 to 8 digits, no leading zero) from `incoming/` in the engine home, which it creates private (mode 0700; on
     Windows a protected DACL granting only the current user, inherited by its files) and refuses to read when it is not
     (Unix: owner and mode as `admin::check_private`; Windows: every allowing entry names the current user, the DACL
     protected). Files are opened without following symlinks and without blocking on FIFOs, must be regular and at most
     65,536 bytes; at most 256 entries are scanned and 8 files processed per pass, in index order; each processed name
-    is removed (a symlink is unlinked, never followed; other names and directories stay). Only the beacon worker adopts
-    (channel HTTPS); an adoption ends the hold (item 4) and records the refresh. Only while the gate holds. HTTPS notice
-    downloads are out of scope.
+    is removed once the worker judged it (a symlink is unlinked, never followed; other names and directories stay; a
+    file the worker did not answer, or refused for a local failure, stays for a later pass). Only the beacon worker
+    adopts (channel HTTPS); an adoption ends the hold (item 4). The refresh is recorded only after a verified document
+    (adopted, or verified but not newer): garbage, a portal page or a tampered file never postpones the next download.
+    Only while the gate holds. HTTPS notice downloads are out of scope.
 11. **The marker and restart state (A6, A8).** `presence-fetch-wanted` (the configuration URLs) exists only while the
-    gate holds and an HTTPS refresh is due: the last pickup missing, invalid, future-dated (more than 10 minutes ahead)
-    or older than its next time (one day plus up to 10% jitter), the expired path ended, or the bootstrap source in
+    gate holds and an HTTPS refresh is due: the last pickup missing, invalid, future-dated (more than 10 minutes ahead,
+    or a next time more than a day and its jitter after it) or older than its next time (one day plus up to 10% jitter), the expired path ended, or the bootstrap source in
     use; it is removed as soon as the gate closes. C1–C3 must check the gate again before downloading. Kept across a
     restart: `presence.json`, the B3 state, `presence-refresh.json` (`{"version":1,"last":t,"next":t'}`) and, so that a
     restart is no way around the fetch limits (A8, documented in the decision record), `presence-limits.json`: per
@@ -1919,10 +1935,12 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     hook over a 200-block synchronization: mean 11 µs, at most 63–67 µs per head; a reorganization replaced the
     window. With the gate closed by consent the client used no measurable CPU over 3 s; with the key disarmed it waits
     without wake-ups. One check-in with a configuration fetch and its notice fetch: about 0.6 KB out and 2.8 KB in.
-14. **A13.** `resources::presence_threads` (2) and `presence_memory` (`checkin::memory_bound`, 1,564,753 bytes: three
-    Config frames and a parse of one, an incoming file, the consent, marker, refresh and limits files, three
-    configurations, the observer table at 64 observers, the head facts three times, a resolver answer, the status
+14. **A13.** `resources::presence_threads` (2) and `presence_memory` (`checkin::memory_bound`, 4,825,169 bytes: three
+    Config frames and a parse of one, an incoming file, the consent, marker, refresh and limits files, four parsed
+    configurations, three beacon views the client may keep alive at their bound (`VIEW_BYTES`, the revoked set at its
+    maximum included), the observer table at 64 observers, the head facts three times, a resolver answer, the status
     twice), counted only with `Limits::presence` and `Limits::beacon`; plus the two stacks (2 MiB) with thread heap.
+    About 7 MiB in all with the stacks, and nothing at all when presence is not configured (every build today).
 15. **Windows.** The incoming directory's DACL (`presence::winacl`) uses `windows-sys` features already enabled
     (no dependency change). It is compile-checked for `x86_64-pc-windows-gnu` here and exercised by the Windows CI
     job only when the client runs there (no release runs it yet).

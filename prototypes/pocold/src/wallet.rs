@@ -625,8 +625,9 @@ impl<'a> Wallet<'a>{
         // Stage 4 PR B6: the location-sharing choice and the client's state (no address, ticket or key in it).
         {
             use crate::node::presence::client::{read_consent,DISCLOSURE_VERSION};
+            let client=n.presence_status();
             status["presence"]=json!({"consent":read_consent(&self.home.path),"disclosureVersion":DISCLOSURE_VERSION,
-                "available":n.presence_status().is_some(),"client":n.presence_status()});
+                "available":client.is_some(),"client":client});
         }
         crate::network_display::annotate(status)
     }
@@ -663,12 +664,18 @@ impl<'a> Wallet<'a>{
                 let mut v=self.status(n);v["type"]=json!("mode");Ok(v)
             },
             Command::SetPresence{consent,disclosure_version}=>{
-                use crate::node::presence::client::{write_consent,DISCLOSURE_VERSION};
-                // Withdrawing is always accepted (and recorded under the current version); giving consent needs the
-                // disclosure the user saw to be the current one.
-                let version=if consent{disclosure_version}else{DISCLOSURE_VERSION};
-                write_consent(&self.home.path,consent,version).map_err(|e|format!("The location-sharing choice could not be saved: {e}"))?;
-                n.presence_consent_changed();
+                use crate::node::presence::client::{consent_path,write_consent,DISCLOSURE_VERSION};
+                if consent{
+                    // Giving consent needs the disclosure the user saw to be the current one, and the file saved.
+                    write_consent(&self.home.path,true,disclosure_version).map_err(|e|format!("The location-sharing choice could not be saved: {e}"))?;
+                    n.presence_consent_changed();
+                }else{
+                    // Withdrawing always takes effect at once, even when storage fails: the file is rewritten, or
+                    // removed (a missing file is off), and the running client stops for this run whatever happens.
+                    let saved=write_consent(&self.home.path,false,DISCLOSURE_VERSION).or_else(|e|std::fs::remove_file(consent_path(&self.home.path)).map_err(|_|e));
+                    n.presence_withdraw();
+                    saved.map_err(|e|format!("Location sharing is off now, but the choice could not be saved, so it may come back after a restart: {e}"))?;
+                }
                 let mut v=self.status(n);v["type"]=json!("presence");Ok(v)
             },
             Command::Mining{enabled:true} if self.mode==AppMode::Wallet=>Err(WALLET_ONLY.into()),

@@ -188,22 +188,35 @@ pub struct Submitter {
 }
 
 impl Submitter {
-    /// Hands `doc` to the worker and waits (at most SUBMIT_WAIT for the queue and as long again for the verdict).
-    pub fn submit(&self, doc: Vec<u8>, kind: SubmitKind) -> Submitted {
+    /// Hands `doc` to the worker and waits for its verdict, at most SUBMIT_WAIT in all, and no longer than `cancel`
+    /// stays false (polled every 50 ms: the caller's shutdown or gate change). `Unanswered` when the queue stayed
+    /// full, the wait ran out or the caller cancelled; the worker may still apply a document it already took.
+    pub fn submit(&self, doc: Vec<u8>, kind: SubmitKind, cancel: &dyn Fn() -> bool) -> Submitted {
         let (rtx, rrx) = mpsc::sync_channel(1);
         let mut msg = Msg::Submit { doc, kind, reply: rtx };
         let by = Instant::now() + SUBMIT_WAIT;
+        let stopped = || self.shared.stop.load(Ordering::SeqCst) || cancel();
         loop {
             match self.tx.try_send(msg) {
                 Ok(()) => break,
-                Err(TrySendError::Full(m)) if Instant::now() < by && !self.shared.stop.load(Ordering::SeqCst) => {
+                Err(TrySendError::Full(m)) if Instant::now() < by && !stopped() => {
                     msg = m;
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(_) => return Submitted::Unanswered,
             }
         }
-        rrx.recv_timeout(SUBMIT_WAIT).unwrap_or(Submitted::Unanswered)
+        loop {
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() || stopped() {
+                return Submitted::Unanswered;
+            }
+            match rrx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(v) => return v,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Submitted::Unanswered,
+            }
+        }
     }
     /// A successful HTTPS or check-in round (the caller decides what counts, VA-SPEC §8.22): ends the hold.
     pub fn round_succeeded(&self) {

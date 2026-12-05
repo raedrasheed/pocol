@@ -359,6 +359,11 @@ pub enum Reaction {
 /// The reaction to `status` (after a verified Challenge when `verified`; a Result before it is unauthenticated, so
 /// its retryAfter is not honoured).
 pub fn reaction(status: u64, retry_after: u64, verified: bool, retry_cap: u64) -> Reaction {
+    // A Result before any verified Challenge is unauthenticated (anyone answering on a dialled address can send it):
+    // it never counts as success, never marks the observer unusable and never changes its cached address.
+    if !verified {
+        return Reaction::Failover;
+    }
     match status {
         0 => Reaction::Done,
         1 if verified => Reaction::RetrySame(retry_after.min(retry_cap).min(super::super::observer::wire::RETRY_CAP)),
@@ -437,8 +442,12 @@ mod tests {
         assert_eq!(reaction(1, 30, false, 300), Reaction::Failover);
         assert_eq!(reaction(2, 0, true, 300), Reaction::NextInterval);
         assert_eq!(reaction(3, 0, true, 300), Reaction::Failover);
-        assert_eq!(reaction(4, 0, false, 300), Reaction::Reresolve);
-        assert_eq!(reaction(5, 0, false, 300), Reaction::Unusable);
+        assert_eq!(reaction(4, 0, true, 300), Reaction::Reresolve);
+        assert_eq!(reaction(5, 0, true, 300), Reaction::Unusable);
+        // Unauthenticated (before any verified Challenge): never success, never a lasting mark.
+        for st in [0, 1, 2, 3, 4, 5, 9] {
+            assert_eq!(reaction(st, 30, false, 300), Reaction::Failover, "{st}");
+        }
     }
 
     #[test]
