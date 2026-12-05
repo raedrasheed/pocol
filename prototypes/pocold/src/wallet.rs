@@ -672,8 +672,10 @@ impl<'a> Wallet<'a>{
                 }else{
                     // Withdrawing always takes effect at once, even when storage fails: the file is rewritten, or
                     // removed (a missing file is off), and the running client stops for this run whatever happens.
-                    let saved=write_consent(&self.home.path,false,DISCLOSURE_VERSION).or_else(|e|std::fs::remove_file(consent_path(&self.home.path)).map_err(|_|e));
-                    n.presence_withdraw();
+                    let saved=write_consent(&self.home.path,false,DISCLOSURE_VERSION).or_else(|e|match std::fs::remove_file(consent_path(&self.home.path)){
+                        Ok(())=>Ok(()),Err(x) if x.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(_)=>Err(e)});
+                    // Saved: the client reads the file (off) at once. Not saved: off in memory for this run.
+                    if saved.is_ok(){n.presence_consent_changed();}else{n.presence_withdraw();}
                     saved.map_err(|e|format!("Location sharing is off now, but the choice could not be saved, so it may come back after a restart: {e}"))?;
                 }
                 let mut v=self.status(n);v["type"]=json!("presence");Ok(v)

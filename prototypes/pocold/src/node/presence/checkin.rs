@@ -69,7 +69,7 @@ pub const STATUS_BYTES: usize = 64 << 10;
 ///   compiled default and one spare;
 /// - the beacon views it keeps alive (its pass, a reconnect, a status reader), each possibly superseded by a newer
 ///   one the worker published meanwhile (VIEW_BYTES);
-/// - the per-observer table, tasks and assignments (MAX_OBSERVERS);
+/// - the per-observer table, tasks and assignments (the configuration's MAX_OBSERVERS and LIMITS_ROWS others);
 /// - the head facts three times (published, being built, the client's), each with its window of anchors;
 /// - one resolver answer (at most 64 addresses) and its filtered copy; the status and one copy of it.
 pub fn memory_bound() -> u128 {
@@ -77,7 +77,7 @@ pub fn memory_bound() -> u128 {
     let frames = 3 * wire::MAX_FRAME_CONFIG + CONFIG_COPY_BYTES;
     let files = super::json::MAX_DOCUMENT + 1 + client::CONSENT_MAX + 2 * 4_096 + 256 + 2 * LIMITS_MAX;
     let configs = 4 * CONFIG_COPY_BYTES + 3 * VIEW_BYTES;
-    let table = MAX_OBSERVERS * OBSERVER_STATE_BYTES;
+    let table = (MAX_OBSERVERS + LIMITS_ROWS) * OBSERVER_STATE_BYTES;
     let facts = 3 * (client::SYNC_WINDOW_BLOCKS as usize * 40 + 256);
     let dns = 2 * 64 * std::mem::size_of::<SocketAddr>();
     (frames + files + configs + table + facts + dns + 2 * STATUS_BYTES) as u128
@@ -211,6 +211,8 @@ struct Shared {
     role: AtomicBool,
     /// The consent file changed (set_presence): the client reads it again at its next pass.
     consent_dirty: AtomicBool,
+    /// The client thread ended abnormally: no key copy is kept any more.
+    dead: AtomicBool,
     /// Consent was withdrawn in this run (set_presence off, even when the file could not be rewritten): off until a
     /// consent is given and saved again.
     withdrawn: AtomicBool,
@@ -279,6 +281,7 @@ impl Link {
             role: AtomicBool::new(role),
             consent_dirty: AtomicBool::new(true),
             withdrawn: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             facts: Mutex::new(Arc::new(HeadFacts::default())),
             generation: AtomicU64::new(0),
             wake: Condvar::new(),
@@ -297,6 +300,7 @@ impl Link {
                 if let Some(c) = lock(&sh.sock).take() {
                     let _ = c.shutdown(Shutdown::Both);
                 }
+                sh.dead.store(true, Ordering::SeqCst);
                 *lock(&sh.key) = None;
                 remove_marker_in(&sh.s.home);
                 *lock(&sh.status) = json!({"state":"failed","code":"panic"});
@@ -304,6 +308,7 @@ impl Link {
         }) {
             Ok(h) => Some(h),
             Err(e) => {
+                shared.dead.store(true, Ordering::SeqCst);
                 *lock(&shared.status) = json!({"state":"failed","code":"thread","detail":e.to_string()});
                 None
             }
@@ -313,6 +318,8 @@ impl Link {
 
     /// The armed mining key changed (Node::set_mining_key): one copy kept while armed, dropped (zeroized) on disarm.
     pub fn set_key(&self, key: Option<&Key>) {
+        // A client that is no longer running keeps no copy.
+        let key = key.filter(|_| !self.shared.dead.load(Ordering::SeqCst));
         let copy = key.and_then(|k| {
             let secret = zeroize::Zeroizing::new(k.secret());
             Key::from_secret(&secret).ok().map(Arc::new)
@@ -730,7 +737,10 @@ impl Client {
             // to that one; mandatory item 1: windows are skipped only on the expired path).
             self.tasks.clear();
             self.round_failover.clear();
-            self.next_round = Some(Instant::now());
+            // A new round within the start delay (0..first_delay, spreading nodes out), never later than one already
+            // due: the gate opening in this same pass keeps its own random delay.
+            let soon = Instant::now() + between(Duration::ZERO, self.sh.s.tune.first_delay);
+            self.next_round = Some(self.next_round.map_or(soon, |t| t.min(soon)));
             if seq != self.seen_sequence {
                 for o in self.obs.values_mut() {
                     o.unusable_at = None;
@@ -738,9 +748,19 @@ impl Client {
                 }
                 self.expired_ended = None;
                 self.backoff = Duration::ZERO;
-                // Per-observer state is kept for the configuration's observers and for rows with fetch limits only.
+                // Per-observer state is kept for the configuration's observers, plus at most LIMITS_ROWS others that
+                // still carry fetch limits (the most recent first).
                 if let Some(cfg) = Self::cfg_of(&source) {
-                    self.obs.retain(|id, o| cfg.observers.iter().any(|e| &e.id == id) || o.fetched.is_some() || o.ban_until.is_some() || o.last_equal_fetch.is_some());
+                    let current = |id: &str| cfg.observers.iter().any(|e| e.id == id);
+                    let mut others: Vec<(String, u64)> = self
+                        .obs
+                        .iter()
+                        .filter(|(id, o)| !current(id) && (o.fetched.is_some() || o.ban_until.is_some() || o.last_equal_fetch.is_some()))
+                        .map(|(id, o)| (id.clone(), o.ban_until.max(o.last_equal_fetch).unwrap_or(0)))
+                        .collect();
+                    others.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+                    let keep: std::collections::HashSet<String> = others.into_iter().take(LIMITS_ROWS).map(|(id, _)| id).collect();
+                    self.obs.retain(|id, _| current(id) || keep.contains(id));
                 }
             }
             self.seen_sequence = seq;
@@ -1365,12 +1385,16 @@ impl Client {
         let sh = self.sh.clone();
         let cancel = move || sh.stop.load(Ordering::SeqCst) || sh.generation.load(Ordering::SeqCst) != gen;
         let clean = loop {
-            if Instant::now() >= by || frames >= FETCH_FRAMES_MAX || cancel() {
+            if Instant::now() >= by || cancel() {
                 break false;
             }
             match self.recv(&mut s, &[wire::MSG_CONFIG, wire::MSG_RESULT], by) {
                 Ok(Msg::Config { kind, document }) => {
                     frames += 1;
+                    // At most the configuration and 16 notices; the observer's close is still read after the last.
+                    if frames > FETCH_FRAMES_MAX {
+                        break false;
+                    }
                     if kind == 1 && frames == 1 {
                         judged = true;
                         match self.sh.beacon.submit(document, SubmitKind::Config(Channel::CheckIn), &cancel) {
@@ -1408,6 +1432,10 @@ impl Client {
                 _ => break false,
             }
         };
+        // A cancellation (the socket shut by a gate change looks like a close) consumes nothing and is no failure.
+        if cancel() && !adopted && !refused_doc {
+            return Outcome::Cancelled;
+        }
         let wall = now_s();
         let o = self.obs.entry(entry.id.clone()).or_default();
         // The opportunity is consumed only by a judged configuration or a clean close (B3); a transport failure keeps
@@ -1505,8 +1533,8 @@ impl Client {
                     self.sh.beacon.round_succeeded();
                     verified = true;
                 }
-                // A verified document that is simply not newer is a successful refresh too.
-                Some(Submitted::Refused("sequence-old")) => verified = true,
+                // Anything else (sequence-old included: it is decided before the signatures are checked) records
+                // no refresh.
                 _ => {}
             }
             // Only the matching name is removed (a symlink is unlinked, never followed); a directory stays.
@@ -1514,8 +1542,8 @@ impl Client {
                 let _ = std::fs::remove_file(&p);
             }
         }
-        // The refresh is recorded only after a verified document (A7): garbage, a captive portal's page or a
-        // tampered file never postpones the next download.
+        // The refresh is recorded only after an adoption (A7): garbage, a captive portal's page or a tampered
+        // file never postpones the next download.
         if verified {
             let _ = write_refresh(&home, now_s());
         }

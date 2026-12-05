@@ -1880,9 +1880,10 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    observer's lifetime; its 5-minute issuance gap and bounded reuse are the observer's, mandatory item 4), kept when a
    Result carries none (mandatory item 3), presented only to the observer that issued it and only while the record it
    was issued for is the armed one. A Result 1 after a configuration frame is not a busy answer (the frames' verdicts
-   stand). The equal-sequence notice fetch honours the 24-hour ban too. Tasks run in the order they are due; work
-   planned under another configuration or source kind is dropped (so `skip_window` is never used outside the
-   expired path).
+   stand). The equal-sequence notice fetch honours the 24-hour ban too. A fetch cancelled by a gate change consumes
+   nothing and counts as no failure. Tasks run in the order they are due; work planned under another configuration
+   or source kind is dropped (so `skip_window` is never used outside the expired path), and the next round comes
+   within the start delay (never at once, so nodes restarted or reconfigured together stay spread out).
 8. **Consent and disclosure (A9, B10).** `presence.json` as §8.13, written atomically (private temporary file, sync,
    rename, directory sync). `client::DISCLOSURE_VERSION` = 1 and `client::DISCLOSURE_EN` (revision 5 §5.3 with the
    points A9 lists: optional; the observer sees the connection's IP only to determine its country; no raw IP in any
@@ -1892,8 +1893,9 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    `yes`. Nothing is preselected. There is no `pocol presence import` or `inspect` (B10). The client reads the file
    at every pass (at least once a minute), before and after every dial and immediately before every Presence, so a
    withdrawal written by any process stops it before its next connection; `set_presence` also wakes it at once. A
-   withdrawal always takes effect: when the file cannot be rewritten it is removed (a missing file is off), and the
-   running client stays off for the rest of the run whatever the file says, until consent is given and saved again.
+   withdrawal always takes effect: when the file cannot be rewritten it is removed (a missing file is off); when even
+   that fails, the running client stays off for the rest of the run whatever the file says, until consent is given
+   and saved again through `set_presence` (or the node restarts).
 9. **Status (A6).** `pocol_status.presence` and the wallet's `presence` field: the gate with each input, the
    configuration source, sequence, expiry and the hold, the sticky and failover ids, per observer the last success,
    failure and code and whether a ticket is held, the counters (rounds, attempts, check-ins, fetches, adoptions,
@@ -1901,7 +1903,7 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    late answers discarded, cancellations, incoming files, bytes in and out), the last outcome and the hook's cost. No
    address, key or ticket. The gate part is computed when status is read, so it is current even while the client
    waits; `incoming` names why `incoming/` is not read (`not-private`, `cannot-create`); a client thread that failed
-   stays reported as `failed` (it then leaves no connection, key copy or marker behind).
+   stays reported as `failed` (it then leaves no connection, key copy or marker behind, and takes no new key copy).
 10. **HTTPS pickup (A7).** The platform downloads (C1–C3); the engine reads `incoming/observers.<n>.json` (n decimal,
     1 to 8 digits, no leading zero) from `incoming/` in the engine home, which it creates private (mode 0700; on
     Windows a protected DACL granting only the current user, inherited by its files) and refuses to read when it is not
@@ -1910,8 +1912,9 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     65,536 bytes; at most 256 entries are scanned and 8 files processed per pass, in index order; each processed name
     is removed once the worker judged it (a symlink is unlinked, never followed; other names and directories stay; a
     file the worker did not answer, or refused for a local failure, stays for a later pass). Only the beacon worker
-    adopts (channel HTTPS); an adoption ends the hold (item 4). The refresh is recorded only after a verified document
-    (adopted, or verified but not newer): garbage, a portal page or a tampered file never postpones the next download.
+    adopts (channel HTTPS); an adoption ends the hold (item 4). The refresh is recorded only after an adoption (a
+    "not newer" verdict is decided before the signatures are checked, so it proves nothing): garbage, a portal page or
+    a tampered file never postpones the next download.
     Only while the gate holds. HTTPS notice downloads are out of scope.
 11. **The marker and restart state (A6, A8).** `presence-fetch-wanted` (the configuration URLs) exists only while the
     gate holds and an HTTPS refresh is due: the last pickup missing, invalid, future-dated (more than 10 minutes ahead,
@@ -1935,10 +1938,10 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     hook over a 200-block synchronization: mean 11 µs, at most 63–67 µs per head; a reorganization replaced the
     window. With the gate closed by consent the client used no measurable CPU over 3 s; with the key disarmed it waits
     without wake-ups. One check-in with a configuration fetch and its notice fetch: about 0.6 KB out and 2.8 KB in.
-14. **A13.** `resources::presence_threads` (2) and `presence_memory` (`checkin::memory_bound`, 4,825,169 bytes: three
+14. **A13.** `resources::presence_threads` (2) and `presence_memory` (`checkin::memory_bound`, 4,956,241 bytes: three
     Config frames and a parse of one, an incoming file, the consent, marker, refresh and limits files, four parsed
     configurations, three beacon views the client may keep alive at their bound (`VIEW_BYTES`, the revoked set at its
-    maximum included), the observer table at 64 observers, the head facts three times, a resolver answer, the status
+    maximum included), the observer table at 64 observers plus 128 kept for their fetch limits, the head facts three times, a resolver answer, the status
     twice), counted only with `Limits::presence` and `Limits::beacon`; plus the two stacks (2 MiB) with thread heap.
     About 7 MiB in all with the stacks, and nothing at all when presence is not configured (every build today).
 15. **Windows.** The incoming directory's DACL (`presence::winacl`) uses `windows-sys` features already enabled

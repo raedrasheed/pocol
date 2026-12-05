@@ -259,7 +259,11 @@ fn presence(home: &Path, action: &str) -> Result<(), String> {
         "status" => {}
         // A withdrawal that cannot be written removes the file instead (a missing file is off); a running node
         // reads the file at its next pass and before every connection.
-        "off" => write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| std::fs::remove_file(pocold::node::presence::client::consent_path(home)).map_err(|_| e))?,
+        "off" => write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| match std::fs::remove_file(pocold::node::presence::client::consent_path(home)) {
+            Ok(()) => Ok(()),
+            Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(e),
+        })?,
         "on" => {
             println!("{DISCLOSURE_EN}");
             match answer("Type yes to share this device's network country: ")? {
