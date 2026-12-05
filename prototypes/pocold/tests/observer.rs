@@ -352,11 +352,15 @@ struct World {
 }
 
 fn settings(w_port: u16, d: &Docs, dirs: &Dirs, c: &DevnetConfig, genesis: [u8; 32], tune: Tune) -> Settings {
+    settings_as(w_port, d, dirs, c, genesis, tune, "obs-1-active")
+}
+/// `settings` with the observer key `key` (a test key name of the vectors).
+fn settings_as(w_port: u16, d: &Docs, dirs: &Dirs, c: &DevnetConfig, genesis: [u8; 32], tune: Tune, key: &str) -> Settings {
     let a: SocketAddr = format!("127.0.0.1:{w_port}").parse().unwrap();
     let _ = c;
     Settings {
         home: dirs.home(),
-        key: std::sync::Arc::new(d.key("obs-1-active")),
+        key: std::sync::Arc::new(d.key(key)),
         id: "obs-1".into(),
         listen: a,
         public: vec![a],
@@ -485,11 +489,15 @@ fn restart(w: World, edit: impl FnOnce(&Dirs)) -> World {
     restart_with(w, edit, true)
 }
 fn restart_with(w: World, edit: impl FnOnce(&Dirs), settle_beacon: bool) -> World {
+    restart_as(w, "obs-1-active", edit, settle_beacon)
+}
+/// `restart_with`, the observer now configured with the key `key` (a key rotation on the observer's side).
+fn restart_as(w: World, key: &str, edit: impl FnOnce(&Dirs), settle_beacon: bool) -> World {
     let World { c, dirs, d, br, n, compiled, miner, obs_key, tune, _serial, .. } = w;
     drop(n);
     edit(&dirs);
     let port = free_port();
-    let s = settings(port, &d, &dirs, &c, d.genesis, tune.clone());
+    let s = settings_as(port, &d, &dirs, &c, d.genesis, tune.clone(), key);
     let mut n = open_node(&c, &dirs, &compiled, Some(s), None);
     if settle_beacon {
         settle(&mut n, |v| v.sequence >= 12);
@@ -927,13 +935,19 @@ fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
     assert_eq!(st["geoip"]["recordsSha256"], hex(&Sha256::digest(&good[96..])));
     // A directory writable by others: provenance too.
     use std::os::unix::fs::PermissionsExt;
-    publish(&w.dirs.geo(), &geodb(&month_text(now()), 4), 0o644);
+    // Writable by others first, so no check (a retry of the refused candidate included) can adopt the new file
+    // through a still trusted directory.
     std::fs::set_permissions(w.dirs.0.join("geo"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    publish(&w.dirs.geo(), &geodb(&month_text(now()), 4), 0o644);
     let before = geo(&w.n)["loads"].as_u64().unwrap();
     wait_status(&mut w.n, "dir provenance", |s| s["geoip"]["loads"].as_u64().unwrap() > before);
     let st = geo(&w.n);
     assert_eq!((st["lastRefusal"]["code"].clone(), st["recordsSha256"].clone()), (json!("provenance"), json!(hex(&Sha256::digest(&good[96..])))), "{st}");
     std::fs::set_permissions(w.dirs.0.join("geo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The directory corrected, the refused candidate (its file unchanged) is retried and adopted: a refusal is never
+    // taken for an adoption (Codex review, PR #134).
+    let fixed = hex(&Sha256::digest(&geodb(&month_text(now()), 4)[96..]));
+    wait_status(&mut w.n, "the corrected directory's candidate", |s| s["geoip"]["recordsSha256"] == fixed.as_str() && s["geoip"]["state"] == "eligible");
     // The literal path is walked, not only the resolved one: the configured path's directory becomes a symlink to a
     // trusted directory elsewhere, and the directory holding that symlink is made writable by others (non-sticky).
     // Only the literal walk sees it (the resolved path never passes through it). Runs as any user.
@@ -953,7 +967,7 @@ fn the_geoip_manager_checks_provenance_reloads_and_eligibility() {
         let st = geo(&w.n);
         assert_eq!(st["lastRefusal"]["code"], "provenance", "{st}");
         assert!(st["lastRefusal"]["detail"].as_str().unwrap().contains(&format!("directory {}:", w.dirs.0.display())), "{st}");
-        assert_eq!(st["recordsSha256"], hex(&Sha256::digest(&good[96..])), "the trusted database stays: {st}");
+        assert_eq!(st["recordsSha256"], fixed.as_str(), "the trusted database stays: {st}");
         // Restored: the file of the directory step is trusted again and loads.
         std::fs::remove_file(&geo_dir).unwrap();
         std::fs::rename(w.dirs.0.join("geo-old"), &geo_dir).unwrap();
@@ -1926,4 +1940,110 @@ fn the_head_hook_at_the_largest_eligibility_snapshot() {
     assert_eq!(eligible, n_members as u64, "{s}");
     assert_eq!(s["head"]["truncated"], false);
     assert!(s["hook"]["microsMax"].as_u64().unwrap() < 500_000, "{s}");
+}
+
+/// A refused GeoIP candidate is never taken for an adopted one (Codex review, PR #134): its file unchanged, it is read
+/// again at every check (here a release of a later month, `db-future`, which a month boundary makes eligible), while the
+/// database in use keeps serving check-ins; the retries are bounded by the check cadence. A corrected directory is
+/// covered in `the_geoip_manager_checks_provenance_reloads_and_eligibility`.
+#[test]
+fn refused_geoip_candidates_are_retried_while_the_eligible_one_serves() {
+    let mut w = world("geo-retry", |_| {}, true);
+    let serving = obs_status(&w.n)["geoip"]["recordsSha256"].clone();
+    let future = geodb(&month_text(now() + 40 * DAY), 9);
+    publish(&w.dirs.geo(), &future, 0o644);
+    let s = wait_status(&mut w.n, "future refused", |s| s["geoip"]["lastRefusal"]["code"] == "db-future");
+    let first = s["geoip"]["refusedLoads"].as_u64().unwrap();
+    // The same file, unchanged, is read again at later checks (reload every 200 ms in these tests).
+    let s = wait_status(&mut w.n, "retried", |s| s["geoip"]["refusedLoads"].as_u64().unwrap() >= first + 3);
+    assert_eq!((s["geoip"]["state"].clone(), s["geoip"]["recordsSha256"].clone()), (json!("eligible"), serving), "the eligible one serves meanwhile: {s}");
+    w.tick();
+    assert_eq!(checkin(&w, None, vec![]).unwrap().1, wire::RESULT_ACCEPTED);
+    // Retries follow the check cadence (Tune::reload), never faster.
+    let (r0, t0) = (obs_status(&w.n)["geoip"]["refusedLoads"].as_u64().unwrap(), Instant::now());
+    std::thread::sleep(Duration::from_millis(1000));
+    let r1 = obs_status(&w.n)["geoip"]["refusedLoads"].as_u64().unwrap();
+    let most = t0.elapsed().as_millis() as u64 / w.tune.reload.as_millis() as u64 + 2;
+    assert!(r1 - r0 <= most, "{} retries in {:?} (reload {:?})", r1 - r0, t0.elapsed(), w.tune.reload);
+    // A current release replaces it at once.
+    let now_db = geodb(&month_text(now()), 10);
+    publish(&w.dirs.geo(), &now_db, 0o644);
+    let want = hex(&Sha256::digest(&now_db[96..]));
+    wait_status(&mut w.n, "adopted", |s| s["geoip"]["recordsSha256"] == want.as_str());
+}
+
+/// An outstanding batch restored after a restart is judged by its own signer, not by the key configured now (Codex
+/// review, PR #134): signed by a previous key that is still listed, it is handed out (and acknowledged) as before;
+/// without a view it is withheld, never deleted; once the adopted configuration removes its key, or its key is revoked,
+/// it is dropped and no longer blocks new batches, the sequence floor kept.
+#[test]
+fn restored_batches_are_judged_by_their_own_key() {
+    let active = hex(&Docs::new([0; 32]).addr("obs-1-active"));
+    let standby = hex(&Docs::new([0; 32]).addr("obs-1-standby"));
+    let mut w = world("own-key", |_| {}, true);
+    checkin(&w, None, vec![]).unwrap();
+    let p = w.poll(None);
+    let out1 = p["batchSeq"].as_u64().unwrap();
+    assert_eq!(p["batchKey"], active.as_str());
+    // Key rotation on the observer's side: restarted under the standby key, which is listed; the batch signed by the
+    // previous (still listed) key is handed out again.
+    w = restart_as(w, "obs-1-standby", |_| {}, true);
+    wait_status(&mut w.n, "listening", |s| s["state"] == "listening" && s["keyRole"] == "standby");
+    let p = w.poll(None);
+    assert_eq!((p["batchSeq"].clone(), p["batchKey"].clone()), (json!(out1), json!(active)), "a still valid previous key: {p}");
+    // No view (the presence state unreadable): withheld, never deleted.
+    let state = w.dirs.home().join(pocold::node::presence::store::STATE_FILE);
+    let good = std::fs::read(&state).unwrap();
+    w = restart_as(w, "obs-1-standby", |_| std::fs::write(&state, b"{").unwrap(), false);
+    std::thread::sleep(Duration::from_millis(300));
+    w.n.handle_queued();
+    let p = w.poll(None);
+    assert_eq!((p["batch"].clone(), p["withheld"].clone()), (Value::Null, json!(out1)), "{p}");
+    let file: Value = serde_json::from_slice(&std::fs::read(w.dirs.home().join(observer::FILE_BATCHES)).unwrap()).unwrap();
+    assert!(file["outstanding"].is_string(), "kept on disk: {file}");
+    w = restart_as(w, "obs-1-standby", |_| std::fs::write(&state, &good).unwrap(), true);
+    assert_eq!(w.poll(None)["batchSeq"], out1, "handed out again once the state loads");
+    // The adopted configuration removes the previous key (not revoked): the batch it signed is dropped; the standby key,
+    // now the entry's only (active) key, signs the next batch above the floor.
+    let mut b = w.d.base.clone();
+    if let Json::Obj(m) = &mut b {
+        if let Some(Json::Arr(obs)) = m.get_mut("observers") {
+            if let Some(Json::Obj(e)) = obs.get_mut(0) {
+                e.insert("keys".to_string(), Json::Arr(vec![Json::Str(standby.clone())]));
+            }
+        }
+    }
+    set(&mut b, "sequence", Json::Int(13));
+    let doc = w.d.envelope(config::TAG_CONFIG, &b);
+    let call = w.br.beacon(config::KIND_CONFIG, &doc);
+    let blk = w.br.extend(vec![call]);
+    w.n.import(blk, None).unwrap();
+    settle(&mut w.n, |v| v.sequence == 13);
+    wait_status(&mut w.n, "standby now active", |s| s["keyRole"] == "active");
+    let p = w.poll(None);
+    let out2 = p["batchSeq"].as_u64().unwrap();
+    assert!(out2 > out1 && p["batchKey"] == standby.as_str(), "{p}");
+    let s = obs_status(&w.n);
+    assert_eq!((s["batches"]["droppedInvalid"].clone(), s["batches"]["lastDropped"].clone()), (json!(1), json!("key-not-listed")), "{s}");
+}
+
+/// The configured key revoked with its batch outstanding: the batch is dropped (its own key is revoked), the sequence
+/// floor is kept, and after a restart under the still listed standby key new batches follow above it.
+#[test]
+fn a_revoked_keys_outstanding_batch_does_not_block_new_batches() {
+    let mut w = world("revoked-batch", |_| {}, true);
+    checkin(&w, None, vec![]).unwrap();
+    let out1 = w.poll(None)["batchSeq"].as_u64().unwrap();
+    let active = w.d.addr("obs-1-active");
+    w.import_notice(active);
+    let p = w.poll(None);
+    assert_eq!(p["batch"], Value::Null, "{p}");
+    let s = obs_status(&w.n);
+    assert_eq!((s["batches"]["droppedInvalid"].clone(), s["batches"]["lastDropped"].clone(), s["batches"]["lastBatchSeq"].clone()), (json!(1), json!("key-revoked"), json!(out1)), "{s}");
+    let file: Value = serde_json::from_slice(&std::fs::read(w.dirs.home().join(observer::FILE_BATCHES)).unwrap()).unwrap();
+    assert_eq!((file["outstanding"].clone(), file["lastBatchSeq"].clone()), (Value::Null, json!(out1)), "{file}");
+    let mut w = restart_as(w, "obs-1-standby", |_| {}, true);
+    wait_status(&mut w.n, "listening", |s| s["state"] == "listening" && s["keyRole"] == "standby");
+    let p = w.poll(None);
+    assert!(p["batchSeq"].as_u64().unwrap() > out1 && p["batchKey"] == hex(&w.d.addr("obs-1-standby")).as_str(), "{p}");
 }

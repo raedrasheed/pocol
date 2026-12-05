@@ -1,10 +1,18 @@
 // Real worker, mocked Chrome: deterministic wallet lifecycle races, no network or real keys.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { build } from '../build.mjs';
 import { installChromeMock, loadWorker } from './chrome_mock.mjs';
 
-const dist = build().dist;
+// Its own build, never the shared dist/: `node --test` runs the suites in parallel processes, and a build into dist/
+// (rmSync, then rewrite) while another suite reads it made that suite's later tests fail (browser memory-mode job,
+// PR #134: account_test.mjs lost dist/manifest.json from test 19 on).
+const out = mkdtempSync(join(tmpdir(), 'pocol-wallet-lifecycle-'));
+after(() => rmSync(out, { recursive: true, force: true }));
+const dist = build({ out: join(out, 'dist') }).dist;
 // RecordStore schedules a late background sweep at worker boot. These tests do
 // not use that sweep; release its timers when the component scenarios finish.
 const later = [], realTimeout = globalThis.setTimeout;

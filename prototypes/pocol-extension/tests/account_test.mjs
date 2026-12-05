@@ -14,7 +14,11 @@ import { installChromeMock, installFetchMock, loadWorker } from './chrome_mock.m
 import { siteFixture } from './site_fixture.mjs';
 import { devnetSpecV3Hex } from './rp_fixture.mjs';
 
-const dist = build().dist;
+// Its own build, never the shared dist/: `node --test` runs the suites in parallel processes, and another suite's build
+// into dist/ (rmSync, then rewrite) while this one read it made every later test fail (browser memory-mode job, PR #134).
+const own = mkdtempSync(join(tmpdir(), 'pocol-account-'));
+after(() => rmSync(own, { recursive: true, force: true }));
+const dist = build({ out: join(own, 'dist') }).dist;
 // A copy of the build that carries the D1 placeholder mark whatever the tree carries (before or after the identity
 // switch), so the placeholder refusal is tested in both states of the tree.
 const phRoot = mkdtempSync(join(tmpdir(), 'pocol-account-ph-'));

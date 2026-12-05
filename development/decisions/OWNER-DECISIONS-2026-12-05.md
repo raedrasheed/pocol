@@ -107,3 +107,27 @@ The figures are in VA-SPEC §8.21 item 12 (one 4-core host, release build). In s
 - **Memory budget (found while measuring)**: on the Mainnet profile a node with observer mode needs a memory budget of
   at least 6,600,161,263 B (its A13 bound with the 1/8 reserve), above the default 6 GiB; `Node::open` refuses observer
   mode until `--memory-budget-bytes` is raised. The same node without observer mode fits the default.
+
+## Follow-up on PR #134 (owner review of `a3096dc2`)
+
+The owner verified CI and two Codex findings on PR #134 and asked for these corrections inside the PR (no new
+approval is recorded here; merging, B6, deployment and releases still wait for the owner):
+1. **Windows test.** `observer_options_are_validated_then_refused_in_this_build` expected the anchors refusal, but on
+   Windows observer mode is refused earlier (Unix only, decision P). The test is platform-aware: validation errors are
+   the same everywhere; after validation it expects the platform refusal on Windows and the miner, Mainnet and anchors
+   refusals on Unix; the Mainnet guard and `RELEASE_HAS_ANCHORS` are asserted directly on every platform, and every
+   complete command line is refused everywhere. No guard changed.
+2. **Browser memory-mode job.** Not a B5 defect: `node --test` runs the extension's suites in parallel processes,
+   and `account_test.mjs` and `wallet_lifecycle_test.mjs` both built into the shared `dist/` (each build removes it
+   first). A rebuild by one while the other read it removed `dist/manifest.json` (and the module loader then kept the
+   failed import), so every later account test failed. Shown with timestamps of both processes' builds overlapping the
+   account suite, and reproduced with a concurrent rebuild. Both suites now build into their own temporary
+   directories, like the other six; no extension code changed.
+3. **Outstanding batch of an old key.** The outstanding batch is judged by its own signer against the adopted
+   configuration and revoked set (VA-SPEC §8.21 item 6); tests cover a restart after rotation with the previous key
+   still listed, a missing view, the key removed, and the key revoked.
+4. **GeoIP candidates.** A refused candidate is retried at every check (VA-SPEC §8.21 item 8); tests cover a
+   corrected directory and a `db-future` release retried while the eligible database serves.
+5. **Batch sequence recovery.** VA-SPEC §8.21 items 6 and 14 now separate the highest batchSeq accepted by the
+   aggregator from the highest issued by the observer, list where N comes from, and state what is and is not
+   guaranteed after a loss (no absolute non-reuse of a batchSeq; D2 still accepts no attestation twice).

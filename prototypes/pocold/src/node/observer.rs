@@ -347,6 +347,9 @@ struct Batches {
     created: u64,
     resigned: u64,
     dropped_stale: u64,
+    /// Outstanding batches dropped because the adopted state disqualifies their own key or entry, and the last reason.
+    dropped_invalid: u64,
+    last_dropped: Option<&'static str>,
     write_error: Option<String>,
 }
 
@@ -356,7 +359,10 @@ fn batches_json(last_seq: u64, outstanding: Option<&[u8]>) -> Vec<u8> {
 
 /// The owner's recovery of a lost or unreadable sequence state (VA-SPEC §8.21 item 6), named in status and errors.
 pub const BATCH_RECOVERY: &str = "stop the node; write observer-batches.json as {\"version\":1,\"lastBatchSeq\":N,\"outstanding\":null} \
-with N at least the highest batchSeq the aggregator accepted from this observer (any key); start the node (VA-SPEC §8.21 item 6)";
+with N at least the highest batchSeq this observer ever issued under any key: the largest of the aggregator's highest accepted, \
+any batchSeq the gateway or aggregator received or holds in any state, any surviving copy (observer-batches.json.tmp, backups, \
+logs) and, if the clock may have run ahead, (t + 1) * 2^16 for the latest Unix time t in seconds it may have shown; start the node \
+(VA-SPEC §8.21 item 6)";
 
 /// Writes the creation marker once (the B2/B3 pattern): a new file, synced, and its directory synced. Ok(None) when
 /// written or already there; Ok(Some(note)) when written but its durability is unconfirmed; Err when not written.
@@ -400,6 +406,8 @@ impl Batches {
             created: 0,
             resigned: 0,
             dropped_stale: 0,
+            dropped_invalid: 0,
+            last_dropped: None,
             write_error: None,
         }
     }
@@ -615,10 +623,13 @@ pub fn served_notice_count(docs: &[Vec<u8>], v: &View, chain_id: u64, genesis_ha
 #[derive(Default)]
 struct Geo {
     db: Option<Arc<Database>>,
-    /// The identity of the file last read (device, inode, size, mtime, ctime).
+    /// The identity (device, inode, size, mtime, ctime) of the file the database in use was adopted from. A refused
+    /// candidate never sets it, so it is read again at every later check (Codex review, PR #134).
     ident: Option<[i128; 5]>,
     status: Value,
     loads: u64,
+    /// Candidates refused (each a full load: at most one per check, every RELOAD or on a configuration change).
+    refused: u64,
 }
 
 /// Counters for status (no address, record or nonce in any of them).
@@ -946,7 +957,7 @@ fn status_of(sh: &Shared) -> Value {
         let failed = b.failed.as_ref().map(|(code, detail)| json!({"state":"failed","code":code,"detail":detail,"recovery":BATCH_RECOVERY}));
         json!({"state":failed.is_none().then_some("ready"),"failed":failed,"lastBatchSeq":b.failed.is_none().then_some(b.last_seq),"outstanding":b.outstanding.as_ref().map(|(x,_)|x.batch_seq),
             "pending":b.pending.len()+sh.inbox_len.load(Ordering::Relaxed),"ackedThrough":b.acked_through,"created":b.created,"resigned":b.resigned,
-            "droppedStale":b.dropped_stale,"writeError":b.write_error})
+            "droppedStale":b.dropped_stale,"droppedInvalid":b.dropped_invalid,"lastDropped":b.last_dropped,"writeError":b.write_error})
         }
     };
     let snap = lock(&sh.snap).clone();
@@ -956,6 +967,7 @@ fn status_of(sh: &Shared) -> Value {
         let mut v = g.status.clone();
         if let Value::Object(m) = &mut v {
             m.insert("loads".into(), json!(g.loads));
+            m.insert("refusedLoads".into(), json!(g.refused));
         }
         v
     };
@@ -1135,16 +1147,23 @@ fn geo_check(sh: &Shared, min: Option<&str>) {
     let mut loaded = false;
     match &seen {
         Err(e) => refusal = Some(json!({"code":"io","detail":format!("{}: {e}", path.display())})),
-        // A changed file, or any file while none is in use (a release refused earlier may be eligible now, D6).
+        // A file other than the one the database in use came from, or any file while none is in use. A candidate
+        // refused before is a candidate again: what refused it may have changed without the file changing (a
+        // db-future release at a month boundary, a directory's owner or mode corrected, the adopted configuration, a
+        // transient I/O error), so it is retried at every check, which runs every RELOAD and on each change of the
+        // adopted configuration (never more often: one candidate buffer beside the database in use, as A13 counts).
         Ok(i) if Some(*i) != cur_ident || db.is_none() => {
             // A candidate: provenance (directories, then the opened descriptor), then the full validation; the
             // database in use keeps serving while it loads.
             let r = trusted_dirs(path).map_err(|d| geoip::Refused { code: "provenance", detail: d }).and_then(|_| Database::open_checked(path, &trusted));
-            new_ident = Some(*i);
             loaded = true;
             match r {
                 Ok(cand) => match cand.check_release(min, now) {
-                    Ok(()) => db = Some(Arc::new(cand)),
+                    // Adopted: only now is the file's identity the one in use.
+                    Ok(()) => {
+                        db = Some(Arc::new(cand));
+                        new_ident = Some(*i);
+                    }
                     Err(code) => refusal = Some(json!({"code":code,"detail":format!("release {} refused", cand.release())})),
                 },
                 Err(r) => refusal = Some(json!({"code":r.code,"detail":r.detail})),
@@ -1153,7 +1172,10 @@ fn geo_check(sh: &Shared, min: Option<&str>) {
         Ok(_) => {}
     }
     let mut g = lock(&sh.geo);
-    // The last refusal stays visible until a later one replaces it (an unchanged file is not read again).
+    if loaded && refusal.is_some() {
+        g.refused += 1;
+    }
+    // The last refusal stays visible until a later one replaces it.
     let refusal = refusal.or_else(|| g.status.get("lastRefusal").cloned().filter(|v| !v.is_null()));
     g.status = match (&db, db.as_ref().map(|d| d.check_release(min, now))) {
         (Some(d), Some(Ok(()))) => json!({"state":"eligible","release":d.release(),"sourceSha256":hex(&d.source_sha256()),
@@ -1347,16 +1369,26 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
     let before = b.pending.len();
     b.pending.retain(|a| a.observed_at + fresh_sec > now + 60);
     b.dropped_stale += (before - b.pending.len()) as u64;
-    // The signing key's standing now. A revoked or unlisted key signs nothing more, and its outstanding batch goes.
-    // Without a view (the presence state not loaded yet) or an adopted configuration, nothing is signed and the
-    // outstanding batch is withheld, never deleted (review).
+    // The outstanding batch is judged by its own signer (its observer id and key), not by the key configured now: a
+    // batch restored after a restart under another key (rotation), or signed by a key revoked or removed since, would
+    // otherwise be handed out forever and block every new batch (Codex review, PR #134). It is dropped only when the
+    // adopted state disqualifies its own key or entry; without a view or an adopted configuration it is withheld,
+    // never deleted. Dropping it keeps the sequence floor (lastBatchSeq is unchanged).
+    if let (Some(v), Some((ob, _))) = (view.as_ref(), b.outstanding.as_ref()) {
+        if let Err(why @ ("key-revoked" | "entry-revoked" | "key-not-listed" | "not-listed")) = key_role(v, &ob.observer_id, &ob.key) {
+            b.outstanding = None;
+            b.dropped_invalid += 1;
+            b.last_dropped = Some(why);
+            let last = b.last_seq;
+            let _ = b.persist(last, None);
+        }
+    }
+    // The configured signing key's standing now. A revoked or unlisted key signs nothing more (a batch outstanding
+    // under another, still valid key is still handed out). Without a view (the presence state not loaded yet) or an
+    // adopted configuration, nothing is signed and the outstanding batch is withheld, never deleted (review).
     let role = view.as_ref().map(|v| key_role(v, &sh.s.id, &key));
     let may_sign = matches!(role, Some(Ok(_)));
     let disqualified = matches!(role, Some(Err("key-revoked" | "entry-revoked" | "key-not-listed" | "not-listed")));
-    if disqualified && b.outstanding.take().is_some() {
-        let last = b.last_seq;
-        let _ = b.persist(last, None);
-    }
     if !may_sign && !disqualified {
         sh.counters.withheld.fetch_add(1, Ordering::Relaxed);
         publish_pending(sh, &b);
@@ -1389,7 +1421,8 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         // The creation marker before the first batch is handed out (owner decision 2026-12-05 item 4): without it a
         // later loss of the file could not be told from a first start. If it cannot be written, nothing is handed
         // out (the attestations stay, a batch being re-signed stays outstanding). A crash between the marker and the
-        // first state leaves `batch-state-lost` with nothing handed out: recovered with N = 0.
+        // first state leaves `batch-state-lost` with nothing handed out (recovered with N = 0 only when that is known:
+        // no `writeError` reported and no batch of this observer at the gateway or aggregator; VA-SPEC §8.21 item 6).
         if !b.marked {
             b.mark();
             if !b.marked {
@@ -1457,7 +1490,7 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         let last = b.last_seq;
         let _ = b.persist(last, None);
     }
-    let out = b.outstanding.as_ref().map(|(x, raw)| (x.batch_seq, x.created_at, x.attestations.len(), hex(raw)));
+    let out = b.outstanding.as_ref().map(|(x, raw)| (x.batch_seq, x.created_at, x.attestations.len(), hex(raw), hex(&x.key)));
     if let Some((seq, ..)) = out {
         b.served_max = b.served_max.max(seq);
     }
@@ -1469,6 +1502,8 @@ fn presence(sh: &Shared, p: &Value) -> Result<Value, (i64, String)> {
         "batchSeq": out.as_ref().map(|o| o.0),
         "createdAt": out.as_ref().map(|o| o.1),
         "attestations": out.as_ref().map(|o| o.2),
+        // The batch's own signing key (a batch restored after a key rotation is signed by the previous, still valid key).
+        "batchKey": out.as_ref().map(|o| o.4.clone()),
         "pending": b.pending.len(),
         "ackedThrough": b.acked_through,
         "keyRole": match role { Some(Ok((KeyRole::Active, _))) => "active", Some(Ok((KeyRole::Standby, _))) => "standby", Some(Err(e)) => e, None => "no-view" },
@@ -1673,14 +1708,25 @@ mod cli_tests {
     }
     const OK: &str = "--observer-key-credential obs.key --checkin-listen 0.0.0.0:9444 --checkin-public 8.8.8.8:9444 --geoip /var/lib/pocol/geo.bin --observer-id obs-1";
 
+    /// The refusal a valid observer command line gets after validation: on Windows the platform (P) comes first, so
+    /// every later guard (miner options, the Mainnet guard, the anchors) is never reached there; on Unix, `unix`.
+    fn after_validation(unix: &str) -> &str {
+        if cfg!(unix) {
+            unix
+        } else {
+            "runs on Unix only"
+        }
+    }
+
     #[test]
     fn observer_options_are_validated_then_refused_in_this_build() {
         assert_eq!(cli_check(&a("--rpc 127.0.0.1:1"), 1, &[0; 32]), Ok(()));
         let e = cli_check(&a(OK), 1, &[0; 32]).unwrap_err();
-        assert!(e.contains("no compiled presence anchors"), "{e}");
+        assert!(e.contains(after_validation("no compiled presence anchors")), "{e}");
         for (extra, want) in [
-            ("--miner a", "does not mine"),
-            ("--miner-key-file k", "does not mine"),
+            ("--miner a", after_validation("does not mine")),
+            ("--miner-key-file k", after_validation("does not mine")),
+            ("--mine-threads 2", after_validation("does not mine")),
             ("--checkin-public 10.0.0.1:1", "not a public address"),
             ("--checkin-public 8.8.4.4:1 --checkin-public 8.8.4.5:1 --checkin-public 8.8.4.6:1 --checkin-public 8.8.4.7:1", "1 to 4"),
             ("--observer-id x", "exactly once"),
@@ -1699,7 +1745,14 @@ mod cli_tests {
             *b = u8::from_str_radix(&crate::network_display::MAINNET_GENESIS[2 * i..2 * i + 2], 16).unwrap();
         }
         let e = cli_check(&a(OK), crate::network_display::MAINNET_CHAIN_ID, &g).unwrap_err();
-        assert!(e.contains("not enabled on PoCol Mainnet"), "{e}");
+        assert!(e.contains(after_validation("not enabled on PoCol Mainnet")), "{e}");
+        // The guards themselves, on every platform (whatever refuses first on this one).
+        assert!(mainnet_guard(crate::network_display::MAINNET_CHAIN_ID, &g).unwrap_err().contains("not enabled on PoCol Mainnet"));
         assert!(mainnet_guard(crate::network_display::MAINNET_CHAIN_ID, &[0; 32]).is_ok(), "both identifiers must match");
+        assert!(!RELEASE_HAS_ANCHORS, "no build has compiled presence anchors (G3)");
+        // Never accepted, on any platform: every complete command line is refused.
+        for (chain, genesis) in [(1, [0u8; 32]), (crate::network_display::MAINNET_CHAIN_ID, g)] {
+            assert!(cli_check(&a(OK), chain, &genesis).is_err());
+        }
     }
 }

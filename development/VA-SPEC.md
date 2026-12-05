@@ -1583,19 +1583,42 @@ B3 beacon reader, miners checking in over TCP).
      and the node go on; status shows `batches.failed` with the code, the detail and the recovery. With the file
      present, `batchSeq = max(last + 1, createdAt · 2^16)` only grows, whatever the clock does: a clock set back
      continues from the file (tested with a persisted sequence far above the clock's floor);
-   - **recovery of a lost or unreadable sequence state** (the owner, the node stopped): obtain from the aggregator
-     (D2's persistent replay state) the highest batchSeq it accepted from this observer under any of its keys, N;
-     write `observer-batches.json` as `{"version":1,"lastBatchSeq":N,"outstanding":null}`, owned by the node's user,
-     mode 0600; start the node. The next batch is `max(N + 1, now · 2^16)`. The attestations of a lost outstanding
-     batch are lost (the miners' next check-ins replace them). `batch-state-lost` can also follow a first write that
-     failed or was interrupted after the marker: then nothing was ever handed out, the aggregator holds no batch from
-     this observer, and N = 0. If N cannot be obtained, any N at or above every
-     batchSeq this observer ever made is safe; a smaller N only makes the aggregator refuse batches as
-     `batch-replay` until the sequence passes it (D2's replay protection is unchanged). Deleting the marker as well is
-     not a recovery: the state would then start from the clock alone;
+   - **recovery of a lost or unreadable sequence state** (the owner, the node stopped). Two numbers differ: the
+     highest batchSeq the aggregator *accepted* and the highest the observer ever *issued* (handed out). They differ by
+     any batch handed out and never accepted: in flight, refused, or the outstanding batch lost with the state. N
+     must be at least the highest batchSeq this observer **issued** under any of its keys, taken as the largest of:
+     the aggregator's highest accepted batchSeq for this observer (D2's persistent replay state); the highest
+     batchSeq the gateway or aggregator has received or holds for it in any state (pending, refused, queued); any
+     surviving copy (`observer-batches.json.tmp`, a backup, a log of `pocol_presence` answers); and, if the observer's
+     clock may ever have run ahead of the present, `(t + 1) · 2^16` for the latest time t it may have shown. Write
+     `observer-batches.json` as `{"version":1,"lastBatchSeq":N,"outstanding":null}`, owned by the node's user, mode
+     0600; start the node. The next batch is `max(N + 1, now · 2^16)`. The attestations of a lost outstanding batch
+     are lost (the miners' next check-ins replace them). `batch-state-lost` can also follow a first write that failed
+     or was interrupted after the marker; N = 0 is right only when it is known that nothing was handed out (no
+     `writeError` was reported, and the gateway and the aggregator hold no batch from this observer), otherwise N
+     comes from the sources above. Deleting the marker as well is
+     not a recovery: the state would then start from the clock alone.
+     **What is and is not guaranteed.** While the file survives and every write of it was durable (no `writeError`),
+     the sequence never repeats (it only grows, whatever the clock does). After a loss, B5 cannot prove that a batchSeq issued but never accepted is not issued again: with N
+     from the aggregator's accepted sequence alone, a repeat needs a batch issued above N and never accepted, *and* a
+     recovery-time `now · 2^16` not above it, that is, a clock that ran ahead before the loss (or more than 65,536
+     batches within one second, which one outstanding batch at a time rules out in practice). What D2 enforces is
+     unchanged: for each (observer, key) the aggregator never accepts a batchSeq at or below the last one it accepted
+     (`batch-replay`), and never accepts an sNonce twice (`duplicate`), whatever the batch. So a repeated sequence
+     under the same key arriving after an accepted batch with it is refused; under another key (a rotation), or when
+     the first copy was refused for another reason (`batch-stale`), both copies are judged on their own merits, and
+     only attestations not accepted before can be accepted. No attestation is ever counted twice; a batch refused as
+     a replay loses its attestations (their miners check in again). A smaller N than the observer issued risks such a
+     repeat; a larger one only skips sequence numbers;
    - without a published view (the presence state not loaded yet, or unreadable) or without an adopted configuration
-     nothing is signed and the outstanding batch is withheld (`withheld` in the answer), never deleted; it is dropped
-     only when the key or entry is revoked or no longer listed;
+     nothing is signed and the outstanding batch is withheld (`withheld` in the answer), never deleted;
+   - the outstanding batch is judged by its own signer (its observer id and key), not by the key configured now
+     (Codex review, PR #134): restored after a restart under another key (a rotation), it is handed out while its own
+     key is still listed and not revoked (`batchKey` in the answer); it is dropped (`droppedInvalid`, `lastDropped` in
+     status) only when the adopted state revokes its key or entry or no longer lists them, so a batch of a revoked or
+     removed key never blocks new batches; dropping it keeps the sequence floor (`lastBatchSeq` unchanged). A
+     configured key that is revoked or unlisted signs nothing, but a batch outstanding under another valid key is still
+     handed out;
    - a write whose durability is unconfirmed (renamed into place, but a directory sync failed) is the state, as for
      every presence file (§8.18 item 2): the batch is handed out and `writeError` reports it in status; a failed write
      hands nothing out, and a batch being re-signed then stays outstanding;
@@ -1619,8 +1642,14 @@ B3 beacon reader, miners checking in over TCP).
    and serializes its own decisions per (observer, key).
 8. **GeoIP (D5, D6).** The manager checks the file at start, every ten minutes, and when the adopted configuration
    changes:
-   - a file whose identity changed (device, inode, size, modification and change times: an atomic replacement gets a
-     new inode, an in-place write a new change time) or any file while none is eligible is a candidate;
+   - a file whose identity differs from the one the database in use was adopted from (device, inode, size,
+     modification and change times: an atomic replacement gets a new inode, an in-place write a new change time), or
+     any file while none is eligible, is a candidate. A refused candidate is never taken for an adopted one (Codex
+     review, PR #134): its identity is not recorded, so it is read again at every later check, since what refused it
+     may change without the file changing (a `db-future` release at a month boundary, a directory's owner or mode
+     corrected, the adopted configuration, a transient I/O error). Checks run every ten minutes and on each change of
+     the adopted configuration, so retries are bounded (`refusedLoads` in status), and a candidate is never loaded
+     beside more than the one database in use (the two buffers A13 counts);
    - provenance first: the given path is walked from the root, component by component: every directory owned by the
      node's user or root and writable by neither group nor others (or sticky with such an owner, as `/tmp`), every
      symlink owned by the node's user or root (its target walked the same way, at most 16 links); then the opened
@@ -1708,7 +1737,10 @@ B3 beacon reader, miners checking in over TCP).
     and two verification rounds. It found that a configuration fetch gave a ticket back every time (one ticket could
     loop Hello and GetConfig on the reserved share; now at most two give-backs per id), that a batch could be handed
     out while the creation marker could not be written (now refused), that ticket expiry followed the wall clock (now
-    a process-monotonic clock), and documentation errors; all fixed.
+    a process-monotonic clock), and documentation errors; all fixed. The PR #134 follow-up (an outstanding batch judged
+    by its own key, refused GeoIP candidates retried, the batch recovery text) had its own review (three reviewers and
+    adversarial judges): it found a rare race in a GeoIP test step and recovery text that overstated what D2 refuses;
+    both fixed.
 14. **Residuals.**
     - Challenges are unauthenticated by design (the record is proven only by the Presence, and a configuration fetch
       needs none). A Challenge answered with GetConfig costs its group one token, so an attacker controlling about
@@ -1728,10 +1760,17 @@ B3 beacon reader, miners checking in over TCP).
       check-ins in three; the others are admitted without priority.
     - A group's failures (late Hellos, bad frames) are charged to everyone in it, so an attacker inside a shared /16
       or /32 can reduce that group's Challenges (§8.11's design: failures are charged to the source group).
-    - A batch state lost together with its marker (the whole engine home lost, or both deleted) is a first start: its
-      sequence then rests on the clock (`createdAt · 2^16`), and a clock behind the lost sequence makes the aggregator
-      refuse the batches as `batch-replay` (D2's replay protection) until it passes it; item 6's recovery applies. A
-      power loss after a write whose directory sync failed (reported in status) can likewise lose the last write.
+    - **Batch sequence after a loss** (item 6): B5 guarantees a sequence that never repeats while its state file
+      survives; after a loss it relies on the recovery N and on the clock. A batchSeq issued but never accepted can be
+      issued again for other content when N is taken from the aggregator's accepted sequence alone and the observer's
+      clock had run ahead; D2 still accepts no attestation twice (per key, nothing at or below the last accepted
+      batchSeq; across keys, no sNonce twice), but the two batches may both be judged, or one refused as a replay with
+      its attestations lost. The same holds for a state lost together with its marker (the whole engine home lost, or
+      both deleted: a first start, its sequence resting on the clock), and for a power loss after a write whose
+      directory sync failed (status `writeError`): the file may then come back as of the last write whose directory sync
+      succeeded (possibly several writes older); the next sequence still starts above it at `max(last + 1, now · 2^16)`, so only a clock set back since can repeat a sequence.
+      An operator who sees `writeError` followed by a crash treats the state as suspect and applies item 6's recovery
+      with N from every source it lists.
     - The provenance walk and the open are not one atomic step: a trusted owner of a directory or symlink on the path
       can still swap the file between them (the opened descriptor is checked again, so only for another file owned by
       the node's user or root). Accepted (item 15).
