@@ -117,7 +117,9 @@ fn every_challenge_vector_as_a_miner_checks_it() {
             now: u(&ctx["now"]),
             c_nonce: arr(&ctx["cNonce"]),
             x: arr(&ctx["x"]),
-            config_fetch_only: ctx["configFetchOnly"].as_bool().unwrap_or(false),
+            // The vectors' configFetchOnly cases are the expired-file fetch path: both allowances.
+            accept_standby: ctx["configFetchOnly"].as_bool().unwrap_or(false),
+            skip_window: ctx["configFetchOnly"].as_bool().unwrap_or(false),
         };
         match (wire::miner_check_challenge(&c, &mc), v["expect"]["error"].as_str()) {
             (Ok(d), None) => assert_eq!(hex(&d), v["expect"]["challengeDigest"].as_str().unwrap(), "{name}"),

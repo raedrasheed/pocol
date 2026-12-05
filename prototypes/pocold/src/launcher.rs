@@ -1091,6 +1091,14 @@ impl Home {
                 // the invitation's seeds and bootstrap addresses.
                 discovery: { let mut d = node::Discovery::default(); d.env(false, false)?; d.outbound_env(false)?;
                     d.seeds = seeds; d.is_seed = is_seed; d.bootstrap = bootstrap; d.seeds_retired = invitation.seeds_retired(); d },
+                // Stage 4 PR B6: the presence check-in client (inert without `beacon`, which no build sets before compiled
+                // anchors, G3; then off until the miner consents). `pocol start` is the miner role; the apps start in
+                // the role saved in Settings and switch it with set_mode.
+                presence: Some(node::presence::checkin::Settings {
+                    home: self.path.clone(),
+                    miner_role: mining || crate::wallet::read_mode(&self.path) == crate::wallet::AppMode::Miner,
+                    tune: Default::default(),
+                }),
                 ..Default::default()
             },
         };
