@@ -664,7 +664,7 @@ impl<'a> Wallet<'a>{
                 let mut v=self.status(n);v["type"]=json!("mode");Ok(v)
             },
             Command::SetPresence{consent,disclosure_version}=>{
-                use crate::node::presence::client::{consent_path,write_consent,DISCLOSURE_VERSION};
+                use crate::node::presence::client::{withdraw_file,write_consent};
                 if consent{
                     // Giving consent needs the disclosure the user saw to be the current one, and the file saved.
                     write_consent(&self.home.path,true,disclosure_version).map_err(|e|format!("The location-sharing choice could not be saved: {e}"))?;
@@ -672,8 +672,7 @@ impl<'a> Wallet<'a>{
                 }else{
                     // Withdrawing always takes effect at once, even when storage fails: the file is rewritten, or
                     // removed (a missing file is off), and the running client stops for this run whatever happens.
-                    let saved=write_consent(&self.home.path,false,DISCLOSURE_VERSION).or_else(|e|match std::fs::remove_file(consent_path(&self.home.path)){
-                        Ok(())=>Ok(()),Err(x) if x.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(_)=>Err(e)});
+                    let saved=withdraw_file(&self.home.path);
                     // Saved: the client reads the file (off) at once. Not saved: off in memory for this run.
                     if saved.is_ok(){n.presence_consent_changed();}else{n.presence_withdraw();}
                     saved.map_err(|e|format!("Location sharing is off now, but the choice could not be saved, so it may come back after a restart: {e}"))?;

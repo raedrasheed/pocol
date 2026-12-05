@@ -461,8 +461,12 @@ struct World {
 }
 
 fn world(tag: &str, default_cfg: impl FnOnce(&Docs) -> Vec<u8>, chain_cfg: Option<Vec<u8>>, tune_edit: impl FnOnce(&mut Tune)) -> World {
+    world_back(tag, 60, default_cfg, chain_cfg, tune_edit)
+}
+/// `world` with the genesis `back` seconds ago (far back: the first blocks are old, so the node is not synced).
+fn world_back(tag: &str, back: u64, default_cfg: impl FnOnce(&Docs) -> Vec<u8>, chain_cfg: Option<Vec<u8>>, tune_edit: impl FnOnce(&mut Tune)) -> World {
     let guard = serial();
-    let c = devnet_cfg(60);
+    let c = devnet_cfg(back);
     let genesis = spec_of(&c).genesis_hash();
     let d = Docs::new(genesis);
     let dirs = Dirs::new(tag);
@@ -590,6 +594,10 @@ struct Script {
     drip: bool,
     /// The anchor of Challenges after a configuration fetch was served (the reconnect for the Presence).
     second_anchor: Option<([u8; 32], u64)>,
+    /// Busy (Result 1) only for a GetConfig whose haveSequence is the advertised one (the equal-sequence fetch).
+    busy_equal: bool,
+    /// Notices served only to an equal-sequence GetConfig.
+    equal_notices: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -728,9 +736,9 @@ fn serve(s: &mut TcpStream, sc: &Script, seen: &Mutex<Seen>) {
             let (status, retry_after, ticket) = sc.result.clone();
             send(s, &Msg::Result { status, retry_after, ticket });
         }
-        Some(Msg::GetConfig { .. }) => {
+        Some(Msg::GetConfig { have_sequence, .. }) => {
             seen.lock().unwrap().getconfigs += 1;
-            if sc.busy {
+            if sc.busy || (sc.busy_equal && have_sequence >= sc.seq) {
                 return send(s, &Msg::Result { status: 1, retry_after: 5, ticket: vec![] });
             }
             if let Some(doc) = &sc.config {
@@ -738,6 +746,11 @@ fn serve(s: &mut TcpStream, sc: &Script, seen: &Mutex<Seen>) {
             }
             for n in &sc.notices {
                 send(s, &Msg::Config { kind: 2, document: n.clone() });
+            }
+            if have_sequence >= sc.seq {
+                for n in &sc.equal_notices {
+                    send(s, &Msg::Config { kind: 2, document: n.clone() });
+                }
             }
         }
         Some(_) => {}
@@ -767,6 +780,8 @@ impl World {
             forge: None,
             drip: false,
             second_anchor: None,
+            busy_equal: false,
+            equal_notices: vec![],
         });
         self.net.name(host, &[ip]);
         self.net.route(ip, f.port);
@@ -1719,5 +1734,279 @@ fn garbage_in_incoming_records_no_refresh() {
     // A refresh file dated within range but far ahead in `next` is not trusted.
     std::fs::write(w.dirs.miner().join(checkin::REFRESH_FILE), format!("{{\"version\":1,\"last\":{},\"next\":{}}}", now(), now() + 400 * DAY)).unwrap();
     assert!(checkin::read_refresh(&w.dirs.miner(), now()).is_none());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// PR #135 review (Codex P2 findings and the owner's requirements).
+// ---------------------------------------------------------------------------------------------------------------
+
+fn passes(w: &World) -> u64 {
+    counter(&w.status(), "passes")
+}
+
+/// A retry and a failover queued beyond the round interval never make the client spin: while they wait, the client
+/// wakes only for them (and its consent re-read), uses no measurable CPU, and still cancels at once.
+#[test]
+fn delayed_tasks_beyond_the_interval_cause_no_busy_loop() {
+    let two = |d: &Docs| d.config_with(12, &[("obs-1", &["obs-1-active"], &["observer1.example.test:7470"]), ("obs-2", &["obs-2-active"], &["observer2.example.test:7470"])], |b| set_policy(b, "observersPerCheckin", 1));
+    let mut w = world("busyloop", two, None, |t| {
+        t.interval = Some(Duration::from_millis(100));
+        t.consent_reread = Duration::from_secs(1);
+        t.failover_min = Duration::from_secs(4);
+        t.failover_max = Duration::from_secs(4);
+    });
+    let rec = w.miner.address().0 .0;
+    let cfg = config::parse_body(&json::parse_envelope(&two(&w.d)).unwrap().0).unwrap();
+    let a = client::assign(&cfg, &rec, now(), &BTreeSet::new());
+    let (sticky, other) = (a.sticky[0].clone(), a.failover[0].clone());
+    let host = |id: &str| if id == "obs-1" { "observer1.example.test" } else { "observer2.example.test" };
+    let key = |id: &str| if id == "obs-1" { "obs-1-active" } else { "obs-2-active" };
+    let f = w.fake(&sticky, key(&sticky), host(&sticky), "203.0.114.10", 12);
+    let g = w.fake(&other, key(&other), host(&other), "203.0.114.20", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    // A retry 3 s ahead (Result 1 with retryAfter 3), far beyond the 100 ms interval.
+    f.edit(|s| s.result = (1, 3, vec![]));
+    w.wait("a retry queued", 20, |s| s["observers"][&sticky]["lastCode"] == "retry");
+    let (p0, c0) = (passes(&w), cpu_ticks("presence"));
+    w.run_for(Duration::from_millis(2500));
+    let (p1, c1) = (passes(&w), cpu_ticks("presence"));
+    eprintln!("B6-WAKEUPS retry pending 2.5 s: {} passes, {} CPU ticks", p1 - p0, c1 - c0);
+    assert!(p1 - p0 <= 8, "bounded wake-ups while a retry waits: {}", p1 - p0);
+    assert!(c1 - c0 <= 2, "negligible CPU: {}", c1 - c0);
+    // A failover 4 s ahead: the sticky observer refuses (Result 3).
+    f.edit(|s| s.result = (3, 0, vec![]));
+    w.wait("refused", 20, |s| s["observers"][&sticky]["lastCode"] == "refused");
+    let (p0, c0) = (passes(&w), cpu_ticks("presence"));
+    w.run_for(Duration::from_millis(2500));
+    let (p1, c1) = (passes(&w), cpu_ticks("presence"));
+    eprintln!("B6-WAKEUPS failover pending 2.5 s: {} passes, {} CPU ticks", p1 - p0, c1 - c0);
+    assert!(p1 - p0 <= 8, "bounded wake-ups while a failover waits: {}", p1 - p0);
+    assert!(c1 - c0 <= 2);
+    // The failover still happens, and a withdrawal still cancels at once.
+    w.wait("failover check-in", 20, |_| g.seen(|s| s.valid_presences) >= 1);
+    let t = Instant::now();
+    w.p().set_role(false);
+    w.wait("idle", 5, |s| s["state"] == "idle");
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+/// Unreachable earlier endpoints never crowd out a later one: each endpoint keeps up to four accepted addresses.
+#[test]
+fn a_later_endpoint_is_reached_when_earlier_ones_fail() {
+    let three = |d: &Docs| d.config_with(12, &[("obs-1", &["obs-1-active"], &["dead1.example.test:7470", "dead2.example.test:7470", "live.example.test:7470"])], |_| {});
+    let mut w = world("endpoints", three, None, |t| t.interval = Some(Duration::from_millis(300)));
+    w.net.name("dead1.example.test", &["203.0.114.31", "203.0.114.32", "203.0.114.33", "203.0.114.34"]);
+    w.net.name("dead2.example.test", &["203.0.114.41", "203.0.114.42", "203.0.114.43", "203.0.114.44"]);
+    let f = w.fake("obs-1", "obs-1-active", "live.example.test", "203.0.114.50", 12);
+    w.consent(true);
+    w.arm();
+    w.wait("checked in through the third endpoint", 30, |s| counter(s, "checkinsOk") >= 1);
+    assert!(f.seen(|s| s.valid_presences) >= 1);
+    let dialled = w.net.dialled.lock().unwrap().clone();
+    let first: Vec<String> = dialled.iter().take(9).map(|i| i.to_string()).collect();
+    eprintln!("B6-ENDPOINTS dial order {first:?}");
+    assert!(dialled.iter().filter(|i| i.to_string().starts_with("203.0.114.3")).count() >= 4, "every address of the first endpoint tried");
+    assert!(dialled.iter().any(|i| i.to_string() == "203.0.114.50"));
+    assert!(dialled.len() <= 64);
+}
+
+/// A busy newer-sequence fetch keeps its own retry: the check-in after it succeeds, and the retry (no new round for
+/// an hour) still fetches and adopts the configuration.
+#[test]
+fn a_busy_newer_fetch_is_retried_after_the_check_in() {
+    let mut w = world("retry-newer", |d| d.config(12), None, |t| t.interval = Some(Duration::from_secs(3600)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    f.edit(|s| {
+        s.seq = 13;
+        s.busy = true;
+        s.config = Some(w.d.config(13));
+    });
+    // A new round now (the role switched off and on), not in an hour.
+    w.p().set_role(false);
+    w.wait("idle", 5, |s| s["state"] == "idle");
+    w.run_for(Duration::from_millis(300));
+    let (g, ok) = (f.seen(|s| s.getconfigs), counter(&w.status(), "checkinsOk"));
+    w.p().set_role(true);
+    w.wait("busy fetch, then the check-in", 20, |s| f.seen(|x| x.getconfigs) > g && counter(s, "checkinsOk") > ok);
+    assert_eq!(w.view().sequence, 12);
+    f.edit(|s| s.busy = false);
+    let t = Instant::now();
+    let st = w.wait("the retry adopted 13", 20, |s| s["config"]["sequence"] == 13);
+    assert!(counter(&st, "fetchRetries") >= 1);
+    eprintln!("B6-FETCH-RETRY newer: adopted {} ms after the busy answer cleared", t.elapsed().as_millis());
+}
+
+/// A busy equal-sequence (notice) fetch keeps its own retry too: its notice arrives without a new round.
+#[test]
+fn a_busy_notice_fetch_is_retried_after_the_check_in() {
+    let mut w = world("retry-equal", |d| d.config(12), None, |t| t.interval = Some(Duration::from_secs(3600)));
+    let revoked = w.d.addr("obs-4-active");
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    f.edit(|s| {
+        s.busy_equal = true;
+        s.equal_notices = vec![w.d.notice(revoked)];
+    });
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in after a busy notice fetch", 20, |s| counter(s, "checkinsOk") >= 1 && counter(s, "fetchRetries") >= 1);
+    assert!(!w.view().revoked.contains_key(&revoked));
+    f.edit(|s| s.busy_equal = false);
+    w.wait("the retry fetched the notice", 20, |s| counter(s, "notices") >= 1);
+    assert!(w.view().revoked.contains_key(&revoked));
+}
+
+/// A corrupt `presence-limits.json` reads as empty: at most one fetch of a refused document per observer, then
+/// the ban holds and the file is rewritten valid.
+#[test]
+fn a_corrupt_limits_file_causes_no_retry_storm() {
+    let mut w = world("corrupt-limits", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(200)));
+    w.adopt_via_bootstrap_fallback();
+    let World { c, dirs, d, br, blocks, n, compiled, net, tune, miner, default_doc, _serial } = w;
+    drop(n);
+    std::fs::write(dirs.miner().join(checkin::LIMITS_FILE), b"{\"version\":1,\"observers\":{\"obs-1\":{\"fetched\":\"x\",").unwrap();
+    let n = open_miner(&c, &dirs, &compiled, Some(tune.clone()), true);
+    let mut w = World { c, dirs, d, br, blocks, n, compiled, net, tune, miner, default_doc, _serial };
+    w.settle();
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 13);
+    let mut bad = w.d.config(13);
+    let k = bad.len() / 2;
+    bad[k] ^= 1;
+    f.edit(|s| s.config = Some(bad));
+    w.arm();
+    w.wait("refused once", 20, |s| counter(s, "configRefused") == 1);
+    let g = f.seen(|s| s.getconfigs);
+    w.run_for(Duration::from_secs(3));
+    let s = w.status();
+    eprintln!("B6-LIMITS corrupt file: {} GetConfig, {} check-ins in 3 s", f.seen(|s| s.getconfigs), counter(&s, "checkinsOk"));
+    assert_eq!(f.seen(|s| s.getconfigs), g, "no retry storm after a corrupt limits file");
+    let rows = checkin::read_limits(&w.dirs.miner(), now());
+    assert!(rows.iter().any(|(id, l)| id == "obs-1" && l.fetched == Some(13) && l.ban_until.is_some()), "rewritten valid: {rows:?}");
+}
+
+/// Withdrawal when the consent file can be neither rewritten nor removed: `withdraw_file` reports it, the running
+/// client stops in memory at once, and after a restart the file (still on) is read again: that is the documented
+/// limitation, and the wallet's error says so. Needs an immutable file (Linux `chattr +i`); skipped where the test
+/// user cannot set one.
+#[test]
+fn withdrawal_when_the_consent_file_cannot_be_changed() {
+    let mut w = world("immutable", |d| d.config(12), None, |t| t.interval = Some(Duration::from_millis(300)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    let path = client::consent_path(&w.dirs.miner());
+    let locked = std::process::Command::new("chattr").arg("+i").arg(&path).status().is_ok_and(|s| s.success());
+    if !locked {
+        eprintln!("B6-WITHDRAW skipped: cannot make the consent file immutable here");
+        return;
+    }
+    struct Unlock(PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("chattr").arg("-i").arg(&self.0).status();
+        }
+    }
+    let _unlock = Unlock(path.clone());
+    let r = client::withdraw_file(&w.dirs.miner());
+    assert!(r.is_err(), "neither rewritten nor removed");
+    assert!(client::read_consent(&w.dirs.miner()), "the file still says on");
+    w.p().withdraw();
+    w.run_for(Duration::from_millis(300));
+    let h = f.seen(|s| s.hellos);
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(f.seen(|s| s.hellos), h, "stopped in memory for this run");
+    assert_eq!(w.status()["state"], "idle");
+    // Restart: the file is read again (still on).
+    let World { c, dirs, d, br, blocks, n, compiled, net, tune, miner, default_doc, _serial } = w;
+    drop(n);
+    let n = open_miner(&c, &dirs, &compiled, Some(tune.clone()), true);
+    let mut w = World { c, dirs, d, br, blocks, n, compiled, net, tune, miner, default_doc, _serial };
+    w.settle();
+    w.arm();
+    let s = w.wait("on again after the restart", 20, |s| s["state"] == "active");
+    eprintln!("B6-WITHDRAW after a restart with an unchangeable file: state {}", s["state"]);
+}
+
+/// A pending fetch retry never postpones the next check-in: rounds keep their interval while the fetch stays busy,
+/// and the fetch retries of one observer and round stay at two (each check-in round then fetches once itself).
+#[test]
+fn a_pending_fetch_retry_never_postpones_rounds_and_retries_stay_bounded() {
+    let mut w = world("retry-bounds", |d| d.config(12), None, |t| t.interval = Some(Duration::from_secs(1)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    f.edit(|s| {
+        s.seq = 13;
+        s.busy = true;
+    });
+    let ok = counter(&w.status(), "checkinsOk");
+    let t = Instant::now();
+    w.wait("rounds keep coming while a fetch retry waits", 10, |s| counter(s, "checkinsOk") >= ok + 3);
+    eprintln!("B6-RETRY-CADENCE 3 check-ins in {} ms with the fetch busy (interval 1 s, retryAfter 5 s)", t.elapsed().as_millis());
+    assert!(t.elapsed() < Duration::from_secs(6));
+    // Bounded: with rounds every second, each round fetches once (the 13 is still newer and not consumed); fetch
+    // retries are taken over by the rounds, never piling up.
+    let (g0, r0) = (f.seen(|s| s.getconfigs), counter(&w.status(), "fetchRetries"));
+    w.run_for(Duration::from_secs(4));
+    let (g1, r1) = (f.seen(|s| s.getconfigs), counter(&w.status(), "fetchRetries"));
+    let rounds = 4 + 1;
+    eprintln!("B6-RETRY-CADENCE 4 s busy: {} GetConfig, {} fetch retries queued", g1 - g0, r1 - r0);
+    assert!(g1 - g0 <= rounds + 2, "at most one fetch per round plus two retries: {}", g1 - g0);
+}
+
+/// Busy for good, with no new round for an hour: the original fetch and at most two retries, then nothing.
+#[test]
+fn fetch_retries_stop_after_two() {
+    let mut w = world("retry-two", |d| d.config(12), None, |t| t.interval = Some(Duration::from_secs(3600)));
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    w.adopt_via_bootstrap(12);
+    w.wait("check-in", 20, |s| counter(s, "checkinsOk") >= 1);
+    f.edit(|s| {
+        s.seq = 13;
+        s.busy = true;
+    });
+    w.p().set_role(false);
+    w.wait("idle", 5, |s| s["state"] == "idle");
+    w.run_for(Duration::from_millis(300));
+    let g = f.seen(|s| s.getconfigs);
+    w.p().set_role(true);
+    w.run_for(Duration::from_secs(16));
+    let n = f.seen(|s| s.getconfigs) - g;
+    eprintln!("B6-RETRY-TWO busy for good: {n} GetConfig in 16 s");
+    assert_eq!(n, 3, "the fetch and two retries");
+    assert_eq!(w.view().sequence, 12);
+}
+
+/// Not synced (the head is old): the client neither polls nor touches the disk every few seconds, and a fresh head
+/// wakes it at once.
+#[test]
+fn a_node_that_is_not_synced_sleeps_until_a_fresh_head() {
+    let mut w = world_back("unsynced", 3_000, |d| d.config(12), None, |t| {
+        t.interval = Some(Duration::from_millis(300));
+        t.consent_reread = Duration::from_secs(5);
+    });
+    let f = w.fake("obs-1", "obs-1-active", "observer1.example.test", "203.0.114.10", 12);
+    // The observer is synced: its anchor is a fresh block this lagging miner does not have (unknown, not refused).
+    f.edit(|s| s.anchor = ([0x77; 32], now() - 5));
+    // Adopted over the bootstrap fetch (allowed while not synced), then no check-in.
+    w.consent(true);
+    w.arm();
+    w.wait("adopted, not synced", 20, |s| s["config"]["source"] == "adopted" && s["gate"]["synced"] == false);
+    w.run_for(Duration::from_millis(500));
+    let (p0, h0, c0) = (passes(&w), f.seen(|s| s.hellos), cpu_ticks("presence"));
+    w.run_for(Duration::from_secs(4));
+    let (p1, h1, c1) = (passes(&w), f.seen(|s| s.hellos), cpu_ticks("presence"));
+    eprintln!("B6-UNSYNCED 4 s not synced: {} passes, {} Hellos, {} CPU ticks", p1 - p0, h1 - h0, c1 - c0);
+    assert!(p1 - p0 <= 2, "no polling while not synced: {}", p1 - p0);
+    assert_eq!(h1, h0, "no check-in while not synced");
+    // A fresh head wakes it: the check-in follows promptly, well before the next re-read.
+    w.tick();
+    let head = w.br.head();
+    f.edit(|s| s.anchor = head);
+    let t = Instant::now();
+    w.wait("checked in after the fresh head", 20, |s| counter(s, "checkinsOk") >= 1);
+    eprintln!("B6-UNSYNCED check-in {} ms after the fresh head", t.elapsed().as_millis());
+    assert!(t.elapsed() < Duration::from_secs(3), "woken by the head, not by the 5 s re-read");
 }
 

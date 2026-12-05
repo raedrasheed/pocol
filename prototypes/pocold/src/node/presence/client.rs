@@ -110,6 +110,17 @@ pub fn write_consent(home: &Path, on: bool, version: u64) -> Result<(), String> 
     super::store::write_atomic(&path, &tmp, &consent_bytes(on, version)).map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Withdraws consent on disk: the file rewritten as off, or else removed (a missing file is off; one already missing
+/// counts as done). Err only when neither worked: the file may still say on, so the caller also stops the running
+/// client in memory, and a restart would read the file again.
+pub fn withdraw_file(home: &Path) -> Result<(), String> {
+    write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| match std::fs::remove_file(consent_path(home)) {
+        Ok(()) => Ok(()),
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(e),
+    })
+}
+
 /// A small file's bytes, opened without following a symlink and without blocking on a FIFO, only if it is a regular
 /// file of at most `max` bytes; None otherwise (missing, unreadable, too large, not regular).
 pub fn read_small(path: &Path, max: usize) -> Option<Vec<u8>> {

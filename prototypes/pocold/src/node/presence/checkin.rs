@@ -43,6 +43,10 @@ pub const INCOMING_DIR: &str = "incoming";
 /// Incoming files examined and processed per pass, and directory entries scanned per pass (A7: bounded).
 pub const INCOMING_PER_PASS: usize = 8;
 pub const INCOMING_SCAN_MAX: usize = 256;
+/// Endpoints per observer entry (§8.4: 1 to 4).
+pub const ENDPOINTS_MAX: usize = 4;
+/// Addresses tried for one observer in one attempt: the cached one and up to DIAL_MAX per endpoint.
+pub const ADDRESSES_MAX: usize = 1 + ENDPOINTS_MAX * client::DIAL_MAX;
 /// Notices served with one fetch (B5 serves at most 16) plus the configuration.
 pub const FETCH_FRAMES_MAX: usize = 17;
 /// The client thread's and the resolver helper's stacks.
@@ -172,6 +176,9 @@ pub struct HeadFacts {
 struct Counters {
     rounds: AtomicU64,
     attempts: AtomicU64,
+    /// Scheduler passes (each reads the consent file and scans `incoming/` once): the client's wake-ups.
+    passes: AtomicU64,
+    fetch_retries: AtomicU64,
     checkins_ok: AtomicU64,
     checkins_refused: AtomicU64,
     fetches: AtomicU64,
@@ -371,16 +378,23 @@ impl Link {
         c.hook_micros_max.fetch_max(us, Ordering::Relaxed);
         match r {
             Ok(f) => {
-                let flip = {
+                let (flip, resynced) = {
                     let mut cur = lock(&self.shared.facts);
                     let flip = cur.eligible != f.eligible || cur.record != f.record;
+                    // A head that brings the synced inputs back (a signed block in the window again, or a fresh head
+                    // after a stale one) wakes a client waiting as not-synced; other heads wake nothing.
+                    let now = now_s();
+                    let stale = |ts: u64| now.saturating_sub(ts) >= client::HEAD_MAX_AGE;
+                    let resynced = (f.signed_in_window && !cur.signed_in_window) || (stale(cur.ts) && !stale(f.ts));
                     *cur = Arc::new(f);
-                    flip
+                    (flip, resynced)
                 };
                 if flip {
                     // Eligibility lost cancels at once; gained wakes the client.
                     let lost = !lock(&self.shared.facts).eligible;
                     self.shared.signal(lost);
+                } else if resynced {
+                    self.shared.signal(false);
                 }
             }
             Err(_) => {
@@ -424,7 +438,7 @@ impl Link {
         if let Value::Object(m) = &mut v {
             m.insert(
                 "counters".into(),
-                json!({"rounds":l(&c.rounds),"attempts":l(&c.attempts),"checkinsOk":l(&c.checkins_ok),"checkinsRefused":l(&c.checkins_refused),"fetches":l(&c.fetches),"configRefused":l(&c.config_refused),
+                json!({"rounds":l(&c.rounds),"attempts":l(&c.attempts),"passes":l(&c.passes),"fetchRetries":l(&c.fetch_retries),"checkinsOk":l(&c.checkins_ok),"checkinsRefused":l(&c.checkins_refused),"fetches":l(&c.fetches),"configRefused":l(&c.config_refused),
                     "adopted":l(&c.adopted),"notices":l(&c.notices),"failovers":l(&c.failovers),"challengeRefused":l(&c.challenge_refused),"anchorCanonical":l(&c.anchor_canonical),"anchorUnknown":l(&c.anchor_unknown),"anchorNotCanonical":l(&c.anchor_not_canonical),
                     "connectFailed":l(&c.connect_failed),"dnsFailed":l(&c.dns_failed),"dnsLateDiscarded":l(&c.dns_late_discarded),"cancelled":l(&c.cancelled),
                     "incomingProcessed":l(&c.incoming_processed),"incomingAdopted":l(&c.incoming_adopted),"bytesOut":l(&c.bytes_out),"bytesIn":l(&c.bytes_in)}),
@@ -566,6 +580,10 @@ enum Mode {
     Bootstrap,
     /// A configuration fetch only: the expired path (windows ignored).
     Expired,
+    /// A configuration or notice fetch only, under the adopted configuration: the retry of a fetch the observer
+    /// answered busy (Result 1) during a check-in round, scheduled on its own so the check-in that followed does not
+    /// lose it.
+    FetchRetry,
 }
 
 struct Task {
@@ -610,6 +628,10 @@ struct Client {
     seen_kind: &'static str,
     /// Why `incoming/` is not read (None: read normally), shown in status.
     incoming_state: Option<&'static str>,
+    /// A fetch in the current attempt was answered busy: (observer, retryAfter seconds).
+    fetch_busy: Option<(String, u64)>,
+    /// The last round found the node not synced.
+    was_unsynced: bool,
 }
 
 static NO_REVOKED: BTreeMap<[u8; 20], RevokedKey> = BTreeMap::new();
@@ -658,6 +680,8 @@ impl Client {
             reason: "starting",
             seen_kind: "none",
             incoming_state: None,
+            fetch_busy: None,
+            was_unsynced: false,
         }
     }
 
@@ -710,6 +734,7 @@ impl Client {
     /// One pass: the gate, the incoming files, the marker, then the next due task or round. Returns how long to wait
     /// (None: until signalled).
     fn tick(&mut self) -> Option<Duration> {
+        self.sh.counters.passes.fetch_add(1, Ordering::Relaxed);
         let gen = self.sh.generation.load(Ordering::SeqCst);
         let (gi, view) = self.gate_input(false);
         let g = client::gate(&gi);
@@ -770,7 +795,9 @@ impl Client {
         self.incoming(gen);
         self.marker(&source, &view);
         let now = Instant::now();
-        if self.tasks.is_empty() && self.next_round.is_none_or(|t| now >= t) {
+        // A round is planned when nothing but fetch retries is queued: a pending fetch retry never postpones the next
+        // check-in (the round takes it over for the observers it contacts).
+        if self.tasks.iter().all(|q| q.mode == Mode::FetchRetry) && self.next_round.is_none_or(|t| now >= t) {
             self.plan(&gi, &source, &view);
         }
         // The task due first (tasks are queued with different times: a retry later than a failover queued after it).
@@ -783,7 +810,14 @@ impl Client {
         let (gi, view) = self.gate_input(false);
         let source = self.source_of(&view);
         self.publish(&gi, &source, &view);
-        let next = self.tasks.iter().map(|t| t.at).min().into_iter().chain(self.next_round).min();
+        // The next wake-up: the first queued task; `next_round` only when no task is queued (a round is planned only
+        // then, so a past `next_round` behind a later retry or failover must not wake the client again and again).
+        let first = self.tasks.iter().map(|t| t.at).min();
+        let next = if self.tasks.iter().all(|q| q.mode == Mode::FetchRetry) {
+            first.into_iter().chain(self.next_round).min()
+        } else {
+            first
+        };
         let wait = next.map_or(self.sh.s.tune.consent_reread, |t| t.saturating_duration_since(Instant::now()));
         Some(wait.min(self.sh.s.tune.consent_reread))
     }
@@ -810,13 +844,27 @@ impl Client {
         match source {
             Source::Adopted(cfg) => {
                 if !client::gate(gi).check_in {
-                    // Not synced: no check-in now; looked at again shortly.
+                    // Not synced: no check-in now. The head hook wakes the client when a head brings the synced inputs
+                    // back; otherwise it looks again at its regular re-read (a minute), never in a tight poll.
                     self.reason = "not-synced";
-                    self.next_round = Some(now + Duration::from_secs(5).min(self.sh.s.tune.consent_reread));
+                    self.was_unsynced = true;
+                    // Only the beacon walk behind a fresh, signed head (it catches up within seconds, and nothing wakes
+                    // the client when it does): looked at again in 5 s. Otherwise no round booked: the next pass (a
+                    // head's wake-up, a signal or the regular re-read) plans again.
+                    let walk_only = !gi.beacon_at_head && gi.signed_in_window && gi.head_age_sec.is_some_and(|a| a < client::HEAD_MAX_AGE);
+                    self.next_round = walk_only.then(|| now + Duration::from_secs(5).min(self.sh.s.tune.consent_reread));
+                    return;
+                }
+                if std::mem::take(&mut self.was_unsynced) {
+                    // Synced again: the round comes within the start delay, so nodes that waited out a network-wide
+                    // stall do not all check in at the same instant.
+                    self.next_round = Some(now + between(Duration::ZERO, self.sh.s.tune.first_delay));
                     return;
                 }
                 let a = client::assign(cfg, &record, now_s(), revoked);
                 self.reason = "checking-in";
+                // The round's check-ins fetch again first: their observers' pending fetch retries are taken over.
+                self.tasks.retain(|q| !(q.mode == Mode::FetchRetry && a.sticky.contains(&q.id)));
                 self.round_failover = a.failover.clone();
                 for id in a.sticky {
                     self.tasks.push_back(Task { id, at: now, mode: Mode::CheckIn, retries: 0 });
@@ -871,16 +919,37 @@ impl Client {
             Source::Expired(_) => Mode::Expired,
             Source::None(_) => return,
         };
-        if t.mode != expected {
+        if t.mode != expected && !(t.mode == Mode::FetchRetry && expected == Mode::CheckIn) {
             return;
         }
         let Some(entry) = client::entry(cfg, &t.id).cloned() else { return };
         let seq = view.as_ref().map_or(0, |v| v.sequence);
         if self.obs.get(&t.id).is_some_and(|o| o.unusable_at == Some(seq)) {
+            if t.mode == Mode::FetchRetry {
+                return;
+            }
             return self.failover(&t, cfg);
         }
         self.sh.counters.attempts.fetch_add(1, Ordering::Relaxed);
+        self.fetch_busy = None;
         let out = self.connect_and_run(&entry, t.mode, gen, cfg, view);
+        // A busy fetch inside a check-in round (newer or equal sequence) keeps its own retry, whatever the check-in
+        // that followed did: at most two per observer and round, after retryAfter (capped) plus up to 10% jitter.
+        // It runs under the same gate, generation and configuration checks, and is dropped with the round.
+        let busy = self.fetch_busy.take();
+        if let (Some((id, after)), Mode::CheckIn | Mode::FetchRetry) = (busy, t.mode) {
+            // The check-in's own retries (each fetched again) count against the same two.
+            let retries = t.retries;
+            let already = self.tasks.iter().any(|q| q.id == id && q.mode == Mode::FetchRetry);
+            // A check-in that is itself retried (it fetches again first) needs no separate fetch retry.
+            let covered = t.mode == Mode::CheckIn && matches!(out, Outcome::Reacted(Reaction::RetrySame(_))) && t.retries < 2;
+            if retries < 2 && !already && !covered && !matches!(out, Outcome::Cancelled | Outcome::Adopted) {
+                let d = Duration::from_secs(after.min(cfg.policy.retry_cap_sec).min(wire::RETRY_CAP));
+                let at = Instant::now() + d + between(Duration::ZERO, d / 10);
+                self.sh.counters.fetch_retries.fetch_add(1, Ordering::Relaxed);
+                self.tasks.push_back(Task { id, at, mode: Mode::FetchRetry, retries: retries + 1 });
+            }
+        }
         *lock(&self.sh.last_outcome) = match &out {
             Outcome::Reacted(r) => format!("{r:?}"),
             o => format!("{o:?}"),
@@ -890,7 +959,14 @@ impl Client {
             Outcome::Cancelled => {}
             Outcome::Adopted => {
                 self.backoff = Duration::ZERO;
-                self.next_round = Some(Instant::now());
+                // After a check-in round's fetch: a fresh round now. After a fetch retry (the record already checked
+                // in this interval): the next round within the start delay, set by the configuration change.
+                if t.mode != Mode::FetchRetry {
+                    self.next_round = Some(Instant::now());
+                } else {
+                    // The next pass at once: it sees the new configuration and books the round within the start delay.
+                    *lock(&self.sh.woken) = true;
+                }
                 if t.mode == Mode::CheckIn {
                     // The new configuration may change the sticky set: a fresh round at once.
                     self.tasks.clear();
@@ -900,6 +976,8 @@ impl Client {
                 self.expired_ended = Some(cfg.sequence);
                 self.tasks.clear();
             }
+            // A fetch retry's own result changes nothing else (its next retry, if any, is queued above).
+            Outcome::Reacted(_) if t.mode == Mode::FetchRetry => {}
             Outcome::Reacted(r) => {
                 let o = self.obs.entry(t.id.clone()).or_default();
                 match r {
@@ -938,7 +1016,8 @@ impl Client {
 
     /// The next observer in failover order not tried in this round, after 30–90 s.
     fn failover(&mut self, t: &Task, _cfg: &Config) {
-        if self.round_failover.is_empty() {
+        // A fetch retry belongs to its observer: it never moves to another one.
+        if self.round_failover.is_empty() || t.mode == Mode::FetchRetry {
             return;
         }
         let id = self.round_failover.remove(0);
@@ -997,9 +1076,11 @@ impl Client {
             if self.sh.generation.load(Ordering::SeqCst) != gen {
                 return Err("cancelled");
             }
-            for ip in client::dial_list(&ips, allow) {
+            // Up to DIAL_MAX accepted addresses of each endpoint (the answer filter's own bound), deduplicated, so a
+            // later endpoint is never crowded out by earlier ones; at most ADDRESSES_MAX in all.
+            for ip in client::dial_list(&ips, allow).into_iter().take(client::DIAL_MAX) {
                 let a = SocketAddr::new(ip, port);
-                if !out.contains(&a) && out.len() < client::DIAL_MAX + 1 {
+                if !out.contains(&a) && out.len() < ADDRESSES_MAX {
                     out.push(a);
                 }
             }
@@ -1206,10 +1287,18 @@ impl Client {
         let banned = client::banned(o.ban_until, wall);
         let newer = c.config_sequence > stored && o.fetched != Some(c.config_sequence) && !banned;
         let equal_due = c.config_sequence == stored
-            && mode == Mode::CheckIn
+            && matches!(mode, Mode::CheckIn | Mode::FetchRetry)
             && !banned
             && client::equal_due(o.last_equal_fetch, wall, cfg.policy.config_fetch_sec);
         match mode {
+            Mode::FetchRetry => {
+                if !(newer || equal_due) {
+                    // Nothing left to fetch here (done meanwhile, consumed, or banned): close.
+                    self.obs.entry(entry.id.clone()).or_default().last_code = "nothing-to-fetch";
+                    return Some(Outcome::Reacted(Reaction::Done));
+                }
+                Some(self.fetch(s, entry, c.config_sequence, stored, view, mode, gen))
+            }
             Mode::Bootstrap | Mode::Expired => {
                 if !newer {
                     // Nothing newer here (signed by the observer); the source path tries another observer later.
@@ -1426,6 +1515,9 @@ impl Client {
                 // Result ends the fetch like any other stray message (the frames' verdicts stand).
                 Ok(Msg::Result { status: 1, retry_after, .. }) if frames == 0 => {
                     self.note(&entry.id, "fetch-busy");
+                    if matches!(mode, Mode::CheckIn | Mode::FetchRetry) {
+                        self.fetch_busy = Some((entry.id.clone(), retry_after.clamp(5, wire::RETRY_CAP)));
+                    }
                     return Outcome::Reacted(Reaction::RetrySame(retry_after.clamp(5, wire::RETRY_CAP)));
                 }
                 Err("closed") => break true,
@@ -1441,7 +1533,7 @@ impl Client {
         // The opportunity is consumed only by a judged configuration or a clean close (B3); a transport failure keeps
         // it. Kept across restarts (A8 note): a restart is no way around these limits.
         let before = (o.fetched, o.ban_until, o.last_equal_fetch);
-        if mode == Mode::CheckIn && advertised == stored && (clean || judged) {
+        if matches!(mode, Mode::CheckIn | Mode::FetchRetry) && advertised == stored && (clean || judged) {
             o.last_equal_fetch = Some(wall);
         }
         if judged || (clean && !adopted && frames == 0 && advertised > stored) {

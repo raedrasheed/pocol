@@ -1857,8 +1857,10 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    fetch first (a newer advertised sequence, or the equal-sequence notice fetch at most once per observer per
    `configFetchSec`) and then checks in on a new connection.
 6. **Endpoints, DNS and the answer filter (A5; §8.9).** The cached address that last produced a verified Challenge
-   (24 hours, memory only) first, then each endpoint: literals and resolved answers, each through the answer filter
-   (`client::dial_list`, at most 4 addresses); the filter is applied again to every address dialled. Names go to the one
+   (24 hours, memory only) first, then each endpoint in order: literals and resolved answers, each through the answer
+   filter (`client::dial_list`), up to 4 accepted addresses per endpoint, deduplicated, so an unreachable earlier
+   endpoint never crowds out a later one (at most 17 addresses per observer: the cached one and 4 for each of at most
+   4 endpoints); the filter is applied again to every address dialled. Names go to the one
    resolver helper with one lookup outstanding under a 10 s deadline per round; while a hung lookup is outstanding,
    later ones fail at once (`dns-busy`): no second resolver thread is ever started. Answers of abandoned lookups are
    discarded by request id (`dnsLateDiscarded`), and a gate, key, consent or configuration change between a lookup and
@@ -1883,7 +1885,21 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    stand). The equal-sequence notice fetch honours the 24-hour ban too. A fetch cancelled by a gate change consumes
    nothing and counts as no failure. Tasks run in the order they are due; work planned under another configuration
    or source kind is dropped (so `skip_window` is never used outside the expired path), and the next round comes
-   within the start delay (never at once, so nodes restarted or reconfigured together stay spread out).
+   within the start delay (never at once, so nodes restarted or reconfigured together stay spread out). A new round
+   is planned only when no check-in, failover or path task is queued, so the client then sleeps until the first queued
+   task (a retry or a failover may lie beyond the interval), and only otherwise until the next round: it never wakes
+   repeatedly for a round it cannot plan yet. A configuration or notice fetch answered busy (Result 1) inside a
+   check-in round (newer or equal sequence) gets its own retry, fetch-only, after `retryAfter` (capped at
+   `retryCapSec`) plus up to 10% jitter, whatever the check-in that followed did; it presents no ticket, sends no
+   Presence, never moves to another observer, honours the ban and the fetch opportunity like any fetch, and is
+   dropped with the round when the gate, the configuration or the source changes. The check-in's own retries count
+   against the same limit: the fetch and at most two retries per observer and round. A pending fetch retry never
+   postpones the next round; that round takes it over for the observers it checks in with (they fetch again first).
+   An adoption by a fetch retry starts the next round within the start delay, not at once. Not synced, the client
+   books no round and sleeps until its regular re-read (a minute) or until a head brings the synced inputs back (a
+   signed block in the window again, or a fresh head after a stale one), which wakes it; when only the beacon walk
+   is behind a fresh, signed head it looks again after 5 s. Once synced again, the round comes within the start
+   delay, so nodes waking from a network-wide stall stay spread out.
 8. **Consent and disclosure (A9, B10).** `presence.json` as §8.13, written atomically (private temporary file, sync,
    rename, directory sync). `client::DISCLOSURE_VERSION` = 1 and `client::DISCLOSURE_EN` (revision 5 §5.3 with the
    points A9 lists: optional; the observer sees the connection's IP only to determine its country; no raw IP in any
@@ -1893,9 +1909,12 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    `yes`. Nothing is preselected. There is no `pocol presence import` or `inspect` (B10). The client reads the file
    at every pass (at least once a minute), before and after every dial and immediately before every Presence, so a
    withdrawal written by any process stops it before its next connection; `set_presence` also wakes it at once. A
-   withdrawal always takes effect: when the file cannot be rewritten it is removed (a missing file is off); when even
-   that fails, the running client stays off for the rest of the run whatever the file says, until consent is given
-   and saved again through `set_presence` (or the node restarts).
+   withdrawal always takes effect: when the file cannot be rewritten it is removed (a missing file is off;
+   `client::withdraw_file`, used by the wallet and the CLI); when even that fails, the running client stays off for
+   the rest of the run whatever the file says, until consent is given and saved again through `set_presence`, and the
+   wallet and CLI report that the choice could not be saved. A restart reads the file again: if it still says on,
+   sharing resumes (tested with an immutable file). No other store can keep the choice when the engine home refuses
+   both writes and deletes; the user is told so at the time.
 9. **Status (A6).** `pocol_status.presence` and the wallet's `presence` field: the gate with each input, the
    configuration source, sequence, expiry and the hold, the sticky and failover ids, per observer the last success,
    failure and code and whether a ticket is held, the counters (rounds, attempts, check-ins, fetches, adoptions,
@@ -1924,8 +1943,10 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     restart is no way around the fetch limits (A8, documented in the decision record), `presence-limits.json`: per
     observer id at most the consumed advertised sequence, the end of a fetch ban and the last equal-sequence fetch time
     (no address, ticket or key; at most 128 ids and 16 KiB; a ban further ahead than its 24-hour span and a fetch time
-    ahead of the clock are clamped; a corrupt file reads as empty). Tickets, assignments, retry state, cached addresses
-    and observer selection are memory only.
+    ahead of the clock are clamped; a corrupt file reads as empty, which allows at most one fetch per observer and
+    advertised sequence, exactly as on a first start, and is then rewritten valid; tested: one fetch of a refused
+    document, then none). Tickets, assignments, retry state, cached addresses and observer selection are memory
+    only.
 12. **The mining key (B11).** `Node::set_mining_key` hands the client one copy (`Arc<Key>`; k256's signing key is
     zeroized on drop), created through `Zeroizing` and dropped when mining is disarmed; it is never logged or
     persisted. Immediately before signing a Presence the client checks the gate again (consent read from the file),
@@ -1937,7 +1958,10 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     observer's side saw the connection close 1–2 ms after the withdrawal; the marker removed within 5 ms). The head
     hook over a 200-block synchronization: mean 11 µs, at most 63–67 µs per head; a reorganization replaced the
     window. With the gate closed by consent the client used no measurable CPU over 3 s; with the key disarmed it waits
-    without wake-ups. One check-in with a configuration fetch and its notice fetch: about 0.6 KB out and 2.8 KB in.
+    without wake-ups. With a retry or a failover queued beyond the round interval, 2 wake-ups and no measurable CPU
+    in 2.5 s (the earlier scheduler spun: about half a core); not synced, none in 4 s, and the check-in follows the
+    fresh head within the start delay. One check-in with a configuration fetch and its notice
+    fetch: about 0.6 KB out and 2.8 KB in.
 14. **A13.** `resources::presence_threads` (2) and `presence_memory` (`checkin::memory_bound`, 4,956,241 bytes: three
     Config frames and a parse of one, an incoming file, the consent, marker, refresh and limits files, four parsed
     configurations, three beacon views the client may keep alive at their bound (`VIEW_BYTES`, the revoked set at its
