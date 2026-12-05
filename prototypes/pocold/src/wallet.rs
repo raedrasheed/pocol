@@ -68,6 +68,10 @@ pub enum Command {
     Stop,
     /// The device role chosen in Settings: "wallet" (only) or "miner" (wallet and miner).
     SetMode { mode:AppMode },
+    /// Stage 4 PR B6 (VA-SPEC §8.13): the miner's location-sharing consent, given or withdrawn after the disclosure
+    /// `disclosure_version` was shown (only the current DISCLOSURE_VERSION is accepted; withdrawing never needs it to
+    /// match). Never preselected: nothing is shared until this is sent with `consent: true`.
+    SetPresence { consent:bool, disclosure_version:u64 },
 }
 /// The device role (owner decision of 2026-11-16): wallet only (the default: the local node validates and never mines)
 /// or wallet and miner (mining available, still off until the user enables it).
@@ -618,6 +622,12 @@ impl<'a> Wallet<'a>{
             // Why peers were refused (VA-SPEC §2.5, attack A2-6), so the wallet can tell a lagging node what to do.
             "incompatiblePeers":diag["incompatiblePeers"],"lastIncompatibleReason":diag["lastIncompatibleReason"]});
         if let Some(Value::Object(fields))=v3{for (k,v) in fields{status[k]=v;}}
+        // Stage 4 PR B6: the location-sharing choice and the client's state (no address, ticket or key in it).
+        {
+            use crate::node::presence::client::{read_consent,DISCLOSURE_VERSION};
+            status["presence"]=json!({"consent":read_consent(&self.home.path),"disclosureVersion":DISCLOSURE_VERSION,
+                "available":n.presence_status().is_some(),"client":n.presence_status()});
+        }
         crate::network_display::annotate(status)
     }
     pub fn handle(&mut self,n:&mut Node,raw:&str)->Value{
@@ -648,7 +658,18 @@ impl<'a> Wallet<'a>{
                     saved.map_err(|e|format!("The device role could not be saved: {e}"))?;
                     self.mode=mode;self.mode_saved=true;
                 }
+                // B6: the presence client follows the role (wallet only closes its gate at once).
+                n.set_presence_role(self.mode==AppMode::Miner);
                 let mut v=self.status(n);v["type"]=json!("mode");Ok(v)
+            },
+            Command::SetPresence{consent,disclosure_version}=>{
+                use crate::node::presence::client::{write_consent,DISCLOSURE_VERSION};
+                // Withdrawing is always accepted (and recorded under the current version); giving consent needs the
+                // disclosure the user saw to be the current one.
+                let version=if consent{disclosure_version}else{DISCLOSURE_VERSION};
+                write_consent(&self.home.path,consent,version).map_err(|e|format!("The location-sharing choice could not be saved: {e}"))?;
+                n.presence_consent_changed();
+                let mut v=self.status(n);v["type"]=json!("presence");Ok(v)
             },
             Command::Mining{enabled:true} if self.mode==AppMode::Wallet=>Err(WALLET_ONLY.into()),
             Command::QuoteRegister{..}|Command::QuoteTopUp{..}|Command::QuoteRejoin if self.mode==AppMode::Wallet=>Err(WALLET_ONLY.into()),

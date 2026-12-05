@@ -148,6 +148,80 @@ enum Msg {
     /// at it, blocks).
     Head { head: Head, span: Option<(u64, [u8; 32], Vec<Block>)> },
     Wake,
+    /// B6: a document fetched over a check-in or picked up from an HTTPS download, verified and applied by this worker
+    /// (the sole owner of the state, VA-SPEC §8.19 item 7); the verdict goes back on `reply` after the view is
+    /// published.
+    Submit { doc: Vec<u8>, kind: SubmitKind, reply: SyncSender<Submitted> },
+}
+
+/// B6: what a submitted document is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitKind {
+    /// A configuration from this channel (check-in or HTTPS).
+    Config(config::Channel),
+    /// A revocation notice (served with a configuration fetch).
+    Notice,
+}
+
+/// B6: the worker's verdict on a submitted document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Submitted {
+    /// The configuration was verified and adopted durably (its sequence).
+    Adopted(u64),
+    /// The notice was verified; `fresh` when it revoked a key not revoked before.
+    Revoked { fresh: bool },
+    /// Refused by verification or by the store's rules, with the code (nothing changed).
+    Refused(&'static str),
+    /// Not answered: the worker is busy or gone (nothing is known to have changed).
+    Unanswered,
+}
+
+/// The longest a submitter waits for the queue and for the worker's verdict.
+pub const SUBMIT_WAIT: Duration = Duration::from_secs(20);
+
+/// B6: the check-in client's handle on the worker: it submits documents, reports a successful round, and reads the
+/// published view and the synced condition.
+#[derive(Clone)]
+pub struct Submitter {
+    tx: SyncSender<Msg>,
+    shared: Arc<Shared>,
+}
+
+impl Submitter {
+    /// Hands `doc` to the worker and waits (at most SUBMIT_WAIT for the queue and as long again for the verdict).
+    pub fn submit(&self, doc: Vec<u8>, kind: SubmitKind) -> Submitted {
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let mut msg = Msg::Submit { doc, kind, reply: rtx };
+        let by = Instant::now() + SUBMIT_WAIT;
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Full(m)) if Instant::now() < by && !self.shared.stop.load(Ordering::SeqCst) => {
+                    msg = m;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return Submitted::Unanswered,
+            }
+        }
+        rrx.recv_timeout(SUBMIT_WAIT).unwrap_or(Submitted::Unanswered)
+    }
+    /// A successful HTTPS or check-in round (the caller decides what counts, VA-SPEC §8.22): ends the hold.
+    pub fn round_succeeded(&self) {
+        self.shared.round_ok.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(Msg::Wake);
+    }
+    /// The walk is at the head the worker knows of.
+    pub fn at_head(&self) -> bool {
+        self.shared.at_head.load(Ordering::SeqCst)
+    }
+    /// The published view (None until the state loaded, and after a lost or refused state).
+    pub fn view(&self) -> Option<Arc<View>> {
+        self.shared.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// Whether beacon configurations are held (waiting for a successful round).
+    pub fn held(&self) -> bool {
+        self.shared.held.load(Ordering::SeqCst)
+    }
 }
 
 /// What B5 (`pocol_presenceVerify`) and B6 read: the adopted state, published after every change.
@@ -187,6 +261,8 @@ struct Shared {
     /// B6 reports a successful HTTPS or check-in round.
     round_ok: AtomicBool,
     at_head: AtomicBool,
+    /// Beacon configurations are held (published with the view, for B6's status).
+    held: AtomicBool,
     /// The link was dropped: the worker stops waiting for a read and exits (after writing its cursor).
     stop: AtomicBool,
     /// B5: where verified notices go (observer mode only).
@@ -419,6 +495,11 @@ impl Link {
         self.shared.at_head.load(Ordering::SeqCst)
     }
 
+    /// B6: the check-in client's handle (None once the link is stopping).
+    pub fn submitter(&self) -> Option<Submitter> {
+        self.tx.as_ref().map(|tx| Submitter { tx: tx.clone(), shared: self.shared.clone() })
+    }
+
     /// B6: an HTTPS or check-in round completed successfully, so held beacon configurations may be adopted.
     pub fn round_succeeded(&self) {
         self.shared.round_ok.store(true, Ordering::SeqCst);
@@ -452,6 +533,9 @@ struct Counters {
     rewound_to_start: u64,
     skipped: BTreeMap<&'static str, u64>,
     refused: BTreeMap<&'static str, u64>,
+    /// B6: documents submitted by the check-in client (check-in fetches and HTTPS pickups).
+    submitted_adopted: u64,
+    submitted_refused: BTreeMap<&'static str, u64>,
 }
 
 enum Waited {
@@ -679,8 +763,51 @@ impl Worker {
         }
     }
 
+    /// B6: verifies and applies a submitted document, publishes the view, then answers.
+    fn on_submit(&mut self, doc: &[u8], kind: SubmitKind) -> Submitted {
+        let (now, head) = (now_s(), self.head.map_or(0, |h| h.ts));
+        let verdict = match kind {
+            SubmitKind::Config(channel) => match self.st.accept_config(doc, channel, now, head) {
+                Ok(a) => {
+                    self.counters.submitted_adopted += 1;
+                    Submitted::Adopted(a.config.sequence)
+                }
+                Err(r) => {
+                    *self.counters.submitted_refused.entry(r.code).or_default() += 1;
+                    Submitted::Refused(r.code)
+                }
+            },
+            SubmitKind::Notice => match self.st.accept_revocation(doc, now, head) {
+                Ok(r) => {
+                    if !r.already_revoked {
+                        self.counters.revoked += 1;
+                        let sink = self.shared.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(sink) = sink {
+                            let _ = catch_unwind(AssertUnwindSafe(|| sink(doc)));
+                        }
+                    }
+                    Submitted::Revoked { fresh: !r.already_revoked }
+                }
+                Err(r) => {
+                    *self.counters.submitted_refused.entry(r.code).or_default() += 1;
+                    Submitted::Refused(r.code)
+                }
+            },
+        };
+        self.publish();
+        verdict
+    }
+
     fn on_msg(&mut self, m: Msg) {
-        let Msg::Head { head, span } = m else { return };
+        let (head, span) = match m {
+            Msg::Head { head, span } => (head, span),
+            Msg::Wake => return,
+            Msg::Submit { doc, kind, reply } => {
+                let v = catch_unwind(AssertUnwindSafe(|| self.on_submit(&doc, kind))).unwrap_or(Submitted::Unanswered);
+                let _ = reply.try_send(v);
+                return;
+            }
+        };
         // Before any block of this head gets a verdict: an offline period since the last sync holds configurations.
         self.check_offline(now_s());
         self.head = Some(head);
@@ -1170,6 +1297,7 @@ impl Worker {
         let due = self.rescan_due();
         let synced = self.at_head && due == 0;
         self.shared.at_head.store(synced, Ordering::SeqCst);
+        self.shared.held.store(self.st.beacon().held(), Ordering::SeqCst);
         let key = (self.st.generation(), self.st.revoked().len());
         if self.published != Some(key) {
             self.published = Some(key);
@@ -1208,7 +1336,8 @@ impl Worker {
             "lastError": self.last_error,
             "admin": self.admin_last,
             "counters": {"blocks": c.blocks, "candidates": c.candidates, "adopted": c.adopted, "revoked": c.revoked, "later": c.later,
-                "early": c.early, "earlyDeferred": c.early_deferred, "passes": c.passes, "reads": c.reads, "rewinds": c.rewinds, "rewoundToStart": c.rewound_to_start, "skipped": c.skipped, "refused": c.refused},
+                "early": c.early, "earlyDeferred": c.early_deferred, "passes": c.passes, "reads": c.reads, "rewinds": c.rewinds, "rewoundToStart": c.rewound_to_start, "skipped": c.skipped, "refused": c.refused,
+                "submittedAdopted": c.submitted_adopted, "submittedRefused": c.submitted_refused},
         });
         *self.shared.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }

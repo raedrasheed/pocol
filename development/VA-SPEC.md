@@ -529,7 +529,9 @@ here; §8.17 lists each such choice for review.
   transactions to the beacon address with the right prefix and size, for newly canonical blocks, into a bounded
   queue; parsing, canonical-JSON checks and signature recovery run on the beacon worker. The hook never blocks: when
   the queue is full it drops that block's items and flags the worker, which re-reads from its cursor through the
-  canonical-block reader. The queue is only a fast path; the cursor is authoritative. Every presence failure (a
+  canonical-block reader. The queue is only a fast path; the cursor is authoritative. B5's eligibility snapshot and
+  B6's head facts are the two other hooks, under the same rules (bounded, panic-guarded, no I/O; §8.21 item 2, §8.22
+  item 2). Every presence failure (a
   refused document, an unreachable observer, a full listener, a corrupt `presence.json`, a panic caught at the thread
   boundary) changes only presence state and its status fields: block import, sync, mining, templates, shares, RPC
   outside `pocol_presence` and `pocol_presenceVerify`, and wallet operations continue unchanged.
@@ -805,6 +807,8 @@ verified Challenge and capped at 5 minutes.
   (`anchorTime < notAfter ≤ anchorTime + 240 s`), `stale` (`notAfter` more than 300 s before now, or `anchorTime`
   more than 300 s after it), `challenge-sig`.
   On the expired-file path the entry's window is not checked (`observer-inactive`), its revocation still is.
+  The miner also refuses an anchor it knows is not canonical: one whose time lies inside its own canonical window of
+  §8.22 item 5 but that is none of its blocks (`anchor-not-canonical`); an anchor it cannot place is not verified.
 - **Observer issues a Challenge** (revision 4 §7.2, §7.4): the anchor is the newest canonical block of its node, and
   the observer moves to a new anchor at least once a minute; `notAfter` ≤ `anchorTime` + 240 s; it never issues a
   Challenge when now + 2 s would pass `notAfter` (so an anchor older than about 238 s is never used), and answers
@@ -826,7 +830,9 @@ verified Challenge and capped at 5 minutes.
   `macA = HMAC(secret, base ‖ 0x01 ‖ ticketId ‖ be64(expiry))[..16]`, checked at Hello for admission priority, and
   `macB = HMAC(secret, base ‖ 0x02 ‖ record ‖ ticketId ‖ be64(expiry))[..16]`, checked at Presence. A ticket id is
   consumed at Hello and remembered until expiry; the observer caps a ticket's lifetime and the number of remembered
-  ids with constants that B5 sets with an A13 term. It carries no record.
+  ids with constants that B5 sets with an A13 term. It carries no record. The miner keeps one ticket per observer in
+  memory, presents it only to that observer, drops it 7,200 s after it arrived, and keeps it when a Result carries
+  no new ticket (§8.22 item 7).
 
 ### 8.12 Attestations and batches
 - **Attestation** (13 byte strings): `record` 20, `country` exactly 0 bytes (not locatable) or exactly 2 bytes (two
@@ -1788,7 +1794,7 @@ B3 beacon reader, miners checking in over TCP).
     - **A further B6 requirement from B5's design** (not one of the owner's two; recorded so B6 implements it): a
       Result without a ticket leaves the miner's stored ticket in place (TICKET_GAP answers Result 0 without one, and
       the observer's own refusals may too); a stored ticket already consumed is then simply not honoured again, at no
-      cost. §8.11 does not state this rule yet.
+      cost. §8.11 now states this rule, and B6 implements it (§8.22 item 7).
     - **Accepted limitations:** observer mode is Unix only (P; on Windows the options are refused and `Link::start`
       reports `platform`); tickets lapse on every restart (their secret is in memory; holders are then admitted as new
       miners); attestations not yet batched are lost on a restart (at most the time between two `pocol_presence`
@@ -1796,3 +1802,136 @@ B3 beacon reader, miners checking in over TCP).
       trusted filesystem administration (item 8 and the walk residual above).
     - Unchanged: observer mode is off by default, `pocold run` refuses every observer option without compiled
       presence anchors and on the Mainnet identity (item 1), and G1, G2 and G5 come before any production enablement.
+
+### 8.22 The B6 implementation and its choices (for review)
+`pocold::node::presence::checkin` is the miner's check-in client (revision 4 §6, revision 5 §4, this section's §8.8–
+§8.11, §8.13, §8.14), with its pure rules in `pocold::node::presence::client` (consent, gate, assignment, answer
+filter, the bootstrap source, the Result reactions, the anchor rule). The owner's request and the approval of
+choices A1–A9 and B1–B11 with their amendments are recorded in
+[OWNER-DECISIONS-2026-12-05-B6.md](decisions/OWNER-DECISIONS-2026-12-05-B6.md). Tests: `tests/presence_client.rs` (the
+B1 consent, gate, assignment and dialing vectors; a miner node with the B3 reader against a real B5 observer node and
+against scripted observers signing with the vectors' test keys) and the unit tests of both modules.
+1. **Activation.** `node::Limits::presence` is set by the launcher's miner paths only (`pocol start`; the apps, which
+   start in the role saved in Settings and switch it with `set_mode`), never by raw `pocold run`. The client starts
+   only with `Limits::beacon` as well, which no build sets (no compiled presence anchors, gate G3), so no release
+   runs it; nothing else guards it (B9: the compiled-anchor gate and the B5 Mainnet observer guard are unchanged). Off
+   (either unset), nothing of it runs, is allocated or is counted. Once started it does nothing until the gate of §8.13
+   holds: consent on for the current disclosure, the miner role, the mining key armed, the armed record eligible at
+   the head.
+2. **Threads and the head hook (A3, A4).** Two threads: `presence` (the scheduler, connections, incoming files, the
+   marker) and `presence-dns` (item 6), each with a 1 MiB stack. The consensus thread does one thing per new head
+   (`Link::on_head`, panic-guarded, counted in status `hook`): from the canonical chain at that head it publishes the
+   head (height, hash, time), whether a signed block lies in the last `SYNC_WINDOW_BLOCKS` = 60 blocks (A3: node-local,
+   provisional, a G2 measurement-dependent constant), those blocks' (hash, time) pairs, and whether the armed key's
+   record is eligible (one registry word: status 1, not a tomb, bond HELD or ACCRUING, as the wallet and B5 read it).
+   No networking, signing, waiting or disk write; a reorganization is handled by recomputing from the new canonical
+   chain. A change of eligibility wakes the client (a loss cancels at once). The synced rule (§8.7) is: head younger
+   than 180 s, the beacon reader at the head, a signed block in the window.
+3. **Configuration sources (A1).** In order: the adopted configuration (unexpired: check-ins; expired: item 5's
+   expired path); else the release's compiled default, read-only, for configuration retrieval only, never adopted and
+   never used for a Presence, and only while the state loaded (a lost, refused or corrupt state publishes no view, so
+   there is no source), nothing is adopted, the stored root epoch is the compiled one and the default's, the stored
+   root set is the default's (the known chain: a node whose set moved on never falls back to a default signed by an
+   earlier set), no stored sequence is above the default's (anti-rollback) and the default is unexpired. The stored
+   revoked set applies to every source. Otherwise no source (`state-not-loaded`, `no-configuration`,
+   `bootstrap-epoch`, `bootstrap-roots`, `bootstrap-rollback`, `bootstrap-expired`).
+4. **Ending the hold (A2).** Documents go to the beacon worker over a new bounded submit path (`beacon::Submitter`,
+   at most 20 s per document), which alone verifies them, adopts them durably and updates the security state, exactly
+   as for B3's own documents (rotation, revocation, anti-rollback and recovery rules unchanged). The client calls
+   `round_succeeded` only when the worker answered `Adopted` for a configuration fetched over a check-in connection
+   whose Challenge passed every check, or for a file picked up from `incoming/`, and only after the notices served
+   with that fetch were applied. A Result 0, a clean close, an equal sequence, a busy answer, a failure, a timeout, a
+   refusal or an unauthenticated answer never ends it. No protocol extension was needed; the remaining limitation is
+   item 16.
+5. **Challenges (B1, B7, B8; mandatory items 1 and 4).** Every Challenge is checked as §8.11 says
+   (`miner_check_challenge`) with `accept_standby` (the standby key, for a configuration fetch only) and `skip_window`
+   (only on the expired path; mandatory item 1); the revoked set always applies. B7: the anchor is also compared with
+   this node's canonical window: an anchor whose time lies strictly inside the window's span but that is none of its
+   blocks is refused (`anchor-not-canonical`; block times strictly increase along a chain, so the window holds every
+   canonical block of that span); one outside the window (newer than the head, older than the window, or no window
+   yet) is counted `anchorUnknown` and never reported as verified. A refused Challenge is answered by closing the
+   connection without sending anything; on the expired path it ends that path. Fetch-only connections (B8) are the
+   bootstrap fetch, the expired path's fetches and a fetch over a standby-signed Challenge; a check-in connection may
+   fetch first (a newer advertised sequence, or the equal-sequence notice fetch at most once per observer per
+   `configFetchSec`) and then checks in on a new connection.
+6. **Endpoints, DNS and the answer filter (A5; §8.9).** The cached address that last produced a verified Challenge
+   (24 hours, memory only) first, then each endpoint: literals and resolved answers, each through the answer filter
+   (`client::dial_list`, at most 4 addresses); the filter is applied again to every address dialled. Names go to the one
+   resolver helper with one lookup outstanding under a 10 s deadline per round; while a hung lookup is outstanding,
+   later ones fail at once (`dns-busy`): no second resolver thread is ever started. Answers of abandoned lookups are
+   discarded by request id (`dnsLateDiscarded`), and a gate, key or configuration change between a lookup and its use
+   discards its result. Connect 5 s; Challenge and Result 3 s; a whole fetch 15 s.
+7. **Schedule, Results and tickets (B4–B6; mandatory items 2–4).** The first check-in 0–2 min after the gate opens,
+   then every `intervalSec ± jitterSec`, to the record's sticky observers (§8.8); failover to the next observer after
+   30–90 s. Results: 1 after a verified Challenge waits its `retryAfter` (capped at `retryCapSec`, at most two retries
+   of that observer per round); a Result before any Challenge is unauthenticated, so its `retryAfter` is ignored and the
+   client fails over; 2 waits for the next interval; 3 fails over; 4 forgets the cached address, then fails over; 5
+   makes the observer unusable until the configuration changes. A fetch's opportunity (per observer and advertised
+   sequence) is consumed only when a complete configuration frame was judged by the worker or the observer closed
+   cleanly without one; Result 1 (busy) and transport failures never consume it (mandatory item 2). A fetched
+   document the worker refuses for itself (not for a local failure, and not as merely not newer: `sequence-old`) bans
+   that observer's fetches for 24 hours. Tickets: one per observer, memory only, dropped 7,200 s after receipt (the
+   observer's lifetime; its 5-minute issuance gap and bounded reuse are the observer's, mandatory item 4), kept when a
+   Result carries none (mandatory item 3), presented only to the observer that issued it.
+8. **Consent and disclosure (A9, B10).** `presence.json` as §8.13, written atomically (private temporary file, sync,
+   rename, directory sync). `client::DISCLOSURE_VERSION` = 1 and `client::DISCLOSURE_EN` (revision 5 §5.3 with the
+   points A9 lists: optional; the observer sees the connection's IP only to determine its country; no raw IP in any
+   PoCol presence record; refusing or withdrawing changes nothing for mining, rewards, balances or the wallet). The
+   wallet's `set_presence {consent, disclosure_version}` accepts consent only for the current version (a withdrawal
+   always); `pocol presence on|off|status [--home DIR]` prints the disclosure and turns sharing on only after a typed
+   `yes`. Nothing is preselected. There is no `pocol presence import` or `inspect` (B10). A change of the file wakes
+   the client, which reads it again at once; it is also read again at least once a minute and immediately before every
+   Presence.
+9. **Status (A6).** `pocol_status.presence` and the wallet's `presence` field: the gate with each input, the
+   configuration source, sequence, expiry and the hold, the sticky and failover ids, per observer the last success,
+   failure and code and whether a ticket is held, the counters (rounds, attempts, check-ins, fetches, adoptions,
+   refusals, notices, failovers, Challenge refusals, anchors canonical, unknown and refused, connect and DNS failures,
+   late answers discarded, cancellations, incoming files, bytes in and out), the last outcome and the hook's cost. No
+   address, key or ticket. The gate part is computed when status is read, so it is current even while the client waits.
+10. **HTTPS pickup (A7).** The platform downloads (C1–C3); the engine reads `incoming/observers.<n>.json` (n decimal,
+    1 to 8 digits, no leading zero) from `incoming/` in the engine home, which it creates private (mode 0700; on
+    Windows a protected DACL granting only the current user, inherited by its files) and refuses to read when it is not
+    (Unix: owner and mode as `admin::check_private`; Windows: every allowing entry names the current user, the DACL
+    protected). Files are opened without following symlinks and without blocking on FIFOs, must be regular and at most
+    65,536 bytes; at most 256 entries are scanned and 8 files processed per pass, in index order; each processed name
+    is removed (a symlink is unlinked, never followed; other names and directories stay). Only the beacon worker adopts
+    (channel HTTPS); an adoption ends the hold (item 4) and records the refresh. Only while the gate holds. HTTPS notice
+    downloads are out of scope.
+11. **The marker and restart state (A6, A8).** `presence-fetch-wanted` (the configuration URLs) exists only while the
+    gate holds and an HTTPS refresh is due: the last pickup missing, invalid, future-dated (more than 10 minutes ahead)
+    or older than its next time (one day plus up to 10% jitter), the expired path ended, or the bootstrap source in
+    use; it is removed as soon as the gate closes. C1–C3 must check the gate again before downloading. Kept across a
+    restart: `presence.json`, the B3 state, `presence-refresh.json` (`{"version":1,"last":t,"next":t'}`) and, so that a
+    restart is no way around the fetch limits (A8, documented in the decision record), `presence-limits.json`: per
+    observer id at most the consumed advertised sequence, the end of a fetch ban and the last equal-sequence fetch time
+    (no address, ticket or key; at most 128 ids and 16 KiB; a ban further ahead than its 24-hour span and a fetch time
+    ahead of the clock are clamped; a corrupt file reads as empty). Tickets, assignments, retry state, cached addresses
+    and observer selection are memory only.
+12. **The mining key (B11).** `Node::set_mining_key` hands the client one copy (`Arc<Key>`; k256's signing key is
+    zeroized on drop), created through `Zeroizing` and dropped when mining is disarmed; it is never logged or
+    persisted. Immediately before signing a Presence the client checks the gate again (consent read from the file),
+    that nothing changed since the round began (generation) and that the record still matches the armed key.
+13. **Isolation and measurements.** Every client failure changes only `presence` status; the node's import, sync,
+    mining, wallet and RPC never wait on it (tested with every observer unreachable, every name failing, a hung
+    resolver and an expired configuration, while blocks keep importing). Cancellation: a withdrawal, disarm, role
+    switch or eligibility loss bumps a generation, shuts the open socket and wakes the client (measured: the
+    observer's side saw the connection close 1–2 ms after the withdrawal; the marker removed within 5 ms). The head
+    hook over a 200-block synchronization: mean 11 µs, at most 63–67 µs per head; a reorganization replaced the
+    window. With the gate closed by consent the client used no measurable CPU over 3 s; with the key disarmed it waits
+    without wake-ups. One check-in with a configuration fetch and its notice fetch: about 0.6 KB out and 2.8 KB in.
+14. **A13.** `resources::presence_threads` (2) and `presence_memory` (`checkin::memory_bound`, 1,564,753 bytes: three
+    Config frames and a parse of one, an incoming file, the consent, marker, refresh and limits files, three
+    configurations, the observer table at 64 observers, the head facts three times, a resolver answer, the status
+    twice), counted only with `Limits::presence` and `Limits::beacon`; plus the two stacks (2 MiB) with thread heap.
+15. **Windows.** The incoming directory's DACL (`presence::winacl`) uses `windows-sys` features already enabled
+    (no dependency change). It is compile-checked for `x86_64-pc-windows-gnu` here and exercised by the Windows CI
+    job only when the client runs there (no release runs it yet).
+16. **Residuals (for the owner).**
+    - **An equal sequence does not end the hold.** After a long offline period, a node whose observers all advertise
+      the sequence it already stores keeps beacon configurations held until a newer configuration is published (over
+      the beacon, a check-in or HTTPS) or the administrator ends the hold (`--end-hold`). Ending it on an observer's
+      signed "nothing newer" would need a protocol change (a signed freshness statement), which A2 asked to present
+      first; none is made.
+    - **The HTTPS downloader is the platform's** (C1–C3): until it exists, the marker is written and nothing reads it.
+    - **Status and the wallet read `presence.json`** on every status call while the key is armed in the miner role (a
+      small file, at most 4,096 bytes).

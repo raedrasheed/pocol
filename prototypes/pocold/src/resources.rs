@@ -216,6 +216,13 @@ pub fn beacon_threads(limits:&node::Limits)->u128{u128::from(limits.beacon.is_so
 /// manager), with `node::Limits::observer` only (A13 thread inventory; stacks `node::observer::STACK`, counted in
 /// `memory_model`). The work port's connection threads that answer pocol_presence are counted with the work port.
 pub fn observer_threads(limits:&node::Limits)->u128{if limits.observer.is_some(){2}else{0}}
+/// Stage 4 PR B6: the presence check-in client's threads (`presence`, the scheduler and connections, and
+/// `presence-dns`, the one resolver helper), with `node::Limits::presence` and `node::Limits::beacon` (without the
+/// beacon worker the client never starts). Stacks `node::presence::checkin::STACK`, counted in `memory_model`.
+pub fn presence_threads(limits:&node::Limits)->u128{if limits.presence.is_some()&&limits.beacon.is_some(){2}else{0}}
+/// Stage 4 PR B6 (A13): the presence client's memory besides its stacks (`node::presence::checkin::memory_bound`),
+/// under the same condition; none otherwise.
+pub fn presence_memory(limits:&node::Limits)->u128{if presence_threads(limits)>0{node::presence::checkin::memory_bound()}else{0}}
 /// Stage 4 PR B5 (D6, A13): observer mode's memory, with `node::Limits::observer` only (none is reserved otherwise):
 /// - two GeoIP databases at once during a reload (the one serving and the candidate being validated, each at most
 ///   geoip::MAX_BYTES) and the validation overhead (GEOIP_OVERHEAD);
@@ -925,6 +932,10 @@ pub fn derive(cp:&ConsensusParams,k_hist:u32,side_max:u32,limits:&Limits,dials:u
     if limits.observer.is_some(){
         let m=observer_memory(limits)?;queues=add(&[queues,m])?;items.push(("queues/observer: GeoIP (two databases during a reload), listener, tables, batches, snapshot, verify",m));
     }
+    // Stage 4 PR B6, the presence check-in client, with `Limits::presence` and `Limits::beacon`: see `presence_memory`.
+    if presence_threads(limits)>0{
+        let m=presence_memory(limits);queues=add(&[queues,m])?;items.push(("queues/presence client: frames, documents, files, configurations, observer table, head facts, status (B6)",m));
+    }
     // RPC (rpc::conn): per connection its header buffer (HEAD_MAX+READ_CHUNK, and its lossy UTF-8
     // copy, up to 3 bytes per input byte) and a body of exactly Content-Length <= REQ_BUF bytes. Answers held
     // by connections are within the response pools (rpc::answer: light (conn_max+1) x
@@ -969,6 +980,9 @@ pub fn derive(cp:&ConsensusParams,k_hist:u32,side_max:u32,limits:&Limits,dials:u
     }
     if limits.observer.is_some(){
         let t=mul(observer_threads(limits),node::observer::STACK as u128+THREAD_HEAP)?;threads=threads.checked_add(t)?;items.push(("threads/observer listener and GeoIP manager stacks and heap (B5)",t));
+    }
+    if presence_threads(limits)>0{
+        let t=mul(presence_threads(limits),node::presence::checkin::STACK as u128+THREAD_HEAP)?;threads=threads.checked_add(t)?;items.push(("threads/presence client and resolver stacks and heap (B6)",t));
     }
     // EVM execution buffers, journal, transient storage and loaded state (A13 obligation 4).
     let (gas,code_max)=(memory::execution_gas(cp.GAS_LIMIT),u128::from(cp.B_code_max));

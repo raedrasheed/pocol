@@ -290,8 +290,9 @@ pub fn x_bytes(a: &SocketAddr) -> [u8; 18] {
 }
 
 /// What a miner knows when it checks a Challenge (§8.11): the entry it dialled, the revoked set, its clock, the cNonce
-/// and X it sent, and whether this connection is only for a configuration fetch (the standby key and an expired entry
-/// window are then accepted).
+/// and X it sent, and two separate allowances (owner decision 2026-12-05 B6 item 1, approved split): the standby key
+/// is accepted for any configuration fetch (`accept_standby`), while the entry's window is skipped only on the
+/// expired-configuration fetch path (`skip_window`). Revocation is always checked.
 pub struct MinerContext<'a> {
     pub chain_id: u64,
     pub genesis_hash: [u8; 32],
@@ -300,7 +301,10 @@ pub struct MinerContext<'a> {
     pub now: u64,
     pub c_nonce: [u8; 32],
     pub x: [u8; 18],
-    pub config_fetch_only: bool,
+    /// The connection may end in a configuration fetch: the entry's standby key is accepted as well as its active one.
+    pub accept_standby: bool,
+    /// Only on the expired-configuration fetch path (§8.10): the entry's `activeFrom`/`notAfter` window is not checked.
+    pub skip_window: bool,
 }
 
 /// The miner's checks of a Challenge, in order (§8.11); Ok(challengeDigest).
@@ -315,13 +319,13 @@ pub fn miner_check_challenge(c: &Challenge, ctx: &MinerContext) -> Result<[u8; 3
     if c.observer_id != e.id {
         return Err("observer-id");
     }
-    if e.keys.first() != Some(&c.key) && !(ctx.config_fetch_only && e.keys.contains(&c.key)) {
+    if e.keys.first() != Some(&c.key) && !(ctx.accept_standby && e.keys.contains(&c.key)) {
         return Err("observer-key");
     }
     if e.revoked || (ctx.revoked)(&c.key) {
         return Err("observer-revoked");
     }
-    if !ctx.config_fetch_only && !(e.active_from <= ctx.now && ctx.now < e.not_after) {
+    if !ctx.skip_window && !(e.active_from <= ctx.now && ctx.now < e.not_after) {
         return Err("observer-inactive");
     }
     if c.c_nonce != ctx.c_nonce {

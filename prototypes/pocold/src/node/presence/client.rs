@@ -1,0 +1,470 @@
+//! The presence check-in client's rules (Stage 4 PR B6; VA-SPEC §8.8–§8.13, §8.22): node-local, never consensus, off
+//! unless the operator consents. This module holds the parts that are pure functions of their inputs (consent, the
+//! gate, the assignment and sticky sets, the answer filter and dialing order, the configuration source, the
+//! disclosure); `checkin` runs them on the client's thread.
+//!
+//! Isolation (owner decision 2026-12-05, B6): nothing here is a prerequisite of mining, block production, consensus,
+//! rewards, transactions, wallet access or synchronization. Every presence network activity needs the four-condition
+//! gate of §8.13 (an eligible record, the miner role, consent, an armed mining key); a check-in also needs the synced
+//! rule and an unexpired adopted configuration.
+use super::config::{self, Config, Observer, RevokedSet, Tier};
+use super::json::{self, Json};
+use crate::hashes::keccak256;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+/// The disclosure version this engine asks consent for (owner decision 2026-12-05 B6 A9). A material change to the
+/// disclosure raises it, which turns presence off until the operator answers again (VA-SPEC §8.13).
+pub const DISCLOSURE_VERSION: u64 = 1;
+/// The consent file in the engine home (VA-SPEC §8.13).
+pub const CONSENT_FILE: &str = "presence.json";
+/// The largest consent file read (VA-SPEC §8.13, vectors `consentMaxBytes`).
+pub const CONSENT_MAX: usize = 4096;
+/// The synced rule's window: a signed (non-fallback) block within the last N blocks. Provisional, set by the owner
+/// (2026-12-05 B6 A3) until the G2 measurement of Mainnet's signed-block rate; node-local, not a consensus parameter.
+pub const SYNC_WINDOW_BLOCKS: u64 = 60;
+/// The synced rule's head age: strictly less than this many seconds (vectors `headMaxAgeSec`, `headAgeSec-180`).
+pub const HEAD_MAX_AGE: u64 = 180;
+/// Accepted resolver answers dialled per endpoint (VA-SPEC §8.9).
+pub const DIAL_MAX: usize = 4;
+/// Ticket lifetime the client respects (B5's TICKET_LIFETIME; tickets stay opaque: timed from their receipt).
+pub const TICKET_KEEP_SECS: u64 = 7_200;
+/// After a fetched configuration failed verification, no fetch from that observer for this long (VA-SPEC §8.10).
+pub const FETCH_BAN_SECS: u64 = 86_400;
+
+/// The engine's English disclosure (revision 5 §5.3 with the points owner decision 2026-12-05 B6 A9 requires). The
+/// apps and D5 deliver the final English and Arabic presentation; a material change raises DISCLOSURE_VERSION.
+pub const DISCLOSURE_EN: &str = "\
+Share your miner's network country (optional, off unless you turn it on).
+
+If you turn this on, while mining is switched on, this device connects about every 10 minutes to observers listed in
+PoCol's signed configuration. Each time, an observer sees this account's miner address together with this device's
+public IP address, which it uses only to determine the country of your internet connection. Observers keep only the
+country: no raw IP address is retained in any PoCol presence record. Your DNS resolver also sees the observer names
+this device looks up.
+
+The explorer map then counts your miner in that country, even if it is the only miner there. Block winners and mining
+rewards are public on the blockchain, so anyone may be able to work out that your miner address, and the wallet that
+receives its rewards, is in that country, especially where few miners are located. They could also keep their own
+record of when it appears on and disappears from the map.
+
+About once a day, while this is on and mining is switched on, this device also downloads PoCol's observer list over
+HTTPS with no account or miner identifier. That web host (and its CDN) sees your IP address and may log it under its
+own retention.
+
+For each closed UTC day, PoCol permanently publishes blocks and rewards per country for countries with at least 3
+contributing miners. With the public block winners, these totals can still help link your miner to its country.
+
+The country is that of your internet connection, which a VPN, proxy or mobile carrier can change. It is not
+necessarily where you are. No GPS or precise location is ever used.
+
+Refusing, or turning this off later, does not affect mining, rewards, balances or the wallet in any way. You can turn
+it off at any time; your miner then stops being counted on the live map within about one hour. Daily statistics
+already published, and copies others have made of earlier maps, are not removed.";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Consent (VA-SPEC §8.13).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Whether a consent file's bytes (None: no file) say "on" for disclosure version `current`: at most CONSENT_MAX
+/// bytes holding a JSON object with exactly `consent` ("on" or "off") and an integer `disclosureVersion`, consent
+/// exactly "on" and the version equal to `current`. Anything else is off (the 17 consent vectors).
+pub fn consent_on(raw: Option<&[u8]>, current: u64) -> bool {
+    let Some(raw) = raw else { return false };
+    if raw.is_empty() || raw.len() > CONSENT_MAX {
+        return false;
+    }
+    let Ok(v) = json::parse(raw) else { return false };
+    let Some(m) = v.obj() else { return false };
+    if m.len() != 2 {
+        return false;
+    }
+    let consent = m.get("consent").and_then(Json::str);
+    let version = m.get("disclosureVersion").and_then(Json::int);
+    matches!(consent, Some("on" | "off")) && consent == Some("on") && version == Some(current)
+}
+
+/// The consent file's bytes as `set_presence` and `pocol presence on|off` write them.
+pub fn consent_bytes(on: bool, version: u64) -> Vec<u8> {
+    format!("{{\"consent\":\"{}\",\"disclosureVersion\":{version}}}\n", if on { "on" } else { "off" }).into_bytes()
+}
+
+pub fn consent_path(home: &Path) -> PathBuf {
+    home.join(CONSENT_FILE)
+}
+
+/// Reads the consent file fail-safe: a missing, unreadable, non-regular, symlinked or oversized file is off.
+pub fn read_consent(home: &Path) -> bool {
+    consent_on(read_small(&consent_path(home), CONSENT_MAX).as_deref(), DISCLOSURE_VERSION)
+}
+
+/// Writes the consent file atomically (a private temporary file, synced, renamed, the directory synced). `version`
+/// must be the current disclosure version: consent given to another disclosure is refused (owner decision
+/// 2026-12-05 B6 A9: the app must have shown the current one).
+pub fn write_consent(home: &Path, on: bool, version: u64) -> Result<(), String> {
+    if version != DISCLOSURE_VERSION {
+        return Err(format!("disclosureVersion {version} is not the current disclosure ({DISCLOSURE_VERSION}): show it and ask again"));
+    }
+    let path = consent_path(home);
+    let tmp = home.join(format!("{CONSENT_FILE}.tmp"));
+    super::store::write_atomic(&path, &tmp, &consent_bytes(on, version)).map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A small file's bytes, opened without following a symlink and without blocking on a FIFO, only if it is a regular
+/// file of at most `max` bytes; None otherwise (missing, unreadable, too large, not regular).
+pub fn read_small(path: &Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let f = open_nofollow(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > max as u64 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(m.len() as usize);
+    f.take(max as u64 + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() <= max).then_some(raw)
+}
+
+#[cfg(unix)]
+pub fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
+}
+
+#[cfg(windows)]
+pub fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // A reparse point (symlink or junction) is opened as itself, then refused as not a regular file.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    if f.metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a reparse point"));
+    }
+    Ok(f)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The gate (VA-SPEC §8.13, revision 5 §4.2 and §2.3).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What the gate looks at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateInput {
+    /// The armed key's record is eligible at the head (status 1, not a tomb, bond HELD or ACCRUING).
+    pub eligible: bool,
+    /// The device is in the miner role (`pocol start`, or an app's miner role; never raw `pocold run`).
+    pub miner_role: bool,
+    /// `presence.json` says on for the current disclosure.
+    pub consent: bool,
+    /// The mining key is armed.
+    pub mining_key_armed: bool,
+    /// Seconds since the head's timestamp (None: no head).
+    pub head_age_sec: Option<u64>,
+    /// The beacon walk is at the head with no re-check due.
+    pub beacon_at_head: bool,
+    /// A signed (non-fallback) block lies within the last SYNC_WINDOW_BLOCKS blocks.
+    pub signed_in_window: bool,
+    /// An adopted configuration that has not expired.
+    pub config_unexpired: bool,
+}
+
+/// What the gate allows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateOutput {
+    /// Any presence network activity at all (DNS, connections, the fetch-wanted marker, incoming pickup).
+    pub activity: bool,
+    /// A Presence (the synced rule and an unexpired adopted configuration as well).
+    pub check_in: bool,
+    /// A configuration fetch (check-in GetConfig, the HTTPS download the marker asks for).
+    pub config_fetch: bool,
+}
+
+impl GateInput {
+    /// The synced rule (§8.7): a head less than HEAD_MAX_AGE old, the walk at the head, a signed block in the window.
+    pub fn synced(&self) -> bool {
+        self.head_age_sec.is_some_and(|a| a < HEAD_MAX_AGE) && self.beacon_at_head && self.signed_in_window
+    }
+}
+
+/// The gate (the 9 gate vectors): activity needs all four conditions; a check-in also needs the synced rule and an
+/// unexpired adopted configuration; a configuration fetch needs only activity.
+pub fn gate(i: &GateInput) -> GateOutput {
+    let activity = i.eligible && i.miner_role && i.consent && i.mining_key_armed;
+    GateOutput { activity, check_in: activity && i.synced() && i.config_unexpired, config_fetch: activity }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Assignment, sticky sets and failover (VA-SPEC §8.2, §8.8).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `keccak("PoCol presence assignment v1" ‖ 0x0a ‖ record ‖ len(id) ‖ id)` (not a signing domain: no 0x19).
+pub fn assignment_score(record: &[u8; 20], id: &str) -> [u8; 32] {
+    keccak256(&[&b"PoCol presence assignment v1\n"[..], record, &[id.len() as u8], id.as_bytes()].concat())
+}
+
+/// `ids` ordered by assignment score for `record`, descending as 256-bit big-endian integers, ties by id.
+pub fn by_score<'a>(record: &[u8; 20], ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut v: Vec<([u8; 32], String)> = ids.into_iter().map(|id| (assignment_score(record, id), id.to_string())).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    v.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A record's observers under a configuration at `now`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Assignment {
+    pub sticky: Vec<String>,
+    pub failover: Vec<String>,
+    pub majority: bool,
+}
+
+/// The sticky set and failover order (§8.8): eligible observers by score; the first 3 in majority mode (at least
+/// `majorityAt` trusted eligible observers), else the first `observersPerCheckin`, never more than are eligible.
+pub fn assign(cfg: &Config, record: &[u8; 20], now: u64, revoked: &dyn RevokedSet) -> Assignment {
+    let eligible = config::eligible_ids(cfg, now, revoked);
+    let trusted = cfg.observers.iter().filter(|o| o.tier == Tier::Trusted && eligible.contains(&o.id)).count() as u64;
+    let majority = trusted >= cfg.policy.majority_at;
+    let size = if majority { 3 } else { cfg.policy.observers_per_checkin } as usize;
+    let mut order = by_score(record, eligible.iter().map(String::as_str));
+    let failover = order.split_off(size.min(order.len()));
+    Assignment { sticky: order, failover, majority }
+}
+
+/// The expired-file path's order (§8.10): every entry that is not revoked and whose active key is not revoked,
+/// windows and tiers ignored, by score.
+pub fn expired_order(cfg: &Config, record: &[u8; 20], revoked: &dyn RevokedSet) -> Vec<String> {
+    let ids = cfg.observers.iter().filter(|o| !o.revoked && !o.keys.iter().all(|k| revoked.contains_key(k))).map(|o| o.id.as_str());
+    by_score(record, ids)
+}
+
+pub fn entry<'a>(cfg: &'a Config, id: &str) -> Option<&'a Observer> {
+    cfg.observers.iter().find(|o| o.id == id)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dialing (VA-SPEC §8.9).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Whether an address passes the answer filter (`allow_local`: tests only, never reachable from production).
+pub fn answer_ok(ip: IpAddr, allow_local: bool) -> bool {
+    matches!(config::answer_class(ip), "v4" | "nat64" | "v6") || (allow_local && (ip.is_loopback() || is_private(ip)))
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private(),
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// The addresses to dial, from resolver answers in resolver order: those the filter accepts, without duplicates, at
+/// most DIAL_MAX (the dialing vectors).
+pub fn dial_list(answers: &[IpAddr], allow_local: bool) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for ip in answers {
+        if answer_ok(*ip, allow_local) && !out.contains(ip) {
+            out.push(*ip);
+            if out.len() == DIAL_MAX {
+                break;
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The configuration source (VA-SPEC §8.10, §8.22; owner decision 2026-12-05 B6 A1).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Where the client takes its observers from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The adopted configuration, unexpired: check-ins (and fetches of newer configurations).
+    Adopted(Box<Config>),
+    /// The adopted configuration, expired: configuration fetches only, windows ignored (§8.10's expired path).
+    Expired(Box<Config>),
+    /// Nothing adopted: the release's verified, unexpired compiled default, read-only, for configuration retrieval
+    /// only (never adopted, never a Presence).
+    Bootstrap(Box<Config>),
+    /// No usable source (a reason for status).
+    None(&'static str),
+}
+
+/// What the published state says, for [`source`].
+pub struct SourceInput<'a> {
+    /// The published view exists (the state loaded; a lost, refused or corrupt state publishes none).
+    pub view_loaded: bool,
+    pub adopted: Option<&'a Config>,
+    /// The view's root epoch, root set hash and stored sequence.
+    pub root_epoch: u64,
+    pub roots_hash: [u8; 32],
+    pub sequence: u64,
+    /// The release's compiled anchors: epoch and the verified default (None without a default).
+    pub compiled_epoch: u64,
+    pub default: Option<&'a Config>,
+    pub now: u64,
+}
+
+/// The source rule. The bootstrap source is used only while the state loaded, holds nothing adopted, stands at the
+/// compiled epoch and at the default's own root set (the known chain: a node whose set moved on cannot fall back to a
+/// default signed by an earlier set), has no stored sequence above the default's (anti-rollback), and the default is
+/// unexpired. An expired or disqualified default restores nothing.
+pub fn source(i: &SourceInput) -> Source {
+    if !i.view_loaded {
+        return Source::None("state-not-loaded");
+    }
+    if let Some(a) = i.adopted {
+        return if i.now < a.not_after { Source::Adopted(Box::new(a.clone())) } else { Source::Expired(Box::new(a.clone())) };
+    }
+    let Some(d) = i.default else { return Source::None("no-configuration") };
+    if i.root_epoch != i.compiled_epoch || d.root_epoch != i.root_epoch {
+        return Source::None("bootstrap-epoch");
+    }
+    if d.roots.hash() != i.roots_hash {
+        return Source::None("bootstrap-roots");
+    }
+    if i.sequence > d.sequence {
+        return Source::None("bootstrap-rollback");
+    }
+    if i.now >= d.not_after {
+        return Source::None("bootstrap-expired");
+    }
+    Source::Bootstrap(Box::new(d.clone()))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Answers (VA-SPEC §8.10; owner decision 2026-12-05 B6 B4).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// How the client reacts to an observer's Result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reaction {
+    /// Accepted.
+    Done,
+    /// Wait this long, then the same observer again (Result 1 after a verified Challenge; capped by retryCapSec).
+    RetrySame(u64),
+    /// Keep the observer and try at the next interval (Result 2: its head may lag the record's bond).
+    NextInterval,
+    /// Fail over (Result 3, a silent close, a Result before the Challenge).
+    Failover,
+    /// Forget the cached address, resolve again, then fail over (Result 4).
+    Reresolve,
+    /// The observer is unusable until the configuration changes (Result 5).
+    Unusable,
+}
+
+/// The reaction to `status` (after a verified Challenge when `verified`; a Result before it is unauthenticated, so
+/// its retryAfter is not honoured).
+pub fn reaction(status: u64, retry_after: u64, verified: bool, retry_cap: u64) -> Reaction {
+    match status {
+        0 => Reaction::Done,
+        1 if verified => Reaction::RetrySame(retry_after.min(retry_cap).min(super::super::observer::wire::RETRY_CAP)),
+        1 => Reaction::Failover,
+        2 => Reaction::NextInterval,
+        4 => Reaction::Reresolve,
+        5 => Reaction::Unusable,
+        _ => Reaction::Failover,
+    }
+}
+
+/// Refusal codes of a submitted document that are the node's own (not the document's fault): they never start the
+/// 24-hour rule and never consume the fetch opportunity.
+pub fn local_refusal(code: &str) -> bool {
+    matches!(code, "store" | "compiled" | "revoked-store-full" | "revoked-full")
+}
+
+/// A fetch ban (wall seconds) in force at `now`; a ban further ahead than FETCH_BAN_SECS (the clock moved back) is
+/// not honoured beyond that span.
+pub fn banned(ban_until: Option<u64>, now: u64) -> bool {
+    ban_until.is_some_and(|b| now < b && b <= now.saturating_add(FETCH_BAN_SECS))
+}
+
+/// Whether an equal-sequence (notice) fetch is due: never made, made `span` seconds ago or more, or dated more than
+/// ten minutes ahead (the clock moved back).
+pub fn equal_due(last: Option<u64>, now: u64, span: u64) -> bool {
+    last.is_none_or(|t| t > now.saturating_add(600) || now >= t.saturating_add(span))
+}
+
+/// B7 (owner decision 2026-12-05 B6): what the miner knows of a Challenge's anchor from its own canonical window
+/// (`recent`: (hash, time), newest first, as the head hook publishes it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// The anchor is a canonical block of the window.
+    Canonical,
+    /// Its time falls strictly inside the window's span and no canonical block of the window has its hash: the
+    /// canonical chain here does not contain it (block times strictly increase along a chain: the attempt window of H-pre
+    /// item 4 starts after the parent's time).
+    NotCanonical,
+    /// Outside the window (newer than the head, older than the window, or no window yet): not verified locally.
+    Unknown,
+}
+
+pub fn anchor_check(recent: &[([u8; 32], u64)], hash: &[u8; 32], time: u64) -> Anchor {
+    if recent.iter().any(|(h, _)| h == hash) {
+        return Anchor::Canonical;
+    }
+    match (recent.last(), recent.first()) {
+        (Some(&(_, oldest)), Some(&(_, newest))) if oldest < time && time <= newest => Anchor::NotCanonical,
+        _ => Anchor::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consent_text_round_trips() {
+        assert!(consent_on(Some(&consent_bytes(true, DISCLOSURE_VERSION)), DISCLOSURE_VERSION));
+        assert!(!consent_on(Some(&consent_bytes(false, DISCLOSURE_VERSION)), DISCLOSURE_VERSION));
+        assert!(!consent_on(Some(&consent_bytes(true, DISCLOSURE_VERSION + 1)), DISCLOSURE_VERSION));
+        assert!(!consent_on(None, DISCLOSURE_VERSION));
+    }
+
+    #[test]
+    fn disclosure_states_the_required_points() {
+        for p in ["optional", "public IP address", "country", "no raw IP address is retained", "does not affect mining, rewards, balances or the wallet", "turn\nit off at any time"] {
+            assert!(DISCLOSURE_EN.contains(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn reactions() {
+        assert_eq!(reaction(1, 900, true, 300), Reaction::RetrySame(300));
+        assert_eq!(reaction(1, 30, false, 300), Reaction::Failover);
+        assert_eq!(reaction(2, 0, true, 300), Reaction::NextInterval);
+        assert_eq!(reaction(3, 0, true, 300), Reaction::Failover);
+        assert_eq!(reaction(4, 0, false, 300), Reaction::Reresolve);
+        assert_eq!(reaction(5, 0, false, 300), Reaction::Unusable);
+    }
+
+    #[test]
+    fn anchors() {
+        let w = vec![([3u8; 32], 300), ([2u8; 32], 200), ([1u8; 32], 100)];
+        assert_eq!(anchor_check(&w, &[2u8; 32], 200), Anchor::Canonical);
+        assert_eq!(anchor_check(&w, &[9u8; 32], 250), Anchor::NotCanonical);
+        assert_eq!(anchor_check(&w, &[9u8; 32], 300), Anchor::NotCanonical);
+        // The oldest time itself may belong to a block below the window; newer than the head is unknown.
+        assert_eq!(anchor_check(&w, &[9u8; 32], 100), Anchor::Unknown);
+        assert_eq!(anchor_check(&w, &[9u8; 32], 301), Anchor::Unknown);
+        assert_eq!(anchor_check(&w, &[9u8; 32], 50), Anchor::Unknown);
+        assert_eq!(anchor_check(&[], &[9u8; 32], 250), Anchor::Unknown);
+    }
+
+    #[test]
+    fn fetch_limits_survive_clock_steps() {
+        assert!(!banned(None, 100));
+        assert!(banned(Some(200), 100));
+        assert!(!banned(Some(200), 200));
+        // A ban further ahead than its own span (the clock went back) is not honoured.
+        assert!(!banned(Some(100 + FETCH_BAN_SECS + 1), 100));
+        assert!(equal_due(None, 100, 86_400));
+        assert!(!equal_due(Some(100), 100 + 86_399, 86_400));
+        assert!(equal_due(Some(100), 100 + 86_400, 86_400));
+        assert!(equal_due(Some(100 + 601), 100, 86_400));
+        assert!(!equal_due(Some(100 + 600), 100, 86_400));
+    }
+}
