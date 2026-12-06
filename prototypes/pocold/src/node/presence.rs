@@ -7,6 +7,10 @@ pub mod config;
 pub mod json;
 pub mod store;
 pub mod admin;
+pub mod client;
+pub mod checkin;
+#[cfg(windows)]
+pub mod winacl;
 
 /// A refused document, message or state: `code` is the normative code of VA-SPEC §8 (the `expect` of the golden
 /// vectors), `detail` a human explanation for logs and the owner tool.

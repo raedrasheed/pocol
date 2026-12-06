@@ -48,7 +48,7 @@ fn command() -> Result<(), String> {
     let command = args.first().map(String::as_str).unwrap_or("start");
     let rest = args.get(1..).unwrap_or_default();
     // `pocol register ACTION [options]`: the action comes before the option pairs.
-    let (action, rest) = if command == "register" { (rest.first().map(String::as_str), rest.get(1..).unwrap_or_default()) } else { (None, rest) };
+    let (action, rest) = if command == "register" || command == "presence" { (rest.first().map(String::as_str), rest.get(1..).unwrap_or_default()) } else { (None, rest) };
     let allowed: &[&str] = match command {
         // Stage 4 PR A1: registration beside the running node (status and quote read only; confirm signs after a typed yes).
         "register" => match action {
@@ -56,6 +56,11 @@ fn command() -> Result<(), String> {
             Some("quote") => &["--home", "--rpc", "--bond", "--reward-address"],
             Some("confirm") => &["--home", "--rpc", "--bond", "--reward-address", "--key-credential"],
             _ => return Err(REGISTER_USAGE.into()),
+        },
+        // Stage 4 PR B6: the location-sharing choice (VA-SPEC §8.13); `on` shows the disclosure and asks for a typed yes.
+        "presence" => match action {
+            Some("on" | "off" | "status") => &["--home"],
+            _ => return Err(PRESENCE_USAGE.into()),
         },
         // --key-credential NAME (K1, Linux servers): the key is the systemd credential NAME in $CREDENTIALS_DIRECTORY
         // (LoadCredentialEncrypted=), never the plaintext key file (deploy/standalone/encrypt-server-key.sh).
@@ -69,7 +74,7 @@ fn command() -> Result<(), String> {
         // This device's mining rate (R25d input for the genesis ceremony's -HashesPerSecond); reads and writes nothing.
         "hashrate" => &["--seconds"],
         "build-info" => { println!("{}", pocold::readiness::build_info()); return Ok(()); }
-        _ => return Err("usage: pocol identity [--home DIR] [--key-credential NAME] | register status|quote|confirm [options] (pocol register for details) | start [--home DIR] [--network FILE] [--listen IP:PORT] [--rpc 127.0.0.1:PORT] [--peer IP:PORT]... [--key-credential NAME] | network --from GENESIS_DIR --seed IP:PORT... [--bootstrap IP:PORT]... [--seeds-retired true|false] --out FILE | inspect --network FILE | hashrate [--seconds 1..600] | upgrade [--home DIR] --network FILE [--key-credential NAME] | inspect-upgrade [--home DIR] --network FILE [--key-credential NAME] | export-key [--home DIR] --out FILE [--key-credential NAME] | inspect-key-backup [--home DIR] --backup FILE | import-key [--home DIR] --backup FILE [--replace CURRENT_ADDRESS] (key backup passphrases are read from stdin: export-key reads it twice; --key-credential NAME reads the key from the systemd credential NAME in $CREDENTIALS_DIRECTORY, never from the key file)".into()),
+        _ => return Err("usage: pocol identity [--home DIR] [--key-credential NAME] | register status|quote|confirm [options] (pocol register for details) | presence on|off|status [--home DIR] | start [--home DIR] [--network FILE] [--listen IP:PORT] [--rpc 127.0.0.1:PORT] [--peer IP:PORT]... [--key-credential NAME] | network --from GENESIS_DIR --seed IP:PORT... [--bootstrap IP:PORT]... [--seeds-retired true|false] --out FILE | inspect --network FILE | hashrate [--seconds 1..600] | upgrade [--home DIR] --network FILE [--key-credential NAME] | inspect-upgrade [--home DIR] --network FILE [--key-credential NAME] | export-key [--home DIR] --out FILE [--key-credential NAME] | inspect-key-backup [--home DIR] --backup FILE | import-key [--home DIR] --backup FILE [--replace CURRENT_ADDRESS] (key backup passphrases are read from stdin: export-key reads it twice; --key-credential NAME reads the key from the systemd credential NAME in $CREDENTIALS_DIRECTORY, never from the key file)".into()),
     };
     let mut values = std::collections::BTreeMap::<String, Vec<String>>::new();
     if rest.len() % 2 != 0 {
@@ -132,6 +137,9 @@ fn command() -> Result<(), String> {
         .map(PathBuf::from)
         .map(Ok)
         .unwrap_or_else(launcher::default_home)?;
+    if command == "presence" {
+        return presence(&home_path, action.unwrap_or_default());
+    }
     if command == "register" {
         // Linux server miners (the Windows and Android wallets register through Review mining registration). Beside the
         // running node: the home is read without its lock and nothing in it is written (HomeReader).
@@ -239,10 +247,60 @@ fn command() -> Result<(), String> {
 }
 
 const REGISTER_USAGE: &str = "usage: pocol register status [--home DIR] [--rpc 127.0.0.1:PORT] | quote [--home DIR] [--rpc 127.0.0.1:PORT] [--bond PCOL] [--reward-address 0x...] | confirm [--home DIR] [--rpc 127.0.0.1:PORT] [--bond PCOL] [--reward-address 0x...] [--key-credential NAME]. Run it as the user the node runs as, beside the running node (pocol start or pocol-standalone.service): status and quote read only; confirm prints the quote, then signs and sends only after you type yes. The bond defaults to 0 PCOL (filled from mining rewards); rewards go to the identity unless --reward-address names another account.";
+const PRESENCE_USAGE: &str = "usage: pocol presence on|off|status [--home DIR]. Location sharing (optional, off unless you turn it on): on shows what is shared and turns it on only after you type yes; off turns it off (a running node stops before its next connection; if nothing can be written, it says so); status shows the choice. Run it as the user the node runs as. Mining, rewards, balances and the wallet work the same either way.";
+/// `pocol presence` (Stage 4 PR B6, owner decision 2026-12-05 B6 A9): writes the home's `presence.json`; a running node
+/// reads it again before every check-in and at least once a minute.
+fn presence(home: &Path, action: &str) -> Result<(), String> {
+    use pocold::node::presence::client::{read_consent, write_consent, DISCLOSURE_EN, DISCLOSURE_VERSION};
+    if !home.is_dir() {
+        return Err(format!("{}: no PoCol home there (pocol identity creates one)", home.display()));
+    }
+    match action {
+        "status" => {}
+        // A withdrawal that cannot be written removes the file instead (a missing file is off); a running node
+        // reads the file at its next pass and before every connection.
+        // The withdrawal record first, then presence.json; a running node reads both before every connection, before
+        // any Presence and at its regular passes, and stops sharing. Nothing writable: said plainly, never "saved".
+        "off" => match pocold::node::presence::client::withdraw_file(home) {
+            Ok(pocold::node::presence::client::Withdrawn::Saved) => {}
+            Ok(pocold::node::presence::client::Withdrawn::SavedPartly) => {
+                eprintln!("location sharing is off (only partly saved: one of presence.json and presence-withdrawn could not be changed or confirmed on disk; the other is confirmed and keeps it off)")
+            }
+            Ok(pocold::node::presence::client::Withdrawn::Unconfirmed(why)) => {
+                return Err(format!(
+                    "location sharing is off now (a running node stops before its next connection), but the system could not confirm that the withdrawal reached storage: {why}. It is NOT confirmed saved: if this device crashes or loses power before it is stored, it could be lost. After a restart, check with pocol presence status and turn it off again if needed."
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "location sharing could NOT be turned off on disk, and nothing records this withdrawal: {e}. A running node may keep sharing: it stops by itself only if it, too, cannot write the PoCol home. Run this as the user the node runs as (or turn sharing off in the app), after fixing the home's permissions."
+                ))
+            }
+        },
+        "on" => {
+            println!("{DISCLOSURE_EN}");
+            match answer("Type yes to share this device's network country: ")? {
+                Some(a) if a.trim() == "yes" => {
+                    // Unconfirmed on disk can only be lost toward off; said so, not refused.
+                    if let Some(why) = write_consent(home, true, DISCLOSURE_VERSION)? {
+                        eprintln!("location sharing is on, but the system could not confirm the choice reached storage ({why}); after a crash it may read as off")
+                    }
+                }
+                _ => return Err("location sharing stays off (nothing was changed)".into()),
+            }
+        }
+        _ => return Err(PRESENCE_USAGE.into()),
+    }
+    println!("{}", serde_json::json!({"presence": if read_consent(home) {"on"} else {"off"}, "disclosureVersion": DISCLOSURE_VERSION}));
+    Ok(())
+}
 /// `pocol register confirm`'s answer: one line from stdin, read on its own thread so that Ctrl-C (STOP) cancels while
 /// it waits. None on end of input or Ctrl-C.
 fn confirmation() -> Result<Option<String>, String> {
-    eprint!("Type yes to sign and send: ");
+    answer("Type yes to sign and send: ")
+}
+fn answer(prompt: &str) -> Result<Option<String>, String> {
+    eprint!("{prompt}");
     let (tx, rx) = std::sync::mpsc::channel();
     pocold::threads::spawn("register-answer", pocold::threads::IO_STACK, move || {
         let mut line = String::new();

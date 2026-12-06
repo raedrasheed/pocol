@@ -606,7 +606,7 @@ fn checkin(w: &World, from: Option<Ipv4Addr>, ticket: Vec<u8>) -> Result<(wire::
     let entry = w.d.entry();
     let view = w.n.beacon().unwrap().view().unwrap();
     let revoked = |k: &[u8; 20]| view.revoked.contains_key(k);
-    let mc = wire::MinerContext { chain_id: CHAIN, genesis_hash: w.d.genesis, entry: &entry, revoked: &revoked, now: now(), c_nonce, x: w.x, config_fetch_only: false };
+    let mc = wire::MinerContext { chain_id: CHAIN, genesis_hash: w.d.genesis, entry: &entry, revoked: &revoked, now: now(), c_nonce, x: w.x, accept_standby: false, skip_window: false };
     wire::miner_check_challenge(&c, &mc).map_err(|e| format!("miner check: {e}"))?;
     send(&mut s, &Msg::Presence { record: w.miner.address().0 .0, sig: presence_sig(&w.miner, &c) });
     match recv(&mut s)? {
@@ -767,7 +767,7 @@ fn relays_substitution_replay_and_impersonation_are_refused() {
     let Msg::Challenge(c) = recv(&mut s).unwrap() else { panic!() };
     let entry = w.d.entry();
     let none = |_: &[u8; 20]| false;
-    let mc = wire::MinerContext { chain_id: CHAIN, genesis_hash: w.d.genesis, entry: &entry, revoked: &none, now: now(), c_nonce, x: relay_x, config_fetch_only: false };
+    let mc = wire::MinerContext { chain_id: CHAIN, genesis_hash: w.d.genesis, entry: &entry, revoked: &none, now: now(), c_nonce, x: relay_x, accept_standby: false, skip_window: false };
     assert_eq!(wire::miner_check_challenge(&c, &mc), Err("x-echo"));
     // Impersonation: a Challenge checked under an entry naming other keys fails (observer-key).
     let mut other = entry.clone();
