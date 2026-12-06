@@ -2012,7 +2012,7 @@ fn the_cli_withdrawal_reports_what_it_saved() {
     let o = off();
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{err}");
-    assert!(err.contains("only partly written"), "{err}");
+    assert!(err.contains("only partly saved"), "{err}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("\"presence\":\"off\""));
     assert!(client::withdrawal_recorded(&d) && !client::read_consent(&d));
     // Nothing writable: the record removed beforehand (as if it never existed), then the home locked.

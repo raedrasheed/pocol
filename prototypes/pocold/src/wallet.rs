@@ -664,10 +664,11 @@ impl<'a> Wallet<'a>{
                 let mut v=self.status(n);v["type"]=json!("mode");Ok(v)
             },
             Command::SetPresence{consent,disclosure_version}=>{
-                use crate::node::presence::client::{withdraw_file,write_consent};
+                use crate::node::presence::client::{withdraw_file,write_consent,Withdrawn};
                 if consent{
-                    // Giving consent needs the disclosure the user saw to be the current one, and the file saved.
-                    write_consent(&self.home.path,true,disclosure_version).map_err(|e|format!("The location-sharing choice could not be saved: {e}"))?;
+                    // Giving consent needs the disclosure the user saw to be the current one, and the file saved. A
+                    // write whose flush is unconfirmed can only be lost toward off (privacy-safe), so it is accepted.
+                    let _unconfirmed=write_consent(&self.home.path,true,disclosure_version).map_err(|e|format!("The location-sharing choice could not be saved: {e}"))?;
                     n.presence_consent_changed();
                 }else{
                     // Withdrawing always takes effect at once, even when storage fails: the file is rewritten, or
@@ -675,10 +676,14 @@ impl<'a> Wallet<'a>{
                     // Off in memory for this run in every case (mining and the wallet are never affected), then on disk:
                     // the withdrawal record first, then presence.json. Not saved at all: the error says so plainly.
                     n.presence_withdraw();
-                    let saved=withdraw_file(&self.home.path);
-                    // Saved: the disk keeps it off; the in-memory stop is lifted so a later consent counts again.
-                    if saved.is_ok(){n.presence_withdrawal_saved();}
-                    saved.map_err(|e|format!("Location sharing is off now for this run, but the choice could NOT be saved anywhere ({e}). This app stops sharing until it restarts. Nothing records this withdrawal, so after a restart sharing could resume if the PoCol home can be written by then (while it cannot, sharing stays off): turn it off again then."))?;
+                    match withdraw_file(&self.home.path){
+                        // Confirmed on disk: the disk keeps it off; the in-memory stop is lifted so a later consent
+                        // counts again.
+                        Ok(Withdrawn::Saved|Withdrawn::SavedPartly)=>n.presence_withdrawal_saved(),
+                        // Written but not confirmed on disk: never reported as saved, and the in-memory stop stays.
+                        Ok(Withdrawn::Unconfirmed(why))=>return Err(format!("Location sharing is off now, and this app keeps it off until it restarts. The choice was written, but the device could not confirm that it reached storage ({why}). If the device crashes or loses power before it is stored, the choice could be lost: after a restart, check that sharing is off and turn it off again if needed.")),
+                        Err(e)=>return Err(format!("Location sharing is off now for this run, but the choice could NOT be saved anywhere ({e}). This app stops sharing until it restarts. Nothing records this withdrawal, so after a restart sharing could resume if the PoCol home can be written by then (while it cannot, sharing stays off): turn it off again then.")),
+                    }
                 }
                 let mut v=self.status(n);v["type"]=json!("presence");Ok(v)
             },

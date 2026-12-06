@@ -264,7 +264,12 @@ fn presence(home: &Path, action: &str) -> Result<(), String> {
         "off" => match pocold::node::presence::client::withdraw_file(home) {
             Ok(pocold::node::presence::client::Withdrawn::Saved) => {}
             Ok(pocold::node::presence::client::Withdrawn::SavedPartly) => {
-                eprintln!("location sharing is off (only partly written: one of presence.json and presence-withdrawn could not be changed; the other keeps it off)")
+                eprintln!("location sharing is off (only partly saved: one of presence.json and presence-withdrawn could not be changed or confirmed on disk; the other is confirmed and keeps it off)")
+            }
+            Ok(pocold::node::presence::client::Withdrawn::Unconfirmed(why)) => {
+                return Err(format!(
+                    "location sharing is off now (a running node stops before its next connection), but the system could not confirm that the withdrawal reached storage: {why}. It is NOT confirmed saved: if this device crashes or loses power before it is stored, it could be lost. After a restart, check with pocol presence status and turn it off again if needed."
+                ))
             }
             Err(e) => {
                 return Err(format!(
@@ -275,7 +280,12 @@ fn presence(home: &Path, action: &str) -> Result<(), String> {
         "on" => {
             println!("{DISCLOSURE_EN}");
             match answer("Type yes to share this device's network country: ")? {
-                Some(a) if a.trim() == "yes" => write_consent(home, true, DISCLOSURE_VERSION)?,
+                Some(a) if a.trim() == "yes" => {
+                    // Unconfirmed on disk can only be lost toward off; said so, not refused.
+                    if let Some(why) = write_consent(home, true, DISCLOSURE_VERSION)? {
+                        eprintln!("location sharing is on, but the system could not confirm the choice reached storage ({why}); after a crash it may read as off")
+                    }
+                }
                 _ => return Err("location sharing stays off (nothing was changed)".into()),
             }
         }

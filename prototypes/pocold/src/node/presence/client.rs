@@ -125,8 +125,14 @@ pub fn consent_storage_ok(home: &Path) -> bool {
     made && removed
 }
 
-/// presence.json rewritten as off in place (no symlink followed, a regular file only), synced.
-fn rewrite_off_in_place(path: &Path) -> std::io::Result<()> {
+/// Whether a write is known to be on disk: None when confirmed (the data flushed and, where a name changed, the
+/// directory synced); Some(reason) when it was written, and is visible now, but reaching the disk is unconfirmed (a
+/// crash or power loss before the system flushes it could lose it).
+pub type Unconfirmed = Option<String>;
+
+/// presence.json rewritten as off in place (no symlink followed, a regular file only): Err when it could not be
+/// written, Ok(Some) when written but the flush failed.
+fn rewrite_off_in_place(path: &Path) -> std::io::Result<Unconfirmed> {
     use std::io::Write;
     let mut f = open_write_nofollow(path)?;
     if !f.metadata()?.is_file() {
@@ -134,7 +140,51 @@ fn rewrite_off_in_place(path: &Path) -> std::io::Result<()> {
     }
     f.set_len(0)?;
     f.write_all(&consent_bytes(false, DISCLOSURE_VERSION))?;
-    f.sync_all()
+    Ok(sync_note(CONSENT_FILE, f.sync_all()))
+}
+
+/// `store::write_atomic`, keeping its "written but durability unconfirmed" answer.
+fn write_durably(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<Unconfirmed> {
+    let note = super::store::write_atomic(path, tmp, bytes)?;
+    #[cfg(test)]
+    let note = note.or_else(|| unsynced::hit(path.file_name().and_then(|n| n.to_str()).unwrap_or("")));
+    Ok(note)
+}
+
+/// Confirms a change of names in the engine home (a file removed) on disk: the directory synced. Windows offers no
+/// directory sync, so a removal there stays unconfirmed (the write-through rename `store::write_atomic` uses
+/// covers the normal path).
+fn sync_home(home: &Path) -> Unconfirmed {
+    #[cfg(unix)]
+    let synced = super::store::sync_dir(home);
+    #[cfg(not(unix))]
+    let synced: std::io::Result<()> = {
+        let _ = home;
+        Err(std::io::Error::other("this platform cannot confirm a removed file on disk"))
+    };
+    sync_note("directory", synced)
+}
+
+fn sync_note(what: &str, r: std::io::Result<()>) -> Unconfirmed {
+    #[cfg(test)]
+    if let Some(n) = unsynced::hit(what) {
+        return Some(n);
+    }
+    r.err().map(|e| format!("{what} sync: {e}"))
+}
+
+/// Test-only: makes the durability check of the named files (or "directory") report a failed sync, the way a
+/// filesystem whose flush fails would; nothing else changes.
+#[cfg(test)]
+pub(crate) mod unsynced {
+    use std::cell::RefCell;
+    thread_local!(static NAMES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
+    pub(crate) fn set(names: &[&'static str]) {
+        NAMES.with(|n| *n.borrow_mut() = names.to_vec());
+    }
+    pub(crate) fn hit(what: &str) -> Option<String> {
+        NAMES.with(|n| n.borrow().contains(&what)).then(|| format!("{what} sync: injected failure"))
+    }
 }
 
 #[cfg(unix)]
@@ -164,11 +214,13 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Writes the consent file atomically (a private temporary file, synced, renamed, the directory synced). `version`
 /// must be the current disclosure version: consent given to another disclosure is refused (owner decision
-/// 2026-12-05 B6 A9: the app must have shown the current one).
+/// 2026-12-05 B6 A9: the app must have shown the current one). Ok(Some(reason)): written, but reaching the disk is
+/// unconfirmed (for `on` that can only be lost toward off: a lost write leaves the earlier state or the withdrawal
+/// record in place).
 ///
 /// Giving consent (`on`) fails closed: only where the home can record a later withdrawal (`consent_storage_ok`), and
 /// only once an earlier withdrawal record is removed; otherwise sharing stays off and the error says why.
-pub fn write_consent(home: &Path, on: bool, version: u64) -> Result<(), String> {
+pub fn write_consent(home: &Path, on: bool, version: u64) -> Result<Unconfirmed, String> {
     if version != DISCLOSURE_VERSION {
         return Err(format!("disclosureVersion {version} is not the current disclosure ({DISCLOSURE_VERSION}): show it and ask again"));
     }
@@ -177,46 +229,83 @@ pub fn write_consent(home: &Path, on: bool, version: u64) -> Result<(), String> 
     }
     let path = consent_path(home);
     let tmp = home.join(format!("{CONSENT_FILE}.tmp"));
-    super::store::write_atomic(&path, &tmp, &consent_bytes(on, version)).map(|_| ()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut note = write_durably(&path, &tmp, &consent_bytes(on, version)).map_err(|e| format!("{}: {e}", path.display()))?;
     if on {
         match std::fs::remove_file(home.join(WITHDRAWN_FILE)) {
-            Ok(()) => {}
+            Ok(()) => note = note.or_else(|| sync_home(home)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: an earlier withdrawal could not be cleared ({e}), so sharing stays off", home.display())),
         }
     }
-    Ok(())
+    Ok(note)
 }
 
-/// What a withdrawal left on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a withdrawal left on disk. Every Ok outcome is visible at once (the running client reads it before every
+/// connection); they differ in what is confirmed to survive a crash or power loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Withdrawn {
-    /// The withdrawal record and `presence.json` (rewritten as off, or removed) both say off.
+    /// The withdrawal record and `presence.json` (rewritten as off, or removed) both say off, both confirmed on disk.
     Saved,
-    /// Only one of the two could be written; it alone keeps sharing off after a restart.
+    /// One of the two is confirmed on disk and alone keeps sharing off after a restart; the other could not be
+    /// written or is unconfirmed.
     SavedPartly,
+    /// Written, but neither is confirmed on disk (a flush or directory sync failed): it holds for this run and across
+    /// an orderly restart, but a crash or power loss before the system flushes it could lose it. Never "saved".
+    Unconfirmed(String),
 }
 
-/// Withdraws consent on disk: first the durable withdrawal record (`presence-withdrawn`), then `presence.json`
-/// rewritten as off, or else removed (a missing file is off; one already missing counts as done). Err only when
-/// nothing could be written: then no record of the withdrawal exists, the caller stops the running client in memory,
-/// and a restart cannot know of it (sharing would resume if the home became writable again before it; while it stays
-/// unwritable, `consent_storage_ok` keeps sharing off).
-pub fn withdraw_file(home: &Path) -> Result<Withdrawn, String> {
+/// The withdrawal record written (again), or, where it cannot be rewritten, an earlier one flushed.
+fn record_withdrawal(home: &Path) -> Result<Unconfirmed, String> {
     let body = format!("{{\"version\":1,\"withdrawnAt\":{}}}\n", crate::node::now_s());
     let marker = home.join(WITHDRAWN_FILE);
-    let recorded = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) || super::store::write_atomic(&marker, &home.join(format!("{WITHDRAWN_FILE}.tmp")), body.as_bytes()).is_ok();
-    // presence.json: rewritten atomically, else removed, else (a home that takes no new file, a file still writable)
-    // rewritten in place; a torn in-place write is invalid JSON, which reads as off.
-    let file = write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| match std::fs::remove_file(consent_path(home)) {
-        Ok(()) => Ok(()),
-        Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => rewrite_off_in_place(&consent_path(home)).map_err(|_| e),
-    });
-    match (recorded, file) {
-        (true, Ok(())) => Ok(Withdrawn::Saved),
-        (true, Err(_)) | (false, Ok(())) => Ok(Withdrawn::SavedPartly),
-        (false, Err(e)) => Err(format!("{e}; no withdrawal record could be written either")),
+    match write_durably(&marker, &home.join(format!("{WITHDRAWN_FILE}.tmp")), body.as_bytes()) {
+        Ok(note) => Ok(note),
+        Err(e) => match std::fs::symlink_metadata(&marker) {
+            // An earlier record (a regular file) still counts; it is confirmed only once flushed with its directory.
+            Ok(m) if m.is_file() => Ok(sync_note(WITHDRAWN_FILE, open_nofollow(&marker).and_then(|f| f.sync_all())).or_else(|| sync_home(home))),
+            _ => Err(format!("{}: {e}", marker.display())),
+        },
+    }
+}
+
+/// presence.json made off: rewritten atomically, else removed (a missing file is off; one already missing counts),
+/// the removal confirmed by a directory sync, else (a home that takes no new file, a file still writable) rewritten
+/// in place; a torn in-place write is invalid JSON, which reads as off.
+fn consent_off(home: &Path) -> Result<Unconfirmed, String> {
+    let path = consent_path(home);
+    write_consent(home, false, DISCLOSURE_VERSION).or_else(|e| match std::fs::remove_file(&path) {
+        Ok(()) => Ok(sync_home(home)),
+        Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(sync_home(home)),
+        Err(_) => rewrite_off_in_place(&path).map_err(|_| e),
+    })
+}
+
+/// Withdraws consent on disk: first the durable withdrawal record (`presence-withdrawn`), then `presence.json` made
+/// off. Each is "saved" only once confirmed on disk (VA-SPEC §8.22 item 8). Err only when nothing could be written:
+/// then no record of the withdrawal exists, the caller stops the running client in memory, and a restart cannot know
+/// of it (sharing would resume if the home became writable again before it; while it stays unwritable,
+/// `consent_storage_ok` keeps sharing off).
+pub fn withdraw_file(home: &Path) -> Result<Withdrawn, String> {
+    let record = record_withdrawal(home);
+    let file = consent_off(home);
+    let confirmed = |r: &Result<Unconfirmed, String>| matches!(r, Ok(None));
+    match (confirmed(&record), confirmed(&file)) {
+        (true, true) => Ok(Withdrawn::Saved),
+        (true, false) | (false, true) => Ok(Withdrawn::SavedPartly),
+        (false, false) => match (record, file) {
+            (Err(_), Err(e)) => Err(format!("{e}; no withdrawal record could be written either")),
+            (record, file) => {
+                let why: Vec<String> = [(WITHDRAWN_FILE, record), (CONSENT_FILE, file)]
+                    .into_iter()
+                    .filter_map(|(name, r)| match r {
+                        Ok(Some(n)) => Some(format!("{name}: {n}")),
+                        Ok(None) => None,
+                        Err(e) => Some(format!("{name}: not written ({e})")),
+                    })
+                    .collect();
+                Ok(Withdrawn::Unconfirmed(why.join("; ")))
+            }
+        },
     }
 }
 
@@ -530,6 +619,147 @@ pub fn anchor_check(recent: &[([u8; 32], u64)], hash: &[u8; 32], time: u64) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh, empty engine home for one durability test.
+    fn home(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pocol-consent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A directory where the temporary file of `name` goes: the atomic write of `name` then fails (without root).
+    fn block_atomic(home: &Path, name: &str) {
+        std::fs::create_dir_all(home.join(format!("{name}.tmp")).join("x")).unwrap();
+    }
+
+    fn on(home: &Path) {
+        assert_eq!(write_consent(home, true, DISCLOSURE_VERSION), Ok(None));
+        assert!(read_consent(home));
+    }
+
+    #[test]
+    fn a_confirmed_withdrawal_is_saved() {
+        let h = home("saved");
+        on(&h);
+        assert_eq!(withdraw_file(&h), Ok(Withdrawn::Saved));
+        assert!(!read_consent(&h) && withdrawal_recorded(&h));
+        assert!(!consent_on(read_small(&consent_path(&h), CONSENT_MAX).as_deref(), DISCLOSURE_VERSION));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A failed flush or directory sync is never "saved": with one of the two confirmed, partly; with neither
+    /// confirmed, unconfirmed with the reasons. Either way sharing is off at once (the files say so now).
+    #[test]
+    fn an_unconfirmed_sync_is_never_reported_as_saved() {
+        for (case, unsynced_names, want) in [
+            ("record", &[WITHDRAWN_FILE][..], Some(false)),
+            ("file", &[CONSENT_FILE][..], Some(false)),
+            ("both", &[WITHDRAWN_FILE, CONSENT_FILE][..], None),
+        ] {
+            let h = home(&format!("unsynced-{case}"));
+            on(&h);
+            unsynced::set(unsynced_names);
+            let r = withdraw_file(&h);
+            unsynced::set(&[]);
+            match want {
+                Some(_) => assert_eq!(r, Ok(Withdrawn::SavedPartly), "{case}"),
+                None => {
+                    let Ok(Withdrawn::Unconfirmed(why)) = r else { panic!("{case}: {r:?}") };
+                    assert!(why.contains(WITHDRAWN_FILE) && why.contains(CONSENT_FILE) && why.contains("injected"), "{why}");
+                }
+            }
+            assert!(!read_consent(&h) && withdrawal_recorded(&h), "{case}: off at once");
+            let _ = std::fs::remove_dir_all(&h);
+        }
+    }
+
+    /// presence.json cannot be rewritten atomically, so it is removed: the removal counts only once the directory
+    /// sync confirms it (never on Windows, which has no directory sync).
+    #[test]
+    fn a_removal_counts_only_with_a_directory_sync() {
+        for (case, unsynced_names, want_saved) in [("synced", &[][..], cfg!(unix)), ("unsynced", &["directory"][..], false)] {
+            let h = home(&format!("remove-{case}"));
+            on(&h);
+            block_atomic(&h, CONSENT_FILE);
+            unsynced::set(unsynced_names);
+            assert_eq!(consent_off(&h).map(|n| n.is_none()), Ok(want_saved), "{case}");
+            unsynced::set(&[]);
+            assert!(!consent_path(&h).exists(), "{case}: removed");
+            let _ = std::fs::remove_dir_all(&h);
+        }
+        // With the record unconfirmed too, the whole withdrawal is unconfirmed (and the reason names the directory).
+        let h = home("remove-both");
+        on(&h);
+        block_atomic(&h, CONSENT_FILE);
+        unsynced::set(&[WITHDRAWN_FILE, "directory"]);
+        let r = withdraw_file(&h);
+        unsynced::set(&[]);
+        let Ok(Withdrawn::Unconfirmed(why)) = r else { panic!("{r:?}") };
+        assert!(why.contains("directory sync"), "{why}");
+        // A file already missing is confirmed the same way.
+        assert_eq!(withdraw_file(&h), Ok(if cfg!(unix) { Withdrawn::Saved } else { Withdrawn::SavedPartly }));
+        unsynced::set(&["directory"]);
+        assert!(matches!(consent_off(&h), Ok(Some(_))));
+        unsynced::set(&[]);
+        assert!(!read_consent(&h));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// An earlier record that cannot be rewritten still counts, and is confirmed only by flushing it with its
+    /// directory (so never on Windows).
+    #[test]
+    fn an_earlier_record_is_confirmed_by_a_flush() {
+        let h = home("earlier");
+        on(&h);
+        assert_eq!(withdraw_file(&h), Ok(Withdrawn::Saved));
+        block_atomic(&h, WITHDRAWN_FILE);
+        assert_eq!(record_withdrawal(&h).map(|n| n.is_none()), Ok(cfg!(unix)));
+        unsynced::set(&["directory"]);
+        assert!(matches!(record_withdrawal(&h), Ok(Some(_))));
+        unsynced::set(&[]);
+        // No earlier record and none writable: not written at all.
+        std::fs::remove_file(h.join(WITHDRAWN_FILE)).unwrap();
+        assert!(record_withdrawal(&h).is_err());
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// The in-place rewrite (the last resort) reports a failed flush.
+    #[test]
+    fn an_in_place_rewrite_reports_a_failed_flush() {
+        let h = home("in-place");
+        on(&h);
+        assert_eq!(rewrite_off_in_place(&consent_path(&h)).unwrap(), None);
+        unsynced::set(&[CONSENT_FILE]);
+        assert!(rewrite_off_in_place(&consent_path(&h)).unwrap().is_some());
+        unsynced::set(&[]);
+        assert!(!read_consent(&h));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// Nothing writable: Err, never Saved or Unconfirmed.
+    #[test]
+    fn nothing_written_is_an_error() {
+        let h = home("nothing");
+        block_atomic(&h, WITHDRAWN_FILE);
+        block_atomic(&h, CONSENT_FILE);
+        // presence.json a non-empty directory: cannot be removed or rewritten in place.
+        std::fs::create_dir_all(consent_path(&h).join("x")).unwrap();
+        let r = withdraw_file(&h);
+        assert!(r.as_ref().is_err_and(|e| e.contains("no withdrawal record could be written either")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// Giving consent reports an unconfirmed write (which can only be lost toward off) instead of dropping it.
+    #[test]
+    fn an_unconfirmed_consent_is_reported() {
+        let h = home("consent-unsynced");
+        unsynced::set(&[CONSENT_FILE]);
+        assert!(matches!(write_consent(&h, true, DISCLOSURE_VERSION), Ok(Some(_))));
+        unsynced::set(&[]);
+        assert!(read_consent(&h));
+        let _ = std::fs::remove_dir_all(&h);
+    }
 
     #[test]
     fn consent_text_round_trips() {

@@ -1927,7 +1927,18 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    channel, says a running node may keep sharing unless it too cannot write the home (then it stops within a
    minute, fail closed) and to run it as the node's user. A restart while the home is still unwritable stays off;
    if the home becomes writable again before a restart, no record of that withdrawal exists and sharing resumes,
-   which the messages say.
+   which the messages say. This is a physical limit, not a guarantee of permanent withdrawal, and C1–C3 must
+   present it clearly. Durability: a part of the withdrawal counts as saved only once confirmed on disk (the
+   atomic write's flush and directory syncs succeeded, `store::write_atomic` returning no "unconfirmed" reason; a
+   removal of `presence.json` confirmed by syncing the home directory; an in-place rewrite by its flush; an earlier
+   record that cannot be rewritten by flushing it and the directory). Windows has no directory sync, so there a
+   removal, and an earlier record that cannot be rewritten, always stay unconfirmed (the normal path, the
+   write-through atomic write, is confirmable). `client::Withdrawn` is `Saved` (both confirmed), `SavedPartly` (one confirmed, which alone
+   keeps sharing off after any restart) or `Unconfirmed` (written and in force now and across an orderly restart,
+   but neither confirmed: a crash or power loss before the system flushes it could lose it). `Unconfirmed` is never
+   reported as saved: the wallet keeps its in-memory stop for the run and says to check after a restart; the CLI
+   exits 1 with the same warning. `write_consent` returns the unconfirmed reason for `on` too (lost only toward
+   off); the CLI shows it.
 9. **Status (A6).** `pocol_status.presence` and the wallet's `presence` field: the gate with each input, the
    configuration source, sequence, expiry and the hold, the sticky and failover ids, per observer the last success,
    failure and code and whether a ticket is held, the counters (rounds, attempts, check-ins, fetches, adoptions,

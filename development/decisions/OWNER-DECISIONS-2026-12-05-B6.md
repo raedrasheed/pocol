@@ -162,6 +162,16 @@ explicit report when nothing is writable (never claiming a permanent save), no a
 record exists, and mining and the wallet never stopped by consent storage failures. VA-SPEC §8.22 items 6–8, 11 and
 13 describe what B6 does; no protocol, dependency or unrelated change.
 
+After verifying `13b480c5` (all 12 CI workflows green), the owner accepted the withdrawal-marker design and asked for a
+narrow durability correction: distinguish a withdrawal confirmed on disk from one whose flush or directory sync
+failed (`store::write_atomic`'s unconfirmed reason was being dropped), never report an unconfirmed withdrawal as
+saved, keep the immediate in-memory withdrawal and fail-closed behaviour, review the directory sync after
+`presence.json` is removed, and add targeted tests. The owner accepted the documented limit when no persistent storage
+is writable as a physical limitation, not a guarantee of permanent withdrawal, which C1–C3 must present clearly.
+VA-SPEC §8.22 item 8 describes the result (`Withdrawn::Unconfirmed`). The Dependabot alerts GitHub reports on the
+default branch (1 high, 2 low) go to a separate security review before any production release, outside B6; B6
+updates no dependency.
+
 ## Not decided here
 
 - Starting C1–C3 (the platform UI, the HTTPS downloader, installers) and D5 (the final EN/AR disclosure presentation).
