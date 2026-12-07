@@ -145,6 +145,23 @@ found 6 more, also fixed:
 - screenshots are laid out at exactly 1440 and 860 px and checked (a hosted runner's desktop is smaller);
 - test expectations corrected.
 
+## Final verification before merge (owner request after PR #136 CI)
+
+The owner asked for a narrow final check of consent command and response ordering, and of the downloader schedule's
+persistence. Confirmed and corrected:
+
+- A reset of the failure count queued when the engine said "nothing wanted" could run after a following pass had
+  reserved its next time and overwrite that reservation (failures back to 0, next time now), so a later restart or
+  failure would wait less than the approved backoff. All schedule reads and writes are now serialized; a reset
+  carries the reservation count it was requested at and is dropped if a pass reserved since or is running; one reset
+  at a time. On Windows the schedule file is renamed with write-through, so a reservation saved before a request
+  survives a power loss. Regression tests: stale reset, concurrent resets, reset during a pass, crash between write
+  and rename (verified to fail without the correction).
+- With rapid On/Off, a single pending-answer slot worded the first answer for the second command. Answers are now
+  matched in order (a bounded queue, cleared when the engine restarts). This affected wording only: the engine
+  applies commands in order and stays the authority, and the downloader needs the engine's open gate and the consent
+  file; sharing could not resume without valid consent. Regression test: On then Off, and Off then On.
+
 ## Recorded for later (not part of C1)
 
 - Disclosure points missing from `DISCLOSURE_EN` against revision 5 §5.3 (partner or federated observers, the

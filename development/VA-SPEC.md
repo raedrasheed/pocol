@@ -2046,7 +2046,8 @@ holds, and never treats an HTTP success as an adoption.
    text; an error without the field is not taken for a withdrawal outcome. `partly` says what was saved keeps sharing
    off after a restart; `unconfirmed` says sharing is off for this run and to check after a restart; `not-saved` says
    it is off for this run only and could resume after a restart if the folder becomes writable (the physical limit
-   of item 8 of §8.22, which no app can remove). A withdrawal is written to the engine at once, never queued behind
+   of item 8 of §8.22, which no app can remove). Answers are matched to commands in order (the engine answers
+   strictly in order), so rapid On and Off each get their own wording. A withdrawal is written to the engine at once, never queued behind
    another pending command or a download, and closes the downloader before it is sent.
 4. **The downloader (A6–A8, D3, D4).** `PresenceDownloader.cs`, `HttpWebRequest` over SChannel (no new
    dependency).
@@ -2078,7 +2079,10 @@ holds, and never treats an HTTP success as an adoption.
      existing name; a failure or a closed gate deletes it. Cleanup removes at most 16 of the app's own stale
      temporary files and nothing else.
    - *Schedule* (D3): `presence-download.json` in the engine home, `{"version":1,"next":t,"failures":k}` (at most 256
-     bytes read, written atomically: temporary file written through, then replaced), only times and a count. Before
+     bytes read, written atomically: temporary file written through, then renamed over the file, on Windows with
+     write-through so the rename itself is on disk before any request), only times and a count. Every read and write
+     of it is serialized, so a pass reads, checks and reserves in one step; a reset the engine asked for before a
+     pass reserved is discarded, never undoing that reservation, and only one reset runs at a time. Before
      any request the pass saves the next permitted time pessimistically: after the k-th consecutive pass the engine did
      not end (its marker still there), 1, 2, 4, 8, then 12 h, plus up to 10% jitter; a random 30–300 s delay follows
      each app start. A file that cannot be saved suspends automatic downloads until the app restarts. A corrupt file

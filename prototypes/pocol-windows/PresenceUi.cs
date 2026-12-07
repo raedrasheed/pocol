@@ -24,7 +24,12 @@ internal sealed partial class Wallet {
  /// The answer given in the role-switch dialog, sent once the engine confirms the miner role.
  string presenceAfterMode;
  /// What the last set_presence asked for ("on", "off" or null), to word its answer.
- string presenceExpect;
+ /// What each set_presence still unanswered asked for ("on" or "off"), oldest first: the engine answers commands
+ /// strictly in order, so each answer is the oldest's (bounded; cleared when the engine restarts).
+ readonly List<string> presenceQueue=new List<string>();
+ string PresenceFront{get{return presenceQueue.Count>0?presenceQueue[0]:null;}}
+ string PresenceDequeue(){string f=PresenceFront;if(f!=null)presenceQueue.RemoveAt(0);return f;}
+ void PresenceEnqueue(string v){if(presenceQueue.Count>=8)presenceQueue.RemoveAt(0);presenceQueue.Add(v);}
  /// The last withdrawal or consent outcome, kept on the card.
  string presenceOutcome="";
  /// The startup question was asked in this run (asked again at the next start while unanswered).
@@ -88,9 +93,9 @@ internal sealed partial class Wallet {
   presencePromptShown=true;presenceAfterMode=null;
   if(!on)presenceDl.Close("withdraw");else presenceDl.Reopen();
   string cmd=json.Serialize(Cmd("method","set_presence","consent",on,"disclosure_version",PresenceText.DisclosureVersion));
-  if(commandSink!=null){presenceExpect=on?"on":"off";commandSink(cmd);return;}
+  if(commandSink!=null){PresenceEnqueue(on?"on":"off");commandSink(cmd);return;}
   if(engine==null||engine.HasExited){Message("Connect your wallet first.");return;}
-  presenceExpect=on?"on":"off";
+  PresenceEnqueue(on?"on":"off");
   try{engine.StandardInput.WriteLine(cmd);engine.StandardInput.Flush();}
   catch(Exception e){Message(e.Message);}
  }
@@ -102,7 +107,7 @@ internal sealed partial class Wallet {
   if(type=="mode"){string after=presenceAfterMode;presenceAfterMode=null;if(after!=null&&MinerMode(s))PresenceSend(after=="on");}
   PresenceImportVerdict(s);
   PresenceRender(s);
-  if(!presencePromptShown&&presenceAfterMode==null&&presenceExpect==null&&MinerMode(s)&&PresenceNeedsAnswer(s)){
+  if(!presencePromptShown&&presenceAfterMode==null&&presenceQueue.Count==0&&MinerMode(s)&&PresenceNeedsAnswer(s)){
    presencePromptShown=true;string a=PresenceAnswerCached(s);
    window.Dispatcher.BeginInvoke(new Action(()=>PresenceAsk(a=="renew"?"renew":"startup",choice=>{if(choice!=null)PresenceSend(choice=="on");})));
   }
@@ -113,15 +118,15 @@ internal sealed partial class Wallet {
   string type=PT(d,"type");object w;bool hasField=d.TryGetValue("withdrawal",out w)&&w is string;
   if(type=="presence"||hasField)presenceAnswerCache=null;
   if(type=="presence"){
-   string expect=presenceExpect;presenceExpect=null;
+   string expect=PresenceDequeue();
    presenceOutcome=hasField?PresenceOutcomeText((string)w):expect=="on"?PresenceText.S("on.saved"):expect=="off"?PresenceText.S("off.unknown"):"";
    if(presenceOutcome.Length>0)Message(presenceOutcome);
    return true;
   }
   // An error is this command's only with D2's field, or for a consent with no other command outstanding (a
   // withdrawal's errors always carry the field).
-  if(type=="error"&&(hasField||(presenceExpect=="on"&&!pending))){
-   string expect=presenceExpect;presenceExpect=null;
+  if(type=="error"&&(hasField||(PresenceFront=="on"&&!pending))){
+   string expect=PresenceDequeue();
    presenceOutcome=hasField?PresenceOutcomeText((string)w):expect=="on"?PresenceText.S("on.failed")+PT(d,"message"):PresenceText.S("off.unknown");
    Message(presenceOutcome);PresenceRender(state);return true;
   }

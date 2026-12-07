@@ -182,6 +182,38 @@ internal static class PresenceDownloaderTests {
   Ok("D3 schedule file: corrupt, future-dated (clock rollback) and unwritable cases fail toward fewer downloads; unwritable suspends");
  }
 
+ /// A reset the engine asked for before a pass reserved its time never undoes that reservation; concurrent resets
+ /// never corrupt the file; a crash between writing and renaming leaves the previous schedule in force (no request
+ /// was made, since the reservation is saved first) and the leftover temporary file is never read.
+ static void ScheduleRaces(){
+  var w=new World("race",U1);w.Fetch.Bodies.Clear();
+  long before=w.Dl.Reservations;
+  w.Snap(Open(U1));w.Done();Check(w.Fetch.Urls.Count==1&&w.Dl.Reservations==before+1,"first pass");
+  string reserved=w.Schedule();
+  // The engine had said "nothing wanted" before the pass reserved: that reset is stale.
+  w.Dl.ResetFailures(before);Check(w.Schedule()==reserved,"a stale reset undid the reservation: "+w.Schedule());
+  // Many resets at once for the current state: one consistent result, no leftover temporary file.
+  var threads=new List<Thread>();long now=w.Dl.Reservations;
+  for(int i=0;i<16;i++){var t=new Thread(()=>w.Dl.ResetFailures(now));threads.Add(t);t.Start();}
+  foreach(var t in threads)t.Join();
+  bool m;var sc=PresenceSchedule.Load(Path.Combine(w.Home,PresenceFiles.Schedule),w.Clock.WallSeconds(),w.Tune,out m);
+  Check(!m&&!sc.Rewrite&&sc.Failures==0&&!File.Exists(Path.Combine(w.Home,PresenceFiles.Schedule+".tmp")),"concurrent resets: "+w.Schedule());
+  // A reset while a pass runs waits for the pass and then finds a newer reservation.
+  var v=new World("race2",U1);v.Fetch.Block=true;long g=v.Dl.Reservations;v.Snap(Open(U1));Check(v.Fetch.Entered.Wait(5000),"no request");
+  v.Dl.ResetFailures(g);v.Dl.Close("test");v.Done();
+  sc=PresenceSchedule.Load(Path.Combine(v.Home,PresenceFiles.Schedule),v.Clock.WallSeconds(),v.Tune,out m);
+  Check(sc.Failures==1&&sc.Next>v.Clock.WallSeconds(),"a reset during a pass undid its reservation: "+v.Schedule());
+  // Crash between writing the temporary file and renaming it: the earlier schedule holds, the leftover is cleared.
+  var c=new World("crash",U1);c.Fetch.Bodies.Clear();
+  long t0=c.Clock.WallSeconds();File.WriteAllText(Path.Combine(c.Home,PresenceFiles.Schedule),PresenceSchedule.Text(t0+3600,2));
+  File.WriteAllText(Path.Combine(c.Home,PresenceFiles.Schedule+".tmp"),PresenceSchedule.Text(0,0));
+  c.Snap(Open(U1));c.Done();Check(c.Fetch.Urls.Count==0,"a leftover temporary file was read as a schedule");
+  c.Clock.WallOffset+=3700;c.New();c.Snap(Open(U1));c.Done();
+  sc=PresenceSchedule.Load(Path.Combine(c.Home,PresenceFiles.Schedule),c.Clock.WallSeconds(),c.Tune,out m);
+  Check(c.Fetch.Urls.Count==1&&sc.Failures==3&&!File.Exists(Path.Combine(c.Home,PresenceFiles.Schedule+".tmp")),"after the earlier wait: "+c.Schedule());
+  Ok("schedule races: a stale or concurrent reset never undoes a reservation; a crash before the rename keeps the earlier schedule");
+ }
+
  static void CancellationAndLatency(){
   var lat=new List<double>();
   // The engine reports the gate closed (eligibility lost, key disarmed): the request in flight is aborted.
@@ -367,7 +399,7 @@ internal static class PresenceDownloaderTests {
   var cpu=Process.GetCurrentProcess().TotalProcessorTime;var wall=Stopwatch.StartNew();
   try{
    Console.WriteLine("PoCol presence downloader tests on "+(Windows?"Windows (real publication and TLS)":"a non-Windows runtime (SIMULATED: portable publisher; Windows ACL, junction and SChannel cases not run)"));
-   ClosedGatesFetchNothing();FilesMustAgree();AllUrlsRandomOrderAndGaps();ScheduleBoundsRetriesAcrossRestarts();ScheduleFileSafety();
+   ClosedGatesFetchNothing();FilesMustAgree();AllUrlsRandomOrderAndGaps();ScheduleBoundsRetriesAcrossRestarts();ScheduleFileSafety();ScheduleRaces();
    CancellationAndLatency();NoPublicationAfterTheGateCloses();Responses();ManualImport();WindowsIncomingSafety();Https();
    var p=Process.GetCurrentProcess();
    Console.WriteLine("measure cpu "+(p.TotalProcessorTime-cpu).TotalMilliseconds.ToString("F0")+" ms over "+wall.Elapsed.TotalSeconds.ToString("F1")+" s; managed heap "+(GC.GetTotalMemory(true)/1024)+" KiB; private bytes "+(p.PrivateMemorySize64/1024)+" KiB");

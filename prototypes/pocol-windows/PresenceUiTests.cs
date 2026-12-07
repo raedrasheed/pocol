@@ -60,9 +60,10 @@ internal static class PresenceUiTests {
   home=NewHome();typeof(Wallet).GetField("home",Private).SetValue(w,home);
   fetch=new FakeFetch();var tune=new PresenceTune{StartMinSeconds=0,StartMaxSeconds=0,GapMinSeconds=0,GapMaxSeconds=0,WatchdogMilliseconds=50};
   Set("presenceDl",new PresenceDownloader(home,fetch,new PresenceIncomingWindows(Path.Combine(home,"incoming")),new PresenceClock(),tune,()=>true));
-  Set("presencePromptShown",false);Set("presenceAnswerCache",null);Set("presenceOutcome","");Set("presenceExpect",null);Set("presenceAfterMode",null);Set("pending",false);
+  Set("presencePromptShown",false);Set("presenceAnswerCache",null);Set("presenceOutcome","");Get<List<string>>("presenceQueue").Clear();Set("presenceAfterMode",null);Set("pending",false);
   sent.Clear();asked.Clear();
  }
+ static void Expect(string v){var q=Get<List<string>>("presenceQueue");q.Clear();q.Add(v);}
  static void WriteConsent(string text){File.WriteAllText(Path.Combine(home,"presence.json"),text);Set("presenceAnswerCache",null);}
 
  public static void Run(object wallet,Window win,string shots){
@@ -152,14 +153,25 @@ internal static class PresenceUiTests {
   var reply=Status("miner",true,true,false,true,true,"withdrawn",false);reply["type"]="presence";reply["withdrawal"]="saved";Response(reply);
   Check(Line("outcome")==PresenceText.S("off.saved"),"saved: "+Line("outcome"));
   foreach(var o in new[]{"partly","unconfirmed","not-saved"}){
-   Set("presenceExpect","off");object r;
+   Expect("off");object r;
    if(o=="partly"){var p=Status("miner",true,true,false,true,true,"withdrawn",false);p["type"]="presence";p["withdrawal"]=o;r=p;}else r=D("type","error","withdrawal",o,"message","Location sharing is off now (English detail).");
    Response(r);Check(Line("outcome")==PresenceText.S("off."+o),o+": "+Line("outcome"));
   }
   Check(PresenceText.S("off.unconfirmed").Contains("restart")&&PresenceText.S("off.not-saved").Contains("this run only")&&!PresenceText.S("off.not-saved").Contains("saved.")&&PresenceText.S("off.partly").Contains("after a restart"),"outcome texts");
   // An error of another command, without the field, is not taken for the withdrawal.
-  Set("presenceExpect","off");Set("presenceOutcome","");Set("pending",true);Response(D("type","error","message","Please wait"));
+  Expect("off");Set("presenceOutcome","");Set("pending",true);Response(D("type","error","message","Please wait"));
   Check(Get<string>("presenceOutcome")=="","another command's error was read as a withdrawal outcome");
+  // Rapid On/Off: the engine answers in order, and each answer is worded for the command it answers.
+  foreach(var order in new[]{new[]{true,false},new[]{false,true}}){
+   Fresh();WriteConsent("{\"consent\":\"on\",\"disclosureVersion\":1}\n");Set("pending",true);
+   foreach(bool v in order)Call("PresenceSend",v);
+   Check(sent.Count==2&&sent[0]==(order[0]?On:Off)&&sent[1]==(order[1]?On:Off),"rapid commands were not both sent at once");
+   foreach(bool v in order){var rep=Status("miner",true,true,v,true,true,v?"checking-in":"withdrawn",false);rep["type"]="presence";if(!v)rep["withdrawal"]="saved";Response(rep);
+    Check(Get<string>("presenceOutcome")==PresenceText.S(v?"on.saved":"off.saved"),"rapid "+(order[0]?"on/off":"off/on")+": the answer to "+(v?"on":"off")+" read as "+Get<string>("presenceOutcome"));}
+   Check(Get<List<string>>("presenceQueue").Count==0&&asked.Count==0,"answers left unmatched, or a question asked");
+   // The downloader follows the last answer: closed after a final Off, open only with a final On and an open snapshot.
+   Check(Get<PresenceDownloader>("presenceDl").GateOpen()==order[1],"the download gate does not follow the last answer");
+  }
   // Later consent after a saved withdrawal: Turn on is offered and sends consent.
   Fresh();File.WriteAllText(Path.Combine(home,"presence-withdrawn"),"{}");Response(Status("miner",true,true,false,true,true,"withdrawn",false));answer="on";Click(Btn(Panel,"on"),"turn on");
   Check(asked.Count==1&&asked[0]=="settings"&&Last==On,"turning on again: "+Last);

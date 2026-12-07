@@ -144,15 +144,24 @@ internal sealed class PresenceSchedule {
   return s;
  }
  public static string Text(long next,int failures){return "{\"version\":1,\"next\":"+next+",\"failures\":"+failures+"}\n";}
- /// Atomic replace (a temporary file written through, then replaced or moved); false when it could not be done.
+ [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,SetLastError=true)]
+ static extern bool MoveFileExW(string from,string to,uint flags);
+ /// The written temporary file over `path` in one step. On Windows MOVEFILE_WRITE_THROUGH returns only once the rename
+ /// is on disk, so a reservation saved before a download survives a power loss; elsewhere (simulation) a plain replace.
+ static void Commit(string tmp,string path){
+  if(Environment.OSVersion.Platform==PlatformID.Win32NT){if(!MoveFileExW(tmp,path,0x1|0x8))throw new IOException("rename",System.Runtime.InteropServices.Marshal.GetLastWin32Error());return;}
+  if(File.Exists(path))File.Replace(tmp,path,null,true);else File.Move(tmp,path);
+ }
+ /// Atomic replace (a temporary file written through, then renamed over the file); false when it could not be done.
+ /// Callers serialize it (PresenceDownloader's schedule lock), so two saves never share the temporary file.
  public static bool Save(string path,long next,int failures){
   string tmp=path+".tmp";
   try{
    if(PresenceFiles.Present(tmp)){if((File.GetAttributes(tmp)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0)return false;File.Delete(tmp);}
    byte[] b=Encoding.ASCII.GetBytes(Text(next,failures));
    using(var f=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None,4096,FileOptions.WriteThrough)){f.Write(b,0,b.Length);f.Flush(true);}
-   if(PresenceFiles.Present(path)){if((File.GetAttributes(path)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0){File.Delete(tmp);return false;}File.Replace(tmp,path,null,true);}
-   else File.Move(tmp,path);
+   if(PresenceFiles.Present(path)&&(File.GetAttributes(path)&(FileAttributes.Directory|FileAttributes.ReparsePoint))!=0){File.Delete(tmp);return false;}
+   Commit(tmp,path);
    byte[] back=PresenceFiles.ReadSmall(path,256);return back!=null&&Encoding.ASCII.GetString(back)==Text(next,failures);
   }catch(Exception){try{if(File.Exists(tmp))File.Delete(tmp);}catch(Exception){}return false;}
  }
@@ -386,6 +395,11 @@ internal sealed class PresenceDownloader {
  CancellationTokenSource running; double closedAt=-1;
  /// The failure count last read or written (-1: not known yet), so that an idle, open gate costs no file access.
  int knownFailures=-1;
+ /// Every read and write of presence-download.json, so that a pass's read, check and reservation are one step and no
+ /// reset can interleave with it.
+ readonly object scheduleLock=new object();
+ /// Reservations made so far: a reset requested before the latest one is stale and must not undo it.
+ long reservations; int resetQueued;
  readonly RandomNumberGenerator rng=RandomNumberGenerator.Create();
  // Measurements (VA-SPEC §8.22, C1): passes, requests, bytes, outcomes, the latest cancellation latency, watchdog wake-ups.
  public long Passes,Requests,BytesIn,Published,Rejected,Cancelled,WatchdogTicks,Skipped; public double LastCancelSeconds=-1; public string LastError="",State="idle";
@@ -408,7 +422,10 @@ internal sealed class PresenceDownloader {
    if(!g.FetchWanted){reset=true;}
    else if(running==null&&!Suspended&&clock.MonoSeconds()>=monoNext)start=true;
   }
-  if(reset&&Volatile.Read(ref knownFailures)!=0)ThreadPool.QueueUserWorkItem(_=>ResetFailures());
+  if(reset&&Volatile.Read(ref knownFailures)!=0&&Interlocked.CompareExchange(ref resetQueued,1,0)==0){
+   long gen=Interlocked.Read(ref reservations);
+   ThreadPool.QueueUserWorkItem(_=>{try{ResetFailures(gen);}finally{Volatile.Write(ref resetQueued,0);}});
+  }
   if(start)Start();
  }
  /// The user withdrew, turned mining off or chose wallet only (called before the command is sent), or the engine
@@ -439,15 +456,20 @@ internal sealed class PresenceDownloader {
   var m=PresenceFiles.MarkerUrls(home);
   return m!=null&&PresenceFiles.SameSet(m,snap);
  }
- void ResetFailures(){
+ /// The engine no longer wants a refresh (it adopted one, or none is due): the next wanted refresh starts afresh.
+ /// `gen` is the reservation count when the engine said so; a pass that reserved since (or is running) wins.
+ internal void ResetFailures(long gen){
   try{
-   string path=Path.Combine(home,PresenceFiles.Schedule);bool missing;
-   var s=PresenceSchedule.Load(path,clock.WallSeconds(),tune,out missing);
-   if(missing||s.Failures==0){Volatile.Write(ref knownFailures,0);return;}
-   // The engine no longer wants a refresh (it adopted one, or none is due): the next wanted refresh starts afresh.
-   if(GateOpen()&&!s.Rewrite&&PresenceSchedule.Save(path,Math.Min(s.Next,clock.WallSeconds()),0))Volatile.Write(ref knownFailures,0);
+   lock(scheduleLock){
+    if(Interlocked.Read(ref reservations)!=gen||Running)return;
+    string path=Path.Combine(home,PresenceFiles.Schedule);bool missing;
+    var s=PresenceSchedule.Load(path,clock.WallSeconds(),tune,out missing);
+    if(missing||s.Failures==0){Volatile.Write(ref knownFailures,0);return;}
+    if(GateOpen()&&!s.Rewrite&&PresenceSchedule.Save(path,Math.Min(s.Next,clock.WallSeconds()),0))Volatile.Write(ref knownFailures,0);
+   }
   }catch(Exception){}
  }
+ internal long Reservations{get{return Interlocked.Read(ref reservations);}}
  void Start(){
   var cts=new CancellationTokenSource();
   lock(sync){if(running!=null)return;running=cts;closedAt=-1;}
@@ -471,14 +493,18 @@ internal sealed class PresenceDownloader {
    var urls=PresenceFiles.MarkerUrls(home);
    if(urls==null||!StillOpen(urls)){Interlocked.Increment(ref Skipped);State="idle";return;}
    // D3: the schedule, persisted before any network activity; no safe persistence suspends automatic downloads.
-   string path=Path.Combine(home,PresenceFiles.Schedule);bool missing;long now=clock.WallSeconds();
-   var s=PresenceSchedule.Load(path,now,tune,out missing);
-   if(s.Rewrite&&!PresenceSchedule.Save(path,s.Next,s.Failures)){Suspended=true;State="suspended";LastError="schedule-not-saved";return;}
-   if(!missing&&now<s.Next){lock(sync)monoNext=Math.Max(monoNext,clock.MonoSeconds()+Math.Min(s.Next-now,3600));Interlocked.Increment(ref Skipped);State="waiting";return;}
-   int failures=Math.Min(s.Failures+1,tune.BackoffHours.Length);double wait=Backoff(failures);
-   if(!PresenceSchedule.Save(path,now+(long)Math.Ceiling(wait),failures)){Suspended=true;State="suspended";LastError="schedule-not-saved";return;}
+   string path=Path.Combine(home,PresenceFiles.Schedule);double wait;
+   lock(scheduleLock){
+    bool missing;long now=clock.WallSeconds();
+    var s=PresenceSchedule.Load(path,now,tune,out missing);
+    if(s.Rewrite&&!PresenceSchedule.Save(path,s.Next,s.Failures)){Suspended=true;State="suspended";LastError="schedule-not-saved";return;}
+    if(!missing&&now<s.Next){lock(sync)monoNext=Math.Max(monoNext,clock.MonoSeconds()+Math.Min(s.Next-now,3600));Interlocked.Increment(ref Skipped);State="waiting";return;}
+    int failures=Math.Min(s.Failures+1,tune.BackoffHours.Length);wait=Backoff(failures);
+    Interlocked.Increment(ref reservations);
+    if(!PresenceSchedule.Save(path,now+(long)Math.Ceiling(wait),failures)){Suspended=true;State="suspended";LastError="schedule-not-saved";return;}
+    Volatile.Write(ref knownFailures,failures);
+   }
    lock(sync)monoNext=clock.MonoSeconds()+wait;
-   Volatile.Write(ref knownFailures,failures);
    Interlocked.Increment(ref Passes);State="downloading";
    // Every authorized URL, in random order, with a random gap between two.
    var order=new List<string>(urls);for(int i=order.Count-1;i>0;i--){int j=(int)(Rand()*(i+1));if(j>i)j=i;string x=order[i];order[i]=order[j];order[j]=x;}
