@@ -10,6 +10,13 @@ on:
       - 'development/security-evm-crypto-2026-11-05/reviewed*codeql*.json'
       # The JNI boundary and the wallet texts it shares with the Windows wallet (deploy/standalone/test_android_jni.py).
       - 'deploy/standalone/test_android_jni.py'
+      # Stage 4 PR C2: Android location sharing on the host JVM (deploy/standalone/test_android_presence.py).
+      - 'deploy/standalone/test_android_presence.py'
+      - 'prototypes/pocol-android/hosttest/**'
+      - 'prototypes/pocol-android/app/src/main/AndroidManifest.xml'
+      - 'prototypes/pocol-android/app/build.gradle'
+      - 'prototypes/pocol-windows/PresenceText.cs'
+      - 'prototypes/pocold/src/node/presence/client.rs'
       - 'prototypes/pocol-android/app/src/main/cpp/**'
       - 'prototypes/pocol-android/app/src/main/java/**'
       - 'prototypes/pocol-windows/Wallet.cs'
@@ -81,3 +88,4 @@ jobs:
           python3 -m unittest discover -s development/security-evm-crypto-2026-11-05 -p 'test_apply*codeql.py' -v
           python3 -m unittest discover -s development/security-codeql-remaining-2026-11-07 -p 'test_*.py' -v
           python3 deploy/standalone/test_android_jni.py -v
+          python3 -B deploy/standalone/test_android_presence.py -v

@@ -1,0 +1,98 @@
+name: Android presence emulator tests
+# Stage 4 PR C2 (owner decision C2 A7): the TEST-ONLY x86_64 debug build on an Android 15 (API 35) emulator. The
+# release APK is built elsewhere (five-device-build.yml) and stays arm64-v8a only; this job's test CA is generated per
+# run and trusted by the debug build for localhost only. Physical-device testing (G1/G2) is not replaced by this job.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'prototypes/pocol-android/**'
+      - 'prototypes/pocold/src/mobile.rs'
+      - 'deploy/standalone/build-android-emulator.sh'
+      - 'deploy/standalone/android_tls_test_server.py'
+      - 'deploy/standalone/test_android_presence.py'
+      - '.github/workflows/android-emulator.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-emulator-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: '2'
+      EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.EXPECTED_COMMIT }}
+          persist-credentials: false
+      - name: Host checks (downloader logic, texts, static rules)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+          python3 -B deploy/standalone/test_android_presence.py -v
+      - name: Set up fixed toolchain versions and the emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          rustup toolchain install 1.99.1 --profile minimal --target x86_64-linux-android
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdk" --licenses > /dev/null || true
+          "$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'emulator' 'platform-tools' 'system-images;android-35;default;x86_64'
+          curl --fail --location --output "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+          curl --fail --location --output "$RUNNER_TEMP/gradle.sha256" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip.sha256
+          printf '%s  %s\n' "$(cat "$RUNNER_TEMP/gradle.sha256")" "$RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.11.1/bin" >> "$GITHUB_PATH"
+      - name: Build the test-only x86_64 debug app and its instrumentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+          bash deploy/standalone/build-android-emulator.sh "$RUNNER_TEMP/certs"
+          apk=prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk
+          # The test build is x86_64 only and carries the test CA; the release sources carry neither.
+          unzip -l "$apk" | grep -q 'lib/x86_64/libpocold.so'
+          ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/'
+          test ! -e prototypes/pocol-android/app/src/main/res/raw/pocol_test_ca.pem
+      - name: Run the emulator tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n c2 -k 'system-images;android-35;default;x86_64' --device pixel_6
+          emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 120); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 5; done
+          [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]
+          adb shell settings put global window_animation_scale 0; adb shell settings put global transition_animation_scale 0; adb shell settings put global animator_duration_scale 0
+          python3 deploy/standalone/android_tls_test_server.py "$RUNNER_TEMP/certs" > "$RUNNER_TEMP/tls.log" 2>&1 &
+          sleep 2
+          for p in 8443 8444 8445; do adb reverse tcp:$p tcp:$p; done
+          adb install -r prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk
+          adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb shell am instrument -w -e tls 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests | tee "$RUNNER_TEMP/instrument.txt"
+          # The screens again at a wide (tablet landscape) window size.
+          adb shell wm size 2560x1600; adb shell wm density 320
+          adb shell am instrument -w -e screens wide org.pocol.wallet.test/org.pocol.node.EmulatorTests | tee -a "$RUNNER_TEMP/instrument.txt"
+          adb shell wm size reset; adb shell wm density reset
+          mkdir -p evidence/screens
+          adb pull /sdcard/Android/data/org.pocol.wallet/files/screens evidence/ || true
+          cp "$RUNNER_TEMP/instrument.txt" evidence/
+          # Both runs must report their own PASS summary; a crashed run prints none (am instrument exits 0 regardless).
+          test "$(grep -c '^PASS ' "$RUNNER_TEMP/instrument.txt")" -eq 2
+          ! grep -q -E '^FAIL |INSTRUMENTATION_FAILED|Process crashed|INSTRUMENTATION_ABORTED' "$RUNNER_TEMP/instrument.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-presence-emulator-${{ env.EXPECTED_COMMIT }}
+          path: evidence/
+          retention-days: 30

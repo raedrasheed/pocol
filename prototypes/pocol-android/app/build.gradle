@@ -1,4 +1,8 @@
 plugins { id 'com.android.application' }
+// Stage 4 PR C2 (owner decision C2 A7): -Ppocol.emulatorTest builds the test-only x86_64 debug app and its
+// instrumentation for the emulator job (deploy/standalone/build-android-emulator.sh). The release APK stays
+// arm64-v8a only, and that property can never build one.
+def emulatorTest = project.hasProperty('pocol.emulatorTest')
 android {
     // The Java package (and so the JNI symbols bridge.c exports) stays org.pocol.node; only the installed
     // application id is org.pocol.wallet.
@@ -6,8 +10,17 @@ android {
     compileSdk 35
     defaultConfig {
         applicationId 'org.pocol.wallet'
-        minSdk 26; targetSdk 35; versionCode 6; versionName '0.5.0'; ndk { abiFilters 'arm64-v8a' }
+        minSdk 26; targetSdk 35; versionCode 6; versionName '0.5.0'; ndk { abiFilters(emulatorTest ? 'x86_64' : 'arm64-v8a') }
+        testInstrumentationRunner 'org.pocol.node.EmulatorTests'
     }
     buildTypes { release { minifyEnabled false } }
+    // The emulator test build only: its manifest overlay and network security configuration (the run's test CA, for
+    // localhost) and the x86_64 engine libraries, all from src/emulatorTest (the CA and the libraries are generated
+    // by build-android-emulator.sh and git-ignored). An ordinary debug build and every release build never see them.
+    if (emulatorTest) sourceSets { debug { manifest.srcFile 'src/emulatorTest/AndroidManifest.xml'; res.srcDirs += 'src/emulatorTest/res'; jniLibs.srcDirs += 'src/emulatorTest/jniLibs' } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+gradle.taskGraph.whenReady { graph ->
+    if (emulatorTest && graph.allTasks.any { it.name.toLowerCase().contains('release') })
+        throw new GradleException('pocol.emulatorTest builds the debug test app only, never a release')
 }

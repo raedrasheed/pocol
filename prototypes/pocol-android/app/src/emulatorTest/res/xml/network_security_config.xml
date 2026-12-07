@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Emulator test build only (-Ppocol.emulatorTest): the test CA that deploy/standalone/build-android-emulator.sh generates for each
+     run (emulatorTest/res/raw/pocol_test_ca.pem, never committed) is trusted for localhost only, which the job forwards to its
+     local TLS test server. Every other host keeps the platform's system trust; no cleartext. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false"/>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">localhost</domain>
+        <trust-anchors><certificates src="@raw/pocol_test_ca"/></trust-anchors>
+    </domain-config>
+</network-security-config>

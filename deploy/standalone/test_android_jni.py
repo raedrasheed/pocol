@@ -246,7 +246,9 @@ class AndroidRoleWiring(unittest.TestCase):
         cls.src = (ROOT / 'prototypes/pocol-android/app/src/main/java/org/pocol/node/MainActivity.java').read_text(encoding='utf-8')
 
     def method(self, name):
-        start = self.src.index('private void '+name+'(')
+        # Package-private since Stage 4 PR C2 for update (the emulator tests drive the real Settings screen).
+        found = re.search(r'\n    (?:private )?void '+name+r'\(', self.src)
+        start = found.start()+1
         end = self.src.find('\n    private ', start+1)
         return self.src[start:end]
 
