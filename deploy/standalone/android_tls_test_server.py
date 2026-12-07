@@ -71,6 +71,16 @@ class Handler(BaseHTTPRequestHandler):
             self.chunked(65536)
         elif p == "/gzip":
             self.send(200, gzip.compress(b"{}"), [("Content-Encoding", "gzip")])
+        elif p == "/hugeheader":
+            # One response header of 2 MiB (the platform's HTTP stack does not bound headers; the app's socket does).
+            self.send_response(200)
+            self.send_header("X-Big", "a" * (2 * 1024 * 1024))
+            self.send_header("Content-Length", "2")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"{}")
+        elif p == "/hugebody":
+            self.send(200, b"\0" * (10 * 1024 * 1024))
         elif p == "/slow":
             time.sleep(20)
             self.send(200, b"{}")
@@ -82,6 +92,9 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        pass  # refused handshakes and clients that hang up on purpose are expected here
+
 
 def serve(port, cert, key):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -90,13 +103,17 @@ def serve(port, cert, key):
     s = Server(("127.0.0.1", port), Handler)
     s.socket = ctx.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s.server_address[1]
 
 
 if __name__ == "__main__":
     d = sys.argv[1]
-    serve(8443, f"{d}/localhost.pem", f"{d}/localhost.key")
-    serve(8444, f"{d}/untrusted.pem", f"{d}/untrusted.key")
-    serve(8445, f"{d}/other.example.test.pem", f"{d}/other.example.test.key")
-    print("serving 8443 8444 8445", flush=True)
+    # A base port (the emulator job forwards 8443-8445), or 0: three free ports chosen by the system (host tests).
+    base = int(sys.argv[2]) if len(sys.argv) > 2 else 8443
+    pick = (lambda k: 0) if base == 0 else (lambda k: base + k)
+    ports = [serve(pick(0), f"{d}/localhost.pem", f"{d}/localhost.key"),
+             serve(pick(1), f"{d}/untrusted.pem", f"{d}/untrusted.key"),
+             serve(pick(2), f"{d}/other.example.test.pem", f"{d}/other.example.test.key")]
+    print("serving " + " ".join(map(str, ports)), flush=True)
     while True:
         time.sleep(3600)

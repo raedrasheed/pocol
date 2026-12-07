@@ -447,6 +447,18 @@ public final class PresenceHostTest {
         l.close();
         ok("a pass the engine did not end schedules the next permitted pass; each closing reason is lifted only by its own opposite");
     }
+    /** Review C2: a publisher that can never work (Android refuses link(2)) means no request at all, not a download thrown away. */
+    static void unusablePublisher() throws Exception {
+        World w = new World("unusable", U1);
+        PresenceCore.Incoming never = new PresenceCore.Incoming() {
+            public String publish(byte[] d, String p, java.util.function.BooleanSupplier o, String[] e) { e[0] = "link-denied"; return null; }
+            public String unusable() { return "publication-unsupported"; }
+        };
+        w.dl.shutdown(); w.dl = new PresenceCore.Downloader(w.home, w.fetch, never, w.clock, w.tune, w.engine, w.energy, null); w.kick();
+        check(w.fetch.urls.isEmpty() && w.schedule() == null && w.dl.displayState().equals("suspended") && "publication-unsupported".equals(w.dl.lastError), "requests made although nothing could be published");
+        w.close();
+        ok("a publisher that cannot work stops the downloader before any request or reservation");
+    }
     static void droppedRequests() {
         Replies r = new Replies();
         r.accepted(m("queued", true, "id", 1L, "run", "A"), "off");
@@ -549,7 +561,7 @@ public final class PresenceHostTest {
         System.out.println("PoCol Android presence logic on the host JVM (SIMULATED platform: portable publisher, fake HTTPS; the Os publisher, TLS, FileObserver and power checks run in the emulator tests)");
         json(); closedGatesFetchNothing(); filesMustAgree(); allUrlsRandomOrderAndGaps(); scheduleBoundsRetriesAcrossRestarts(); scheduleFileSafety(); scheduleRaces();
         cancellationAndLatency(); noPublicationAfterTheGateCloses(); responses(); manualImport();
-        eventsNotPolling(); freshStatusRequired(); adoptionVersusClosure(); energyRestrictions(); recheckAndLatches(); droppedRequests(); replies(); screens();
+        eventsNotPolling(); freshStatusRequired(); adoptionVersusClosure(); energyRestrictions(); recheckAndLatches(); unusablePublisher(); droppedRequests(); replies(); screens();
         for (String m : measures) System.out.println("measure " + m);
         System.out.println(String.format(java.util.Locale.ROOT, "measure host-JVM: test run %.1f s wall, main-thread CPU %.0f ms", (System.nanoTime() - t0) / 1e9, (java.lang.management.ManagementFactory.getThreadMXBean().getCurrentThreadCpuTime() - cpu0) / 1e6));
         System.out.println("PASS " + passed + " Android presence checks");

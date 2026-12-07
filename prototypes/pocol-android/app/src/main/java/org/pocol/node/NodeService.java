@@ -29,10 +29,10 @@ public final class NodeService extends Service {
             String command = msg.getData().getString("command", "{}");
             // C1 D4, C2 A2: a withdrawal, mining off or wallet only cancels the download here, before the engine hears of
             // it; the engine then runs a withdrawal ahead of anything queued.
-            presenceBefore(command);
+            boolean newlyClosed = presenceBefore(command);
             String result=Native.command(command);
-            presenceAfter(command,result);
-            Message reply=Message.obtain(null,3);Bundle data=new Bundle();data.putString("result",result);reply.setData(data);
+            presenceAfter(command,result,newlyClosed);
+            Message reply=Message.obtain(null,3);Bundle data=new Bundle();data.putString("result",result);data.putString("kind",msg.getData().getString("kind","general"));reply.setData(data);
             try { msg.replyTo.send(reply); } catch (RemoteException ignored) {}
         } else if (msg.what == 4 && msg.replyTo != null) {
             // C1 D1: a reviewed observer list, written into incoming/ off the main thread while the gate holds.
@@ -59,16 +59,20 @@ public final class NodeService extends Service {
     }
     /** The downloader's part of a wallet command before it is sent: a withdrawal, mining off or wallet only cancels now
      *  (no file or network work: it only flags and cancels). */
-    private void presenceBefore(String command) {
+    private boolean presenceBefore(String command) {
         PresenceCore.Downloader dl = presence; String[] l = presenceLatch(command);
-        if (dl != null && l != null && l[1].equals("close")) dl.close(l[0]);
+        return dl != null && l != null && l[1].equals("close") && dl.close(l[0]);
     }
-    /** After the engine accepted the opposite action (consent, mining on, the miner role), its latch is lifted; a
-     *  refused command lifts nothing. */
-    private void presenceAfter(String command, String result) {
+    /** After the engine accepted the opposite action (consent, mining on, the miner role), its latch is lifted. */
+    private void presenceAfter(String command, String result, boolean newlyClosed) {
         PresenceCore.Downloader dl = presence; String[] l = presenceLatch(command);
-        if (dl == null || l == null || !l[1].equals("open")) return;
-        try { if (new org.json.JSONObject(result).optBoolean("queued", false)) dl.reopen(l[0]); } catch (org.json.JSONException | RuntimeException ignored) {}
+        if (dl == null || l == null) return;
+        boolean queued; try { queued = new org.json.JSONObject(result).optBoolean("queued", false); } catch (org.json.JSONException | RuntimeException e) { queued = false; }
+        if (l[1].equals("open") && queued) dl.reopen(l[0]);
+        // Review C2: mining off or wallet only refused by the engine (nothing changed there) lifts the latch it set; a
+        // refused withdrawal keeps it (the user's choice is off, whatever the engine could record).
+        // (Only a latch this command set: an earlier accepted command for the same reason may still be waiting to run.)
+        else if (l[1].equals("close") && !queued && newlyClosed && !l[0].equals("withdraw")) dl.reopen(l[0]);
     }
     private void presenceStart() {
         try {

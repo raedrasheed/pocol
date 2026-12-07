@@ -83,6 +83,7 @@ final class PresenceAndroid {
             try {
                 if (power != null && power.isPowerSaveMode()) return "battery-saver";
                 if (power != null && power.isDeviceIdleMode()) return "doze";
+                if (power != null && android.os.Build.VERSION.SDK_INT >= 33 && power.isDeviceLightIdleMode()) return "doze";
                 if (net != null && net.getRestrictBackgroundStatus() == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) return "data-saver";
                 return null;
             } catch (RuntimeException e) { return "unknown"; }
@@ -92,6 +93,7 @@ final class PresenceAndroid {
             IntentFilter f = new IntentFilter();
             f.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
             f.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            if (android.os.Build.VERSION.SDK_INT >= 33) f.addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED);
             f.addAction(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED);
             return f;
         }
@@ -156,8 +158,12 @@ final class PresenceAndroid {
      *  links one download to the next (review C2), and its own sockets: none opens once the request is cancelled or past
      *  its deadline, and those open are closed then. Two limits remain: a DNS lookup in progress cannot be interrupted,
      *  and if the cancellation lands during it the platform may still open the TCP connection afterwards, but no TLS
-     *  handshake or request follows (the TLS layer refuses the socket). */
+     *  handshake or request follows (the TLS layer refuses the socket). The system proxy is used as on Windows (C1); a
+     *  proxy's own CONNECT reply is read by the platform before TLS and is outside the 256 KiB bound (the proxy is the
+     *  network's or the device administrator's, not the configuration host). */
     static final class Https implements PresenceCore.Fetch {
+        /** One daemon thread for every request's hard deadline. */
+        private static final java.util.concurrent.ScheduledExecutorService DEADLINES = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> { Thread t = new Thread(r, "presence-deadline"); t.setDaemon(true); return t; });
         public byte[] fetch(String url, PresenceCore.Cancel cancel, double deadlineSeconds, String[] error) {
             if (!PresenceCore.Files2.urlOk(url)) { error[0] = "bad-url"; return null; }
             return fetchUrl(url, null, cancel, deadlineSeconds, error);
@@ -183,8 +189,8 @@ final class PresenceAndroid {
             int ms = (int) Math.max(1000, deadlineSeconds * 1000);
             long start = SystemClock.elapsedRealtime();
             java.util.concurrent.atomic.AtomicBoolean expired = new java.util.concurrent.atomic.AtomicBoolean();
-            final ModernTls tls;
-            try { tls = new ModernTls(base != null ? base : freshTls(), () -> expired.get() || (cancel != null && cancel.cancelled())); }
+            final PresenceTls.ModernTls tls;
+            try { tls = new PresenceTls.ModernTls(base != null ? base : freshTls(), () -> expired.get() || (cancel != null && cancel.cancelled())); }
             catch (java.security.GeneralSecurityException | RuntimeException e) { error[0] = "tls"; return null; }
             c.setSSLSocketFactory(tls);
             c.setInstanceFollowRedirects(false); c.setUseCaches(false); c.setAllowUserInteraction(false); c.setDoOutput(false);
@@ -195,14 +201,14 @@ final class PresenceAndroid {
             // on the cancellation executor or the deadline timer, never on the caller's thread.
             Runnable abort = () -> { tls.closeAll(); try { c.disconnect(); } catch (Throwable ignored) {} };
             Runnable unregister = cancel == null ? () -> {} : cancel.onCancel(abort);
-            java.util.Timer timer = new java.util.Timer("presence-deadline", true);
-            timer.schedule(new java.util.TimerTask() { public void run() { expired.set(true); try { abort.run(); } catch (Throwable ignored) {} } }, ms);
+            // Monotonic (review C2: java.util.Timer follows the wall clock, which can jump).
+            java.util.concurrent.ScheduledFuture<?> timer = DEADLINES.schedule(() -> { expired.set(true); try { abort.run(); } catch (Throwable ignored) {} }, ms, java.util.concurrent.TimeUnit.MILLISECONDS);
             try {
                 if (cancel != null && cancel.cancelled()) { error[0] = "cancelled"; return null; }
                 int code = c.getResponseCode();
                 if (code >= 300 && code < 400) { error[0] = "redirect"; return null; }
                 if (code != 200) { error[0] = "http-" + code; return null; }
-                if (!ModernTls.ok(c.getCipherSuite())) { error[0] = "weak-tls"; return null; }
+                if (!PresenceTls.ok(c.getCipherSuite())) { error[0] = "weak-tls"; return null; }
                 if (c.getContentLengthLong() > PresenceCore.Tune.MAX_DOCUMENT) { error[0] = "too-large"; return null; }
                 String enc = c.getContentEncoding();
                 if (enc != null && !enc.equalsIgnoreCase("identity")) { error[0] = "encoded"; return null; }
@@ -211,58 +217,15 @@ final class PresenceAndroid {
             catch (SSLHandshakeException e) { error[0] = cause(e, CertificateException.class) ? "certificate" : "tls"; return null; }
             catch (UnknownHostException e) { error[0] = "dns"; return null; }
             catch (IOException | RuntimeException e) {
-                error[0] = cancel != null && cancel.cancelled() ? "cancelled" : expired.get() || e instanceof SocketTimeoutException || SystemClock.elapsedRealtime() - start >= ms ? "deadline" : "network";
+                error[0] = tls.overflowed() ? "too-large" : cancel != null && cancel.cancelled() ? "cancelled" : expired.get() || e instanceof SocketTimeoutException || SystemClock.elapsedRealtime() - start >= ms ? "deadline" : "network";
                 return null;
             } finally {
-                timer.cancel(); unregister.run();
+                timer.cancel(false); unregister.run();
                 if (cancel != null && cancel.cancelled() && error[0].isEmpty()) error[0] = "cancelled";
                 abort.run();
             }
         }
         private static boolean cause(Throwable t, Class<?> k) { for (int i = 0; t != null && i < 10; t = t.getCause(), i++) if (k.isInstance(t)) return true; return false; }
-    }
-
-    /** Every TLS socket with TLS 1.2 and 1.3 enabled only (refused when neither is supported); the negotiated protocol is
-     *  checked again after the handshake. With `stop`, no socket opens once it holds, and `closeAll` closes the open
-     *  ones (one request's sockets). */
-    static final class ModernTls extends SSLSocketFactory {
-        static final List<String> ALLOWED = Arrays.asList("TLSv1.3", "TLSv1.2");
-        private final SSLSocketFactory d; private final java.util.function.BooleanSupplier stop;
-        private final List<Socket> open = new ArrayList<>(); private boolean closed;
-        ModernTls(SSLSocketFactory delegate) { this(delegate, null); }
-        ModernTls(SSLSocketFactory delegate, java.util.function.BooleanSupplier stop) { d = delegate; this.stop = stop; }
-        /** A cipher suite was negotiated (the connection is TLS; its protocol was checked at the handshake). */
-        static boolean ok(String suite) { return suite != null && !suite.isEmpty() && !suite.contains("NULL") && !suite.contains("anon") && !suite.contains("EXPORT"); }
-        void closeAll() {
-            List<Socket> l; synchronized (open) { closed = true; l = new ArrayList<>(open); open.clear(); }
-            for (Socket s : l) try { s.close(); } catch (IOException | RuntimeException ignored) {}
-        }
-        private Socket modern(Socket s) throws IOException {
-            if (!(s instanceof SSLSocket)) { s.close(); throw new IOException("not TLS"); }
-            SSLSocket t = (SSLSocket) s;
-            synchronized (open) {
-                if (closed || (stop != null && stop.getAsBoolean())) { t.close(); throw new IOException("cancelled"); }
-                open.add(t);
-            }
-            List<String> on = new ArrayList<>();
-            for (String p : t.getSupportedProtocols()) if (ALLOWED.contains(p)) on.add(p);
-            if (on.isEmpty()) { t.close(); throw new IOException("no TLS 1.2 or 1.3"); }
-            t.setEnabledProtocols(on.toArray(new String[0]));
-            t.addHandshakeCompletedListener(ev -> { if (!ALLOWED.contains(ev.getSession().getProtocol())) try { ev.getSocket().close(); } catch (IOException ignored) {} });
-            return t;
-        }
-        private void check() throws IOException { synchronized (open) { if (closed || (stop != null && stop.getAsBoolean())) throw new IOException("cancelled"); } }
-        @Override public String[] getDefaultCipherSuites() { return d.getDefaultCipherSuites(); }
-        @Override public String[] getSupportedCipherSuites() { return d.getSupportedCipherSuites(); }
-        @Override public Socket createSocket() throws IOException { check(); return modern(d.createSocket()); }
-        @Override public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
-            if (closed || (stop != null && stop.getAsBoolean())) { if (autoClose) s.close(); throw new IOException("cancelled"); }
-            return modern(d.createSocket(s, host, port, autoClose));
-        }
-        @Override public Socket createSocket(String host, int port) throws IOException { check(); return modern(d.createSocket(host, port)); }
-        @Override public Socket createSocket(String host, int port, InetAddress local, int localPort) throws IOException { check(); return modern(d.createSocket(host, port, local, localPort)); }
-        @Override public Socket createSocket(InetAddress host, int port) throws IOException { check(); return modern(d.createSocket(host, port)); }
-        @Override public Socket createSocket(InetAddress a, int port, InetAddress local, int localPort) throws IOException { check(); return modern(d.createSocket(a, port, local, localPort)); }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -284,6 +247,35 @@ final class PresenceAndroid {
         /** Test hook: called with the pinned path between writing the temporary file and linking it. */
         volatile java.util.function.Consumer<String> beforeLink;
         OsIncoming(String dir) { this.dir = dir; }
+        /** The platform refused link(2) (AOSP SELinux forbids hard links to every untrusted app). */
+        static volatile boolean linkRefused;
+        /** Review C2: whether publication can work at all, known before any request: a first refused link answers it;
+         *  until then a probe in the pinned directory finds out (a temporary file linked to a second temporary name,
+         *  both removed). */
+        @Override public String unusable() {
+            if (linkRefused) return "publication-unsupported";
+            FileDescriptor d = null, f = null; ParcelFileDescriptor pin = null; String a = null, b = null; boolean linking = false;
+            try {
+                d = Os.open(dir, OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK | CLOEXEC, 0);
+                if (privateDir(Os.fstat(d)) != null) return null; // the publication itself reports this
+                pin = ParcelFileDescriptor.dup(d); String root = "/proc/self/fd/" + pin.getFd();
+                a = root + "/" + TEMP_PREFIX + hex(8) + ".tmp"; b = root + "/" + TEMP_PREFIX + hex(8) + ".tmp";
+                f = Os.open(a, OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW | CLOEXEC, 0600);
+                linking = true; Os.link(a, b);
+                return null;
+            } catch (ErrnoException e) {
+                // Only the link itself tells: a temporary file that cannot be created is the publication's own error.
+                if (linking && (e.errno == OsConstants.EACCES || e.errno == OsConstants.EPERM)) { linkRefused = true; return "publication-unsupported"; }
+                return null;
+            } catch (IOException | RuntimeException e) {
+                return null;
+            } finally {
+                close(f);
+                for (String x : new String[]{a, b}) if (x != null) try { Os.remove(x); } catch (ErrnoException ignored) {}
+                if (pin != null) try { pin.close(); } catch (IOException ignored) {}
+                close(d);
+            }
+        }
         public String publish(byte[] doc, String prefix, BooleanSupplier stillOpen, String[] error) {
             if (doc == null || doc.length > PresenceCore.Tune.MAX_DOCUMENT) { error[0] = "too-large"; return null; }
             synchronized (ONE) { return publishLocked(doc, prefix, stillOpen, error); }
@@ -320,18 +312,19 @@ final class PresenceAndroid {
                 for (int k = 0; k < 8; k++, n++) {
                     if (n > PresenceCore.MAX_INDEX) { error[0] = "incoming-full"; return null; }
                     String name = prefix + n + ".json";
-                    try {
-                        Os.link(tmp, root + "/" + name); Os.fsync(d);
-                        // Replaced at the last moment: the file went into the pinned (now unnamed) directory, which the
-                        // engine no longer reads; reported, never written anywhere else.
-                        try { if (!same(Os.lstat(dir), st)) { error[0] = "incoming-changed"; return null; } }
-                        catch (ErrnoException e) { error[0] = "incoming-changed"; return null; }
-                        return name;
-                    }
+                    try { Os.link(tmp, root + "/" + name); }
                     catch (ErrnoException e) {
                         if (e.errno == OsConstants.EEXIST) continue;
-                        error[0] = e.errno == OsConstants.EACCES || e.errno == OsConstants.EPERM ? "link-denied" : "link"; return null;
+                        if (e.errno == OsConstants.EACCES || e.errno == OsConstants.EPERM) { linkRefused = true; error[0] = "link-denied"; } else error[0] = "link";
+                        return null;
                     }
+                    // Published. The directory sync is best effort here (it is repeated below); a directory replaced at
+                    // the last moment means the file went into the pinned, now unnamed directory the engine no longer
+                    // reads: reported, never written anywhere else.
+                    try { Os.fsync(d); } catch (ErrnoException ignored) {}
+                    boolean still; try { still = same(Os.lstat(dir), st); } catch (ErrnoException e) { still = false; }
+                    if (!still) { error[0] = "incoming-changed"; return null; }
+                    return name;
                 }
                 error[0] = "rename"; return null;
             } catch (ErrnoException | IOException | RuntimeException e) {

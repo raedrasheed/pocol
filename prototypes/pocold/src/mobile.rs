@@ -14,6 +14,9 @@ use std::{
 };
 static STOP: AtomicBool = AtomicBool::new(false);
 static STATUS: Mutex<String> = Mutex::new(String::new());
+/// Set once the engine loop has decided to stop (review C2): from then on no command is accepted, since nothing would
+/// run it; a withdrawal accepted before that is still carried out (the loop drains them after setting this).
+static CLOSING: AtomicBool = AtomicBool::new(false);
 /// Accepted wallet commands, oldest first (VA-SPEC §8.24 item 2).
 static COMMANDS: Mutex<std::collections::VecDeque<Queued>> = Mutex::new(std::collections::VecDeque::new());
 /// Answers kept for the app to read by request id (VA-SPEC §8.24 item 2).
@@ -326,6 +329,12 @@ pub unsafe extern "C" fn pocol_mobile_run(home: *const c_char) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
         let path = unsafe { text(home)? }.to_owned();
         let handle = threads::spawn("consensus", threads::CONSENSUS_STACK, move || {
+            CLOSING.store(false, Ordering::SeqCst);
+            // Review C2: however this thread ends (a stop, the node ending its own loop, an error, a panic), no
+            // command is accepted afterwards; requests already accepted and not run end as "restarted" in the app.
+            struct Closing;
+            impl Drop for Closing { fn drop(&mut self) { CLOSING.store(true, Ordering::SeqCst); } }
+            let _closing = Closing;
             let home = Home::open(Path::new(&path))?;
             let mut wallet=crate::wallet::Wallet::new(&home)?;
             let mut engine=MobileLoop::default();
@@ -335,7 +344,9 @@ pub unsafe extern "C" fn pocol_mobile_run(home: *const c_char) -> *mut c_char {
                     if let Ok(mut status) = STATUS.lock() {*status=text;}
                 }
                 let stop=STOP.load(Ordering::Relaxed)||wallet.stopped;
-                // C2 A2: a withdrawal accepted before the stop is still carried out and recorded (they run first).
+                // C2 A2: a withdrawal accepted before the stop is still carried out and recorded (they run first); none
+                // is accepted after this point (pocol_mobile_command checks CLOSING under the same queue lock).
+                if stop{CLOSING.store(true,Ordering::SeqCst);}
                 while stop{
                     let w=COMMANDS.lock().ok().and_then(|mut q|if q.front().is_some_and(|c|c.presence==Some(false)){q.pop_front()}else{None});
                     let Some(w)=w else{break};
@@ -363,6 +374,7 @@ pub unsafe extern "C" fn pocol_mobile_command(command:*const c_char)->*mut c_cha
         let parsed=serde_json::from_str::<crate::wallet::Command>(command).map_err(|_|"Invalid wallet command")?;
         let presence=match parsed{crate::wallet::Command::SetPresence{consent,..}=>Some(consent),_=>None};
         let mut q=COMMANDS.lock().map_err(|_|"Wallet unavailable")?;
+        if CLOSING.load(Ordering::SeqCst){return Err(if presence==Some(false){"The wallet is stopping and could not record this. After it restarts, check that location sharing is off and turn it off again if needed."}else{"The wallet is stopping"}.into())}
         let mut r=RESULTS.lock().map_err(|_|"Wallet unavailable")?;
         let id=enqueue(&mut q,&mut r,command.to_owned(),presence)?;
         // C2 A1: the request id this command's answer carries, and the engine run that will answer it.
@@ -711,8 +723,14 @@ mod tests {
             }
         };
         wait("the engine's first status", &|s| s["type"] == "status");
-        assert_eq!(command(r#"{"method":"set_mode","mode":"miner"}"#)["queued"], true);
-        wait("the miner role", &|s| s["appMode"] == "miner");
+        let accepted = command(r#"{"method":"set_mode","mode":"miner"}"#);
+        assert_eq!((&accepted["queued"], &accepted["run"]), (&serde_json::json!(true), &serde_json::json!(run_id())), "C2 A1: {accepted}");
+        let mode_id = accepted["id"].as_u64().expect("a request id");
+        let moded = wait("the miner role", &|s| s["appMode"] == "miner");
+        // C2 A1 on the real engine: the run, an advancing count, and the answer kept under its request id.
+        let answered = wait("the set_mode answer by id", &|s| s["responses"].as_array().is_some_and(|r| r.iter().any(|e| e["id"] == mode_id)));
+        assert_eq!(answered["run"], run_id());
+        assert!(answered["statusSeq"].as_u64().unwrap() >= moded["statusSeq"].as_u64().unwrap() && answered["accepted"].as_u64().unwrap() >= mode_id, "{answered}");
         assert_eq!(command(r#"{"method":"mining","enabled":true}"#)["queued"], true);
         let mined = wait("two blocks mined by the Android engine", &|s| s["miningEnabled"] == true && s["blocksMined"].as_u64().is_some_and(|n| n >= 2));
         assert_eq!((mined["chainId"].as_u64(), mined["address"].as_str(), mined["currency"].as_str(), mined["testCurrency"].as_bool()), (Some(chain), Some(address.as_str()), Some("PCOL"), Some(false)));
@@ -720,6 +738,9 @@ mod tests {
         assert!(mined["height"].as_u64().unwrap() >= 2 && mined["miningActive"] == true, "{mined}");
         pocol_mobile_stop();
         let stopped = engine.join().unwrap();
+        // Review C2: once the loop has stopped, nothing is accepted that nothing would run (a withdrawal says so).
+        let late = command(r#"{"method":"set_presence","consent":false,"disclosure_version":1}"#);
+        assert!(late["error"].as_str().is_some_and(|e| e.contains("stopping")), "{late}");
         STOP.store(false, Ordering::Relaxed);
         assert_eq!(stopped, serde_json::json!({"state":"stopped"}));
         std::fs::remove_dir_all(&dir).unwrap();

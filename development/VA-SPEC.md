@@ -2160,14 +2160,16 @@ reports a presence client (`presence.available`), which no current build runs.
    says so instead of waiting for ever (never silent). Status-shaped answers are kept compacted (`type`, and a
    withdrawal's `withdrawal`). `response`/`responseId` stay as before (backward compatible). The app (`Replies`)
    matches answers by id and run only (a request given up over the cap of 32 is reported as lost, and a reply of
-   another run ends the earlier ones as restarted): a status of another run ends every awaited request as "the engine restarted
+   another run ends the earlier ones as restarted; the service echoes each command's kind, so no reply is matched by
+   position): a status of another run ends every awaited request as "the engine restarted
    before it answered" and never matches an old run's answers; the awaited requests survive an activity recreation
    (process-wide, main thread only) and end when the service process dies.
 3. **Priority withdrawal (A2).** A `set_presence` off is accepted even with the queue full (8), goes to the front,
    and removes every queued `set_presence` on ahead of it, each answered `{"type":"error","superseded":true,...}`
    (worded "a newer request turned sharing off"): no earlier On can run after a newer Off. A further Off before it
    runs joins it (one execution answers up to 16 request ids; every queued consent is cancelled before that cap applies; on
-   the engine's stop a withdrawal still queued is carried out before the loop ends). Only an On accepted after the Off (queued behind it)
+   the engine's stop a withdrawal still queued is carried out before the loop ends, and from then on (also when the loop ends
+   any other way) every command is refused, a withdrawal with a message to check sharing after the restart: none is acknowledged that nothing would run). Only an On accepted after the Off (queued behind it)
    can enable sharing again. Nothing else is reordered or cancelled. The service cancels the download before the
    command reaches the engine (also for mining off and wallet only); `set_presence` is sent at once, never held behind
    another pending wallet request. The C1 D2 `withdrawal` outcomes are worded from the field.
@@ -2177,7 +2179,13 @@ reports a presence client (`presence.available`), which no current build runs.
    overflow or the home itself moving makes a full re-check and renews the watch; a marker present while a wait is
    due makes one deferred check (at most hourly), cancelled when the gate closes; a pass the engine did not end (the marker stays)
    schedules the next permitted pass the same way, and the watch is renewed (at most 16 times) only when the home
-   itself went and is back, events of a replaced watch being ignored. While a pass runs, a watchdog reads
+   itself went and is back, events of a replaced watch being ignored. When a check finds the marker but cannot read a
+   current status (the engine busy or starting), it checks again after 30 s, then at doubling intervals up to an hour, while the marker stays and no current status
+   can be read (reset by any current status or marker change); a gate the
+   engine itself reports closed needs no check (its next marker write is an event). The start delay is fixed when the
+   downloader is created, so no event before `start` can skip it. Before a pass reserves its time or makes a request,
+   the publisher is asked whether publication can work at all: where it cannot (item 7), the downloader stops with
+   nothing requested. While a pass runs, a watchdog reads
    the engine's status every 250 ms; at no other time is there a timer. Nothing is read or woken while mining or
    consent is off (the engine writes no marker then), apart from a single check when a presence file changes.
    - *Freshness*: the engine publishes its status every 2 s with an advancing `statusSeq`. A status counts as current
@@ -2211,6 +2219,12 @@ reports a presence client (`presence.available`), which no current build runs.
    to open once it is cancelled or past its deadline and are closed then. Limits: a DNS lookup in progress cannot be
    interrupted, and a cancellation landing during it may still let the platform open the TCP connection, but no TLS
    handshake or request follows. Every thread entry point catches everything thrown: presence never ends `:node`.
+   The whole response a request may read (status line, headers, body, chunk framing) is bounded at 256 KiB at the
+   socket, since the platform's HTTP stack does not bound headers; the wrapper forwards the platform's SNI and
+   session-ticket setters and accepts only TLS 1.2 and 1.3 whoever enables protocols. The deadline runs on a monotonic
+   scheduler. Doze includes light idle (API 33 and later). An overflow is a protocol error the platform never retries
+   on another address, and the request's factory opens no further socket. Limit: with a system proxy (used as on
+   Windows), the proxy's own CONNECT reply is read before TLS, outside that bound.
 7. **Publication (A6).** Into the engine's `incoming/` in app-private storage (`files/pocol/incoming`, created 0700 by
    the engine; backups stay excluded). The directory is opened without following a link and must be a directory of
    this app's uid with no group or other access; it is then pinned and every later path goes through
@@ -2238,7 +2252,9 @@ reports a presence client (`presence.available`), which no current build runs.
    keeps the saved choice, effective sharing, the reason, actual check-ins, the configuration (sequence, expiry,
    hold), the download state (with "paused by Battery Saver, Data Saver or Doze"), withdrawal outcomes; Turn off is
    always offered; no IP address, endpoint, ticket or key is shown. The answer recorded on disk is read by the
-   downloader's control thread on file events and passed with the status (no file read on the UI thread). Manual
+   downloader's control thread on file events and passed with the status (no file read on the UI thread). The
+   role-switch answer is checked against the status that carries the mode answer, and is dropped whenever set_mode is
+   not sent, refused, lost or ends with a restart; an import's reply and verdict survive an activity recreation. Manual
    import uses the document picker (no storage permission), reads at most 65,537 bytes on a background thread, shows
    the SHA-256 of the exact bytes and the file's unverified claims, and submits those bytes to the service, which
    writes `import.<n>.json` while the gate holds; the engine's verdict (held, refused, adopted) is shown, matched by

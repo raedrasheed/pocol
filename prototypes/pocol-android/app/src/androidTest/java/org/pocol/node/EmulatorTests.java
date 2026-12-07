@@ -77,7 +77,7 @@ public final class EmulatorTests extends Instrumentation {
             // A second run at another window size (the job sets it with `wm size`): the screens only.
             test("presence screens in English and Arabic (" + args.getString("screens") + ")", this::screens);
             line((failed == 0 ? "PASS " : "FAIL ") + passed + " passed, " + failed + " failed, " + skipped + " not run");
-            Bundle r = new Bundle(); r.putString(Instrumentation.REPORT_KEY_STREAMRESULT, "\n" + out); finish(failed == 0 ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r); return;
+            Bundle r = new Bundle(); r.putString(Instrumentation.REPORT_KEY_STREAMRESULT, "\n"); finish(failed == 0 ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r); return;
         }
         test("Os publication into a private incoming/", this::publication);
         test("schedule file on Android storage", this::schedule);
@@ -86,7 +86,7 @@ public final class EmulatorTests extends Instrumentation {
         test("Battery Saver, Data Saver and Doze", this::energy);
         test("presence screens in English and Arabic", this::screens);
         line((failed == 0 ? "PASS " : "FAIL ") + passed + " passed, " + failed + " failed, " + skipped + " not run");
-        Bundle r = new Bundle(); r.putString(Instrumentation.REPORT_KEY_STREAMRESULT, "\n" + out); finish(failed == 0 ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r);
+        Bundle r = new Bundle(); r.putString(Instrumentation.REPORT_KEY_STREAMRESULT, "\n"); finish(failed == 0 ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r);
     }
 
     private Context ctx() { return getTargetContext(); }
@@ -116,6 +116,7 @@ public final class EmulatorTests extends Instrumentation {
         if (linkDenied) {
             check(new File(inc).list().length == 0, "a refused link left a file");
             line("measure emulator: SELinux refused link(2) for this app (targetSdk " + ctx().getApplicationInfo().targetSdkVersion + "): publication fails closed");
+            check("publication-unsupported".equals(p.unusable()), "an unusable publisher is not reported before a pass: " + p.unusable());
         } else {
             check("observers.1.json".equals(name), "published as " + name + " (" + e[0] + ")");
             check(Arrays.equals(Files.readAllBytes(new File(inc, name).toPath()), doc), "bytes changed");
@@ -180,6 +181,12 @@ public final class EmulatorTests extends Instrumentation {
         check(get(ok, "/chunked", 10, e) == null && e[0].equals("too-large"), "an oversized chunked body: " + e[0]);
         check(get(ok, "/exact", 10, e) != null, "65,536 chunked bytes refused: " + e[0]);
         check(get(ok, "/gzip", 10, e) == null && e[0].equals("encoded"), "an encoded body: " + e[0]);
+        // The whole response is bounded at the socket (Conscrypt and the platform's HTTP stack): a 2 MiB header and a
+        // 10 MiB body are refused as too large after at most 256 KiB, and never retried on another address.
+        long hh = SystemClock.elapsedRealtime();
+        check(get(ok, "/hugeheader", 30, e) == null && e[0].equals("too-large"), "a 2 MiB header: " + e[0]);
+        check(get(ok, "/hugebody", 30, e) == null && e[0].equals("too-large"), "a 10 MiB body: " + e[0]);
+        line("measure emulator: a 2 MiB header and a 10 MiB body refused in " + (SystemClock.elapsedRealtime() - hh) + " ms");
         check(get(ok, "/404", 10, e) == null && e[0].equals("http-404"), "404: " + e[0]);
         check(get(ok, "/cookie", 10, e) != null && get(ok, "/after-cookie", 10, e) != null, "cookie fetches: " + e[0]);
         long t0 = SystemClock.elapsedRealtime();
@@ -226,7 +233,10 @@ public final class EmulatorTests extends Instrumentation {
         CountDownLatch fetched = new CountDownLatch(1); long[] fetchAt = {0};
         PresenceCore.Fetch fetch = (url, c, d, err) -> { fetchAt[0] = SystemClock.elapsedRealtime(); fetched.countDown(); return "{\"doc\":1}".getBytes(StandardCharsets.UTF_8); };
         PresenceCore.Tune t = new PresenceCore.Tune(); t.startMinSeconds = 0; t.startMaxSeconds = 0; t.staleSeconds = 1; t.watchdogMillis = 100; t.freshPollMillis = 50;
-        PresenceCore.Downloader dl = new PresenceCore.Downloader(home.toPath(), fetch, new PresenceAndroid.OsIncoming(home + "/incoming"), new PresenceAndroid.DeviceClock(), t, src, null, PresenceAndroid::syncDir);
+        // An in-memory publisher: this test is about the file watch and the schedule (publication is tested above).
+        List<String> handed = java.util.Collections.synchronizedList(new ArrayList<>());
+        PresenceCore.Incoming memory = (doc, prefix, stillOpen, err) -> { if (!stillOpen.getAsBoolean()) { err[0] = "gate-closed"; return null; } handed.add(prefix); return prefix + handed.size() + ".json"; };
+        PresenceCore.Downloader dl = new PresenceCore.Downloader(home.toPath(), fetch, memory, new PresenceAndroid.DeviceClock(), t, src, null, PresenceAndroid::syncDir);
         PresenceAndroid.Watcher w = new PresenceAndroid.Watcher(home.getAbsolutePath(), dl);
         try {
             Runtime rt = Runtime.getRuntime(); System.gc(); Thread.sleep(200);
@@ -243,7 +253,7 @@ public final class EmulatorTests extends Instrumentation {
             check(fetched.await(10, TimeUnit.SECONDS), "the marker's file event did not start a pass");
             line("measure emulator: marker written to first request " + (fetchAt[0] - written) + " ms (FileObserver, status freshness check included)");
             check(dl.join(10) && dl.drain(5), "pass");
-            check(new File(home, "incoming/observers.1.json").exists() || "link-denied".equals(dl.lastError), "the downloaded document was not published: " + dl.lastError);
+            check(handed.size() == 1, "the downloaded document was not handed for publication: " + dl.lastError);
             check(dl.answer.equals("on"), "the recorded answer was not read from the files: " + dl.answer);
             long r0 = reads.get(), wk = dl.wakeups.get(), cpu0 = cpuOf("presence-"); Thread.sleep(3000);
             check(reads.get() == r0 && dl.wakeups.get() == wk, "the idle downloader polled: " + (reads.get() - r0) + " status reads in 3 s");
@@ -267,6 +277,8 @@ public final class EmulatorTests extends Instrumentation {
         BroadcastReceiver r = new BroadcastReceiver() { @Override public void onReceive(Context c, Intent i) { synchronized (got) { got.add(i.getAction()); } } };
         if (Build.VERSION.SDK_INT >= 33) ctx().registerReceiver(r, PresenceAndroid.DeviceEnergy.changes(), Context.RECEIVER_NOT_EXPORTED); else ctx().registerReceiver(r, PresenceAndroid.DeviceEnergy.changes());
         try {
+            // Battery Saver cannot turn on while the emulator reports AC power: run on (simulated) battery.
+            shell("dumpsys battery unplug");
             shell("cmd power set-mode 1");
             check(waitFor(() -> "battery-saver".equals(e.restriction()), 5000), "Battery Saver not seen: " + e.restriction());
             shell("cmd power set-mode 0"); check(waitFor(() -> e.restriction() == null, 5000), "Battery Saver did not end");
@@ -274,12 +286,12 @@ public final class EmulatorTests extends Instrumentation {
             check(waitFor(() -> "data-saver".equals(e.restriction()), 5000), "Data Saver not seen: " + e.restriction());
             shell("cmd netpolicy set restrict-background false"); check(waitFor(() -> e.restriction() == null, 5000), "Data Saver did not end");
             check(waitFor(() -> { synchronized (got) { return got.contains(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) && got.contains(android.net.ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED); } }, 5000), "change broadcasts not received: " + got);
-            shell("dumpsys deviceidle enable"); shell("dumpsys battery unplug"); shell("dumpsys deviceidle force-idle");
+            shell("dumpsys deviceidle enable"); shell("dumpsys deviceidle force-idle");
             boolean doze = waitFor(() -> "doze".equals(e.restriction()), 5000);
-            shell("dumpsys deviceidle unforce"); shell("dumpsys battery reset");
+            shell("dumpsys deviceidle unforce");
             if (doze) line("measure emulator: Doze (forced idle) seen as a restriction");
             else line("measure emulator: Doze could not be forced on this emulator image; its check is the platform's isDeviceIdleMode");
-        } finally { shell("cmd power set-mode 0"); shell("cmd netpolicy set restrict-background false"); ctx().unregisterReceiver(r); }
+        } finally { shell("cmd power set-mode 0"); shell("cmd netpolicy set restrict-background false"); shell("dumpsys battery reset"); ctx().unregisterReceiver(r); }
     }
     interface Cond { boolean ok() throws Exception; }
     private static boolean waitFor(Cond c, long ms) throws Exception { long end = SystemClock.elapsedRealtime() + ms; while (SystemClock.elapsedRealtime() < end) { if (c.ok()) return true; Thread.sleep(50); } return c.ok(); }

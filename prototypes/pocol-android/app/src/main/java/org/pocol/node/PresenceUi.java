@@ -25,11 +25,18 @@ final class PresenceUi {
     private final MainActivity a;
     private Map<String, Object> status;
     private String answer = "none", download = "idle";
-    private String outcome = "", importResult = "", importSha = ""; private long importAt;
-    private boolean promptShown, importing;
+    private String outcome = "";
+    // Process-wide (main thread only): an import submitted before a rotation keeps its reply and verdict (review C2).
+    private static String importResult = "", importSha = ""; private static long importAt;
+    private static boolean importing;
+    private boolean promptShown;
     /** The answer given in the role-switch question, sent once the engine confirms the miner role. */
     private String afterMode;
     private LinearLayout card;
+    /** The dialogs this screen has open, dismissed when the activity is destroyed so that their listeners always run
+     *  (review C2: a rotation would otherwise drop them without a dismiss and leave an import marked in progress). */
+    private final java.util.List<AlertDialog> open = new java.util.ArrayList<>();
+    void dismissAll() { for (AlertDialog d : new java.util.ArrayList<>(open)) try { d.dismiss(); } catch (RuntimeException ignored) {} open.clear(); }
     PresenceUi(MainActivity a) { this.a = a; }
 
     private int dir() { return PresenceText.arabic() ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR; }
@@ -52,6 +59,10 @@ final class PresenceUi {
         a.notice(outcome); render();
     }
     /** The answer to the role switch: once the engine confirms the miner role, the answer given in the question is sent. */
+    /** The latest status, before any answer it carries is handled. */
+    void noteStatus(Map<String, Object> s) { status = s; }
+    /** set_mode was not sent or was refused: the role-switch answer is dropped. */
+    void cancelAfterMode() { afterMode = null; }
     void onModeAnswer(Replies.Answer r) {
         String after = afterMode; afterMode = null;
         if (after != null && r.response != null && "mode".equals(Json.str(r.response, "type")) && status != null && PresenceModel.miner(status)) send(after.equals("on"));
@@ -135,7 +146,8 @@ final class PresenceUi {
         };
         build[0].run();
         dialog[0] = new AlertDialog.Builder(a).setView(a.scrollBody(body)).setCancelable(true).create();
-        dialog[0].setOnDismissListener(d -> { if (!sent[0]) { sent[0] = true; if (done != null) done.accept(result[0]); } });
+        dialog[0].setOnDismissListener(d -> { open.remove(dialog[0]); if (!sent[0]) { sent[0] = true; if (done != null) done.accept(result[0]); } });
+        open.add(dialog[0]);
         dialog[0].show(); a.styleDialog(dialog[0]);
         if (dialog[0].getWindow() != null) dialog[0].getWindow().getDecorView().setLayoutDirection(dir());
         return dialog[0];
@@ -185,7 +197,8 @@ final class PresenceUi {
         a.button(body, PresenceText.s("review.apply"), true, () -> { ok[0] = true; dialog[0].dismiss(); }).setTag("apply");
         a.button(body, PresenceText.s("ask.cancel"), false, () -> dialog[0].dismiss()).setTag("cancel");
         dialog[0] = new AlertDialog.Builder(a).setView(a.scrollBody(body)).setCancelable(true).create();
-        dialog[0].setOnDismissListener(d -> { if (ok[0]) submit(doc, sha); else importing = false; });
+        dialog[0].setOnDismissListener(d -> { open.remove(dialog[0]); if (ok[0]) submit(doc, sha); else importing = false; });
+        open.add(dialog[0]);
         dialog[0].show(); a.styleDialog(dialog[0]);
         if (dialog[0].getWindow() != null) dialog[0].getWindow().getDecorView().setLayoutDirection(dir());
         return dialog[0];

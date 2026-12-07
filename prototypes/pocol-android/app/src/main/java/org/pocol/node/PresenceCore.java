@@ -262,7 +262,12 @@ final class PresenceCore {
     interface Fetch { byte[] fetch(String url, Cancel cancel, double deadlineSeconds, String[] error); }
     /** Publication into incoming/ under `prefix`<n>.json; `stillOpen` is asked last, just before the name is taken.
      *  Returns the name, or null with error[0] set. */
-    interface Incoming { String publish(byte[] doc, String prefix, BooleanSupplier stillOpen, String[] error); }
+    interface Incoming {
+        String publish(byte[] doc, String prefix, BooleanSupplier stillOpen, String[] error);
+        /** Whether publication can work here at all; checked before a pass makes any request (review C2: no download
+         *  that could never be handed to the engine). Null when it can, else why not. */
+        default String unusable() { return null; }
+    }
     /** The engine's current status text (Native.status), or null when no engine runs. */
     interface StatusSource { String read(); }
     /** C2 A4: why background data must wait now (Battery Saver, Data Saver, Doze), or null. */
@@ -306,7 +311,11 @@ final class PresenceCore {
          *  each is lifted only by its own opposite action, accepted by the engine (review C2). */
         private final Set<String> closed = new HashSet<>();
         private boolean shut;
+        /** No pass before this monotonic time: the C1 D3 start delay is set at construction (review C2: a file event or a
+         *  broadcast arriving before `start` must not skip it), then each pass's backoff. */
         private Cancel running; private double closedAt = -1, monoNext;
+        /** Consecutive checks that found the marker but no current status (the engine busy or not publishing yet). */
+        private int transientRetries;
         private ScheduledFuture<?> recheck, watchdog; private double recheckAt = Double.POSITIVE_INFINITY;
         /** Status freshness (C2 A1): the run and count last read, when, and until when the status is known current. */
         private String lastRun; private long lastSeq = -1; private double lastReadAt = Double.NEGATIVE_INFINITY, freshUntil = Double.NEGATIVE_INFINITY;
@@ -331,16 +340,15 @@ final class PresenceCore {
             control = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "presence-control"));
             cancels = Executors.newSingleThreadExecutor(r -> daemon(r, "presence-cancel"));
             passes = Executors.newSingleThreadExecutor(r -> daemon(r, "presence-download"));
+            monoNext = clock.monoSeconds() + tune.startMinSeconds + rand() * (tune.startMaxSeconds - tune.startMinSeconds);
         }
         private static Thread daemon(Runnable r, String name) { Thread t = new Thread(r, name); t.setDaemon(true); return t; }
         double rand() { return rng.nextDouble(); }
 
         /** C1 D3: after a random start delay, the first check (a marker left from before is picked up then). */
         void start() {
-            double delay = tune.startMinSeconds + rand() * (tune.startMaxSeconds - tune.startMinSeconds);
-            synchronized (sync) { monoNext = clock.monoSeconds() + delay; }
             post(this::refreshAnswer);
-            synchronized (sync) { scheduleRecheckLocked(delay); }
+            synchronized (sync) { scheduleRecheckLocked(Math.max(0, monoNext - clock.monoSeconds())); }
         }
         /** Runs `r` on the control thread (dropped after shutdown). */
         void post(Runnable r) { try { control.execute(guard(r)); } catch (RuntimeException ignored) {} }
@@ -363,8 +371,9 @@ final class PresenceCore {
         /** The user withdrew (`withdraw`), turned mining off (`mining-off`) or chose wallet only (`wallet-only`), called
          *  before the command reaches the engine, or the engine is stopping (`stopping`): cancel now, from any thread,
          *  without blocking; nothing starts again until every reason is lifted by `reopen`. */
-        void close(String why) {
-            synchronized (sync) { closed.add(why); cancelLocked("user:" + why); cancelRecheckLocked(); }
+        /** Returns whether this reason was newly set (not already closing downloads). */
+        boolean close(String why) {
+            synchronized (sync) { boolean added = closed.add(why); cancelLocked("user:" + why); cancelRecheckLocked(); return added; }
         }
         /** The opposite action, once the engine accepted it (consent: `withdraw`; mining on: `mining-off`; the miner role:
          *  `wallet-only`), lifts that reason only; the engine's gate decides the rest. */
@@ -425,6 +434,7 @@ final class PresenceCore {
             boolean present = Files2.present(home.resolve(Files2.MARKER));
             boolean passRunning; synchronized (sync) { passRunning = running != null; }
             if (!present && !passRunning) {
+                synchronized (sync) { transientRetries = 0; }
                 // Nothing wanted by the engine (or the gate closed and the engine removed the marker): no status read
                 // unless a reset of the schedule may be due.
                 if (knownFailures != 0) { Gate g = fresh(); if (g.open && !g.fetchWanted) resetFailures(reservations.get()); }
@@ -434,7 +444,21 @@ final class PresenceCore {
             Gate g = fresh();
             String restricted = energy == null ? null : energy.restriction();
             synchronized (sync) {
-                if (!g.open) { cancelLocked("gate:" + g.reason); cancelRecheckLocked(); return; }
+                if (!g.open) {
+                    cancelLocked("gate:" + g.reason);
+                    // Review C2: the app could not read a current status (the engine busy, starting, or not publishing):
+                    // the engine did not close its gate and will not rewrite an unchanged marker, so check again later,
+                    // a bounded number of times. A gate the engine reports closed needs no check (its next marker
+                    // write is an event).
+                    boolean transientReason = g.reason.equals("stale") || g.reason.equals("no-status") || g.reason.equals("no-sequence");
+                    if (transientReason && running == null) {
+                        // 30 s, 60 s, ... at most an hour apart, only while the marker is there and no status is current.
+                        double wait = Math.min(3600, 30 * Math.pow(2, Math.min(transientRetries, 7)));
+                        transientRetries++; scheduleRecheckLocked(wait);
+                    } else { transientRetries = 0; cancelRecheckLocked(); }
+                    return;
+                }
+                transientRetries = 0;
                 if (restricted != null) { cancelLocked("restricted:" + restricted); if (running == null) state = "restricted"; return; }
                 if ("restricted".equals(state) && running == null) state = "idle";
                 if (closedByUser()) return;
@@ -452,6 +476,7 @@ final class PresenceCore {
         /** The marker went. While a pass runs, a fresh status tells an adoption (the gate still holds: the pass fetches its
          *  remaining URLs) from a closed gate (the pass is cancelled at once). */
         void markerRemoved() {
+            synchronized (sync) { transientRetries = 0; }
             Gate g = fresh();
             synchronized (sync) {
                 if (!g.open) { cancelLocked("gate:" + g.reason); cancelRecheckLocked(); return; }
@@ -517,6 +542,8 @@ final class PresenceCore {
                 // The marker (the engine wants a refresh) starts a pass; it lists the same URLs as the engine's status.
                 List<String> urls = Files2.markerUrls(home);
                 if (urls == null || !stillOpen(urls, true)) { skipped.incrementAndGet(); state = "idle"; return; }
+                String unusable = incoming.unusable();
+                if (unusable != null) { suspended = true; state = "suspended"; lastError = unusable; return; }
                 // C1 D3: the schedule, persisted before any network activity; no safe persistence suspends downloads.
                 Path path = home.resolve(Files2.SCHEDULE); double wait;
                 synchronized (scheduleLock) {

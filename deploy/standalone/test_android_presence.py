@@ -14,6 +14,7 @@
 The platform parts (Os publication, TLS, FileObserver, power checks, RTL screenshots) run in the emulator job
 (.github/workflows/android-emulator.yml).
 """
+import os
 import pathlib
 import re
 import shutil
@@ -27,7 +28,9 @@ SRC = APP / "src/main/java/org/pocol/node"
 HOST = ROOT / "prototypes/pocol-android/hosttest/org/pocol/node/PresenceHostTest.java"
 RUST = ROOT / "prototypes/pocold/src/node/presence/client.rs"
 WINDOWS_TEXT = ROOT / "prototypes/pocol-windows/PresenceText.cs"
-PURE = ["Json.java", "PresenceText.java", "PresenceCore.java", "Replies.java", "PresenceModel.java"]
+PURE = ["Json.java", "PresenceText.java", "PresenceCore.java", "Replies.java", "PresenceModel.java", "PresenceTls.java"]
+TLS_HOST = ROOT / "prototypes/pocol-android/hosttest/org/pocol/node/TlsHostTest.java"
+SERVER = ROOT / "deploy/standalone/android_tls_test_server.py"
 
 
 def rust_literal(src: str, name: str) -> str:
@@ -88,6 +91,39 @@ class HostJvm(unittest.TestCase):
             self.assertIn("PASS", r.stdout)
 
 
+class HostTls(unittest.TestCase):
+    """PresenceTls through the JDK's HTTPS stack against the local TLS test server (test certificates made here)."""
+    def test_tls_sockets_bound_the_response_and_keep_validation(self):
+        if not (shutil.which("javac") and shutil.which("openssl")):
+            self.skipTest("no JDK or openssl")
+        import sys
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(list(a), cwd=d, check=True, capture_output=True)
+            run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=test CA", "-keyout", "ca.key", "-out", "ca.pem",
+                "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+            for name in ("localhost", "other.example.test"):
+                run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name, "-keyout", name + ".key", "-out", name + ".csr")
+                pathlib.Path(d, name + ".ext").write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=serverAuth\n")
+                run("openssl", "x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "1", "-extfile", name + ".ext", "-out", name + ".pem")
+            run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                "-keyout", "untrusted.key", "-out", "untrusted.pem")
+            server = subprocess.Popen([sys.executable, "-I", str(SERVER), d, "0"], stdout=subprocess.PIPE, text=True)
+            try:
+                first = server.stdout.readline()
+                self.assertTrue(first.startswith("serving "), first)
+                ports = first.split()[1:]
+                out = pathlib.Path(d, "classes")
+                subprocess.run(["javac", "-encoding", "UTF-8", "--release", "17", "-d", str(out), str(SRC / "PresenceTls.java"), str(TLS_HOST)], check=True)
+                env = dict(os.environ, no_proxy="localhost,127.0.0.1", NO_PROXY="localhost,127.0.0.1")
+                r = subprocess.run(["java", "-Dhttps.proxyHost=", "-Dhttp.nonProxyHosts=localhost|127.0.0.1", "-cp", str(out), "org.pocol.node.TlsHostTest", *ports, str(pathlib.Path(d, "ca.pem"))],
+                                   capture_output=True, text=True, timeout=300, env=env)
+                print(r.stdout)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            finally:
+                server.terminate(); server.wait(10); server.stdout.close()
+
+
 class Texts(unittest.TestCase):
     def setUp(self):
         self.rust = RUST.read_text(encoding="utf-8")
@@ -146,10 +182,12 @@ class StaticRules(unittest.TestCase):
                        "setInstanceFollowRedirects(true)", "setFollowRedirects", "TLSv1.1", "\"TLSv1\"", "SSLv3",
                        "setDefaultSSLSocketFactory", "CookieManager", "trustAll", "insecure"]:
             self.assertFalse(banned in self.all, banned)
-        https = self.sources["PresenceAndroid.java"]
+        https = self.sources["PresenceAndroid.java"] + self.sources["PresenceTls.java"]
         for needed in ["setInstanceFollowRedirects(false)", "setUseCaches(false)", '"User-Agent", "PoCol"', '"Accept-Encoding", "identity"',
-                       'Arrays.asList("TLSv1.3", "TLSv1.2")', "CookieHandler.getDefault() != null"]:
-            self.assertIn(needed, https, needed)
+                       'Arrays.asList("TLSv1.3", "TLSv1.2")', "CookieHandler.getDefault() != null", "new Bounded(t, MAX_RESPONSE_BYTES", "ProtocolException",
+                       "DEADLINES.schedule(", "setSessionCacheSize(1)"]:
+            self.assertTrue(needed in https, needed)
+        self.assertNotIn("java.util.Timer", https, "the deadline must be monotonic")
         # One fresh TLS context per request (no session linking downloads): the platform's own trust and key managers.
         self.assertEqual(re.findall(r"SSLContext\.getInstance\(([^)]*)\)", self.all), ['"TLS"'])
         self.assertEqual(re.findall(r"ctx\.init\(([^)]*)\)", https), ["null, null, null"])

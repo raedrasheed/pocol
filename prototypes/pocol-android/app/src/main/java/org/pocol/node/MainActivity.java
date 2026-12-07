@@ -52,20 +52,20 @@ public final class MainActivity extends Activity {
      *  (accepted with an id, or refused) are still to come, in the order sent (one service thread answers in order). */
     // Process-wide (main thread only): a request sent before a rotation is still answered on the activity that replaced it.
     private static final Replies replies=new Replies();
-    private static final java.util.ArrayDeque<String> sentKinds=new java.util.ArrayDeque<>();
     /** The general request in flight (a quote, a confirmation, a mode or mining change): one at a time, as before. */
     final PresenceUi presence=new PresenceUi(this);
     /** Test hook (null in the app): the emulator tests receive the set_presence commands the wallet would send. */
     java.util.function.BiConsumer<String,String> presenceSink;
     private final Messenger receiver=new Messenger(new Handler(Looper.getMainLooper(),msg->{
         if(msg.what==1){Bundle d=msg.getData();update(d.getString("status","{}"),d.getString("presenceAnswer"),d.getString("presenceDownload"));}
-        if(msg.what==3)accepted(msg.getData().getString("result","{}"));
-        if(msg.what==4)presence.onImportReply(msg.getData().getString("result","internal"));
+        // The service echoes each command's kind (review C2: no matching by position, which a disconnect can shift).
+        if(msg.what==3)accepted(msg.getData().getString("result","{}"),msg.getData().getString("kind","general"));
+        if(msg.what==4){MainActivity t=shown();(t!=null?t:this).presence.onImportReply(msg.getData().getString("result","internal"));}
         return true;
     }));
     private final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName name,IBinder binder){service=new Messenger(binder);responseId=0;eventId=-1;}
-        public void onServiceDisconnected(ComponentName name){service=null;requestPending=false;sentKinds.clear();for(Replies.Answer a:replies.disconnected())answered(a);presence.disconnected();render();}
+        public void onServiceDisconnected(ComponentName name){service=null;requestPending=false;for(Replies.Answer a:replies.disconnected())answered(a);presence.disconnected();render();}
     };
     Handler main(){return main;}
     private final Runnable refresh=new Runnable(){public void run(){
@@ -202,7 +202,8 @@ public final class MainActivity extends Activity {
      *  in use is sent again when the engine reports it unsaved (appModeSaved false), so a failed save can be retried. */
     private void setMode(String mode){if(service==null||!snapshot.has("appMode")){notice(WalletText.MODE_OFFLINE);return;}if(mode.equals(appMode)&&snapshot.optBoolean("appModeSaved",true))return;
         // C1 D3: Wallet and miner first needs an answer to the location-sharing question when one is due.
-        if(mode.equals("miner"))presence.beforeMiner(()->command(object("method","set_mode","mode",mode),"mode"));else command(object("method","set_mode","mode",mode),"mode");}
+        // The role-switch answer is dropped when set_mode is not sent at all.
+        if(mode.equals("miner"))presence.beforeMiner(()->{if(!command(object("method","set_mode","mode",mode),"mode"))presence.cancelAfterMode();});else command(object("method","set_mode","mode",mode),"mode");}
     void update(String raw,String presenceAnswer,String presenceDownload){try{JSONObject v=new JSONObject(raw);if(v.has("address")){snapshot=v;
                 // The engine's role decides the tabs: re-render when it differs from the one on screen.
                 String mode=WalletText.storedMode(v.optString("appMode"));
@@ -211,6 +212,9 @@ public final class MainActivity extends Activity {
                 java.util.Map<String,Object> map=Json.object(raw);
                 if(map!=null&&map.get("run") instanceof String){
                     // C2 A1: answers by request id and engine run only.
+                    // The status first, so that an answer handled below reads this status (review C2: the role-switch
+                    // answer checks the role the engine reports now).
+                    presence.noteStatus(map);
                     for(Replies.Answer a:replies.onStatus(map))answered(a);
                     presence.onStatus(map,presenceAnswer,presenceDownload,replies.awaiting("on")||replies.awaiting("off"));
                 }else{long id=v.optLong("responseId");if(id>responseId){responseId=id;JSONObject r=v.optJSONObject("response");if(r!=null){requestPending=false;respond(r);}}}
@@ -222,14 +226,13 @@ public final class MainActivity extends Activity {
         MainActivity t=shown();if(t!=this){if(t!=null)t.answered(a);return;}
         if(a.kind.equals("on")||a.kind.equals("off")){presence.onAnswer(a);return;}
         requestPending=false;
+        if(a.kind.equals("mode"))presence.onModeAnswer(a); // clears the role-switch answer whatever the outcome
         if(a.restarted){notice(PresenceText.s("restarted"));return;}
         if(a.lost||a.response==null){notice("The wallet answered, but the answer is no longer available. Check the result before trying again.");return;}
         try{respond(new JSONObject(Json.write(a.response)));}catch(JSONException ignored){}
-        if(a.kind.equals("mode"))presence.onModeAnswer(a);
     }
     /** The service's reply to a command: accepted with a request id, or refused at once. */
-    private void accepted(String raw){
-        String kind=sentKinds.isEmpty()?"general":sentKinds.removeFirst();
+    private void accepted(String raw,String kind){
         MainActivity t=shown();if(t!=this&&t!=null){t.acceptedAs(raw,kind);return;}
         acceptedAs(raw,kind);
     }
@@ -239,7 +242,7 @@ public final class MainActivity extends Activity {
         for(Replies.Answer d:replies.drainDropped())answered(d);
         if(error==null)return;
         if(kind.equals("on")||kind.equals("off")){java.util.Map<String,Object> e=new java.util.LinkedHashMap<>();e.put("type","error");e.put("message",error);presence.onAnswer(new Replies.Answer(-1,kind,e,false,false));}
-        else{requestPending=false;notice(error);}
+        else{requestPending=false;notice(error);if(kind.equals("mode"))presence.cancelAfterMode();}
     }
     private void showSnapshot(){if(headerStatus==null)return;if(networkBadge!=null)networkBadge.setText(snapshot.optString("networkName","PoCol network"));
         // The role buttons work only while the engine runs and has reported its role.
@@ -258,9 +261,10 @@ public final class MainActivity extends Activity {
     private String peerNote(){JSONObject refused=snapshot.optJSONObject("incompatiblePeers");return WalletText.peerNote(refused==null?0:refused.optLong("consensus"),snapshot.isNull("lastIncompatibleReason")?"":snapshot.optString("lastIncompatibleReason"));}
     private void startNode(){if(!new File(home,"network.pocol.json").isFile()){notice("Import the shared network file in Settings first.");tab="Settings";render();return;}if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2);try{startForegroundService(new Intent(this,NodeService.class));attach();headerStatus.setText("Starting local validation…");}catch(RuntimeException e){notice("Cannot start: "+e.getMessage());}}
     private void command(JSONObject command){command(command,"general");}
-    private void command(JSONObject command,String kind){if(service==null){notice("Connect your wallet first.");return;}if(requestPending){notice("Please wait for the previous request.");return;}if(send(command.toString(),kind)){requestPending=true;main.postDelayed(()->requestPending=false,10000);}}
+    /** True when the command was handed to the service. */
+    private boolean command(JSONObject command,String kind){if(service==null){notice("Connect your wallet first.");return false;}if(requestPending){notice("Please wait for the previous request.");return false;}if(send(command.toString(),kind)){requestPending=true;main.postDelayed(()->requestPending=false,10000);return true;}return false;}
     /** One wallet command to the service; its reply (accepted with an id, or refused) comes back as what 3. */
-    private boolean send(String command,String kind){Message m=Message.obtain(null,3);Bundle b=new Bundle();b.putString("command",command);m.setData(b);m.replyTo=receiver;try{service.send(m);sentKinds.addLast(kind);return true;}catch(RemoteException e){notice("Wallet service unavailable");return false;}}
+    private boolean send(String command,String kind){Message m=Message.obtain(null,3);Bundle b=new Bundle();b.putString("command",command);b.putString("kind",kind);m.setData(b);m.replyTo=receiver;try{service.send(m);return true;}catch(RemoteException e){notice("Wallet service unavailable");return false;}}
     /** set_presence goes at once, never held behind a pending request (C1 D4); the engine runs a withdrawal first (C2 A2). */
     void sendPresence(String command,String kind){if(presenceSink!=null){presenceSink.accept(command,kind);return;}if(service==null){notice(PresenceText.s("offline"));return;}send(command,kind);}
     /** A reviewed observer list to the service (C1 D1); false when the service is unavailable. */
@@ -277,6 +281,8 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy(){
         // A dialog left open would leak its window and never run its dismiss listener, which wipes the passphrase.
         if(keyDialog!=null){AlertDialog d=keyDialog;keyDialog=null;d.dismiss();}
+        // The presence dialogs too: their dismiss listeners end an import review or a consent question cleanly.
+        presence.dismissAll();
         if(live==this)live=null;
         super.onDestroy();
     }
