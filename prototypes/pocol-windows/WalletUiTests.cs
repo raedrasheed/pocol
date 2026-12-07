@@ -150,6 +150,9 @@ internal static class WalletUiTests {
    Check(Json.Serialize(call("ModeCommand",new object[]{false}))=="{\"method\":\"set_mode\",\"mode\":\"wallet\"}"&&Json.Serialize(call("ModeCommand",new object[]{true}))=="{\"method\":\"set_mode\",\"mode\":\"miner\"}","Device role command wrong.");
    Check(!(bool)call("SendMode",new object[]{false,D("appMode","wallet")})&&(bool)call("SendMode",new object[]{true,D("appMode","wallet")})&&(bool)call("SendMode",new object[]{false,D("appMode","miner")})&&!(bool)call("SendMode",new object[]{false,D("appMode","wallet","appModeSaved",true)})&&(bool)call("SendMode",new object[]{false,D("appMode","wallet","appModeSaved",false)}),"A repeated role must be sent again only while the engine reports it unsaved.");
    Check((string)call("WalletNote",new object[]{false,true})=="Your device is validating blocks. Wallet only: this device never mines.","A wallet-only device must never say mining is on.");
+   // Stage 4 PR C1: without a presence client (every snapshot above) the location-sharing card stays hidden.
+   Check(Control<Border>("PresenceCard").Visibility==Visibility.Collapsed,"Location sharing shown without a presence client.");
+   PresenceUiTests.Run(wallet,window,args.Length==1?Path.GetDirectoryName(Path.GetFullPath(args[0])):null);
    transfer["state"]="Included";transfer["confirmations"]=2;state["type"]="status";Response(state);
    if(args.Length==1){
     Invoke("Page","Activity");window.Show();window.UpdateLayout();
@@ -159,7 +162,7 @@ internal static class WalletUiTests {
     var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(bitmap));using(var file=File.Create(args[0]))png.Save(file);
    }
    window.Close();app.Shutdown();Check(Directory.Exists(home)==homeExisted,"UI test unexpectedly created a wallet home.");
-   Console.WriteLine("PASS actual WPF history rendering, exact amounts, receipt transitions, direct-peer label, mining acknowledgement, refresh, rejoin, bond top-up, bond to earn, reactivation clock, full-set replacement texts, network upgrade texts, peer diagnostics and the device role (wallet only by default, Mining tab only for a miner)");return 0;
+   Console.WriteLine("PASS actual WPF history rendering, exact amounts, receipt transitions, direct-peer label, mining acknowledgement, refresh, rejoin, bond top-up, bond to earn, reactivation clock, full-set replacement texts, network upgrade texts, peer diagnostics, the device role (wallet only by default, Mining tab only for a miner) and location sharing (hidden without a presence client; explicit consent at the role switch and for existing miners; withdrawal outcomes; manual import review; EN/AR)");return 0;
   }catch(Exception e){Console.WriteLine("FAIL "+e.GetBaseException().Message);return 1;}
  }
 }

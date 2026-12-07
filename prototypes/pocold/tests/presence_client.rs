@@ -1400,6 +1400,57 @@ fn the_expired_path_and_incoming_https_files() {
     assert_eq!(counter(&s, "incomingAdopted"), 1);
 }
 
+/// Manual import (Stage 4 PR C1, owner decision D1): `incoming/import.<n>.json` goes to the beacon worker as a manual
+/// import. While configurations are held the worker refuses it (`import-held`) at processing time and the hold stays;
+/// an HTTPS file still ends the hold as before. Once the hold has ended, a manual import is verified and adopted like
+/// any configuration, but it is not a successful round: it records no HTTPS refresh. A tampered import is refused by
+/// verification. Status reports the last import's SHA-256 (of the exact bytes) and result; the files are removed.
+#[test]
+fn a_manual_import_is_refused_while_held_and_never_ends_the_hold() {
+    let mut w = world("import", |d| d.config(11), None, |_| {});
+    let call = w.br.beacon(config::KIND_CONFIG, &w.d.config(12));
+    w.extend(vec![call]);
+    w.extend(vec![]);
+    w.settle();
+    w.wait("held", 10, |s| s["config"]["held"] == true);
+    w.consent(true);
+    w.arm();
+    let inc = w.dirs.miner().join(checkin::INCOMING_DIR);
+    w.wait("incoming exists", 10, |_| inc.is_dir());
+    let sha = |doc: &[u8]| pocold::types::hex(&pocold::node::presence::admin::document_sha256(doc)).trim_start_matches("0x").to_string();
+    // Held: refused by the worker, nothing adopted, still held.
+    let doc13 = w.d.config(13);
+    std::fs::write(inc.join("import.1.json"), &doc13).unwrap();
+    let s = w.wait("import judged", 20, |s| !s["manualImport"].is_null());
+    assert_eq!((&s["manualImport"]["result"], &s["manualImport"]["sha256"]), (&serde_json::json!("import-held"), &serde_json::json!(sha(&doc13))), "{s}");
+    assert!(!inc.join("import.1.json").exists(), "a judged import is removed");
+    assert!(w.view().adopted.is_none(), "nothing adopted while held");
+    w.run_for(Duration::from_secs(1));
+    assert_eq!(w.status()["config"]["held"], true, "a manual import never ends the hold");
+    assert_eq!(counter(&w.status(), "importsAdopted"), 0);
+    // An HTTPS file ends the hold (unchanged behaviour) and records the refresh.
+    std::fs::write(inc.join("observers.1.json"), w.d.config(12)).unwrap();
+    w.wait("adopted over HTTPS, hold ended", 30, |s| s["config"]["sequence"] == 12 && s["config"]["held"] == false);
+    let home = w.dirs.miner();
+    w.wait("refresh", 10, |_| checkin::read_refresh(&home, now()).is_some());
+    let refresh = std::fs::read(home.join(checkin::REFRESH_FILE)).unwrap();
+    // Not held: verified and adopted, with no refresh recorded and the hold untouched.
+    std::fs::write(inc.join("import.2.json"), &doc13).unwrap();
+    let s = w.wait("import adopted", 30, |s| s["manualImport"]["result"] == "adopted");
+    assert_eq!((&s["config"]["sequence"], &s["manualImport"]["sha256"]), (&serde_json::json!(13), &serde_json::json!(sha(&doc13))), "{s}");
+    assert_eq!((counter(&s, "importsAdopted"), counter(&s, "incomingAdopted")), (1, 1), "{s}");
+    assert_eq!(std::fs::read(home.join(checkin::REFRESH_FILE)).unwrap(), refresh, "a manual import records no HTTPS refresh");
+    assert_eq!(s["config"]["held"], false);
+    // Tampered: refused by verification, nothing adopted.
+    let mut bad = w.d.config(14);
+    let k = bad.len() / 3;
+    bad[k] ^= 1;
+    std::fs::write(inc.join("import.3.json"), &bad).unwrap();
+    let s = w.wait("tampered import judged", 20, |s| s["manualImport"]["sha256"] == serde_json::json!(sha(&bad)));
+    assert!(s["manualImport"]["result"] != "adopted" && s["config"]["sequence"] == 13, "{s}");
+    assert!(!inc.join("import.3.json").exists());
+}
+
 /// `incoming/` safety (A7): a symlink, a FIFO, an oversized file and a document that fails verification are each
 /// removed without being followed, blocking or adopted; a directory that is not private is not read at all.
 #[test]

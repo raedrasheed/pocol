@@ -199,6 +199,9 @@ struct Counters {
     cancelled: AtomicU64,
     incoming_processed: AtomicU64,
     incoming_adopted: AtomicU64,
+    /// Manual imports (`import.<n>.json`, owner decision C1 D1) read and adopted.
+    imports_processed: AtomicU64,
+    imports_adopted: AtomicU64,
     hook_calls: AtomicU64,
     hook_micros_total: AtomicU64,
     hook_micros_max: AtomicU64,
@@ -238,6 +241,9 @@ struct Shared {
     /// The connection in flight, shut down at once when the gate closes.
     sock: Mutex<Option<TcpStream>>,
     status: Mutex<Value>,
+    /// The last manual import's verdict (owner decision C1 D1): the SHA-256 of the exact bytes submitted, the result
+    /// (`adopted`, a refusal code, `unreadable`) and when (memory only; no address, key or ticket).
+    last_import: Mutex<Option<(String, String, u64)>>,
     /// The last attempt's outcome (a reaction name; no address).
     last_outcome: Mutex<String>,
     counters: Counters,
@@ -302,6 +308,7 @@ impl Link {
             stop: AtomicBool::new(false),
             sock: Mutex::new(None),
             status: Mutex::new(json!({"state":"starting"})),
+            last_import: Mutex::new(None),
             last_outcome: Mutex::new(String::new()),
             counters: Counters::default(),
         });
@@ -446,6 +453,8 @@ impl Link {
                 m.insert("reason".into(), json!(reason));
             }
             m.insert("withdrawalRecorded".into(), json!(client::withdrawal_recorded(&sh.s.home)));
+            let import = lock(&sh.last_import).clone();
+            m.insert("manualImport".into(), import.map_or(Value::Null, |(sha256, result, at)| json!({"sha256":sha256,"result":result,"at":at})));
             m.entry("observers").or_insert(json!({}));
             m.insert("lastOutcome".into(), json!(*lock(&sh.last_outcome)));
         }
@@ -462,7 +471,7 @@ impl Link {
                 json!({"rounds":l(&c.rounds),"attempts":l(&c.attempts),"passes":l(&c.passes),"fetchRetries":l(&c.fetch_retries),"checkinsOk":l(&c.checkins_ok),"checkinsRefused":l(&c.checkins_refused),"fetches":l(&c.fetches),"configRefused":l(&c.config_refused),
                     "adopted":l(&c.adopted),"notices":l(&c.notices),"failovers":l(&c.failovers),"challengeRefused":l(&c.challenge_refused),"anchorCanonical":l(&c.anchor_canonical),"anchorUnknown":l(&c.anchor_unknown),"anchorNotCanonical":l(&c.anchor_not_canonical),
                     "connectFailed":l(&c.connect_failed),"dnsFailed":l(&c.dns_failed),"dnsLateDiscarded":l(&c.dns_late_discarded),"cancelled":l(&c.cancelled),
-                    "incomingProcessed":l(&c.incoming_processed),"incomingAdopted":l(&c.incoming_adopted),"bytesOut":l(&c.bytes_out),"bytesIn":l(&c.bytes_in)}),
+                    "incomingProcessed":l(&c.incoming_processed),"incomingAdopted":l(&c.incoming_adopted),"importsProcessed":l(&c.imports_processed),"importsAdopted":l(&c.imports_adopted),"bytesOut":l(&c.bytes_out),"bytesIn":l(&c.bytes_in)}),
             );
             let calls = l(&c.hook_calls).max(1);
             m.insert("hook".into(), json!({"calls":l(&c.hook_calls),"panics":l(&c.hook_panics),"microsMax":l(&c.hook_micros_max),"microsMean":l(&c.hook_micros_total)/calls}));
@@ -1617,29 +1626,45 @@ impl Client {
         }
         self.incoming_state = None;
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut names: Vec<(u64, PathBuf)> = Vec::new();
+        // HTTPS downloads first (kind 0), then manual imports (kind 1), each in index order.
+        let mut names: Vec<(u8, u64, PathBuf)> = Vec::new();
         for e in rd.take(INCOMING_SCAN_MAX).flatten() {
             let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
             if let Some(n) = incoming_index(&name) {
-                names.push((n, e.path()));
+                names.push((0, n, e.path()));
+            } else if let Some(n) = import_index(&name) {
+                names.push((1, n, e.path()));
             }
         }
         names.sort();
         let mut verified = false;
         let sh = self.sh.clone();
         let cancel = move || sh.stop.load(Ordering::SeqCst) || sh.generation.load(Ordering::SeqCst) != gen;
-        for (_, p) in names.into_iter().take(INCOMING_PER_PASS) {
+        for (kind, _, p) in names.into_iter().take(INCOMING_PER_PASS) {
             if cancel() {
                 return;
             }
-            let verdict = client::read_small(&p, super::json::MAX_DOCUMENT).map(|raw| {
-                self.sh.counters.incoming_processed.fetch_add(1, Ordering::Relaxed);
-                self.sh.beacon.submit(raw, SubmitKind::Config(Channel::Https), &cancel)
+            let manual = kind == 1;
+            // A manual import (owner decision C1 D1) goes to the worker as `Channel::Import`: the same verification as
+            // HTTPS (signatures, roots and rotation, sequence, expiry, revocations), refused by the worker while
+            // configurations are held, and never a successful round: it neither ends the hold nor records a refresh.
+            let channel = if manual { Channel::Import } else { Channel::Https };
+            let raw = client::read_small(&p, super::json::MAX_DOCUMENT);
+            // As `sha256sum` prints it (64 lowercase hex digits), which the app shows before the user applies the file.
+            let sha = raw.as_deref().map(|r| crate::types::hex(&super::admin::document_sha256(r)).trim_start_matches("0x").to_string());
+            let verdict = raw.map(|raw| {
+                let c = if manual { &self.sh.counters.imports_processed } else { &self.sh.counters.incoming_processed };
+                c.fetch_add(1, Ordering::Relaxed);
+                self.sh.beacon.submit(raw, SubmitKind::Config(channel), &cancel)
             });
             match verdict {
                 // No verdict (no answer, a local failure): the file stays for a later pass.
                 Some(Submitted::Unanswered) => continue,
                 Some(Submitted::Refused(code)) if client::local_refusal(code) => continue,
+                Some(Submitted::Adopted(_)) if manual => {
+                    self.sh.counters.imports_adopted.fetch_add(1, Ordering::Relaxed);
+                    self.sh.counters.adopted.fetch_add(1, Ordering::Relaxed);
+                }
                 Some(Submitted::Adopted(_)) => {
                     self.sh.counters.incoming_adopted.fetch_add(1, Ordering::Relaxed);
                     self.sh.counters.adopted.fetch_add(1, Ordering::Relaxed);
@@ -1649,6 +1674,15 @@ impl Client {
                 // Anything else (sequence-old included: it is decided before the signatures are checked) records
                 // no refresh.
                 _ => {}
+            }
+            if manual {
+                let result = match &verdict {
+                    Some(Submitted::Adopted(_)) => "adopted".to_string(),
+                    Some(Submitted::Refused(code)) => code.to_string(),
+                    Some(_) => "refused".to_string(),
+                    None => "unreadable".to_string(),
+                };
+                *lock(&self.sh.last_import) = Some((sha.unwrap_or_default(), result, now_s()));
             }
             // Only the matching name is removed (a symlink is unlinked, never followed); a directory stays.
             if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_dir()) {
@@ -1913,7 +1947,16 @@ pub fn write_limits(home: &Path, rows: &[(String, Limits)]) -> std::io::Result<(
 
 /// `observers.<n>.json` with n decimal, 1–8 digits, no leading zero (A7).
 pub fn incoming_index(name: &str) -> Option<u64> {
-    let n = name.strip_prefix("observers.")?.strip_suffix(".json")?;
+    index_of(name, "observers.")
+}
+
+/// A manual import (owner decision C1 D1): `import.<n>.json`, n as for `observers.<n>.json`.
+pub fn import_index(name: &str) -> Option<u64> {
+    index_of(name, "import.")
+}
+
+fn index_of(name: &str, prefix: &str) -> Option<u64> {
+    let n = name.strip_prefix(prefix)?.strip_suffix(".json")?;
     let ok = (1..=8).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit()) && !(n.len() > 1 && n.starts_with('0'));
     ok.then(|| n.parse().ok()).flatten()
 }
@@ -1985,6 +2028,11 @@ mod tests {
 
     #[test]
     fn incoming_names() {
+        assert_eq!(import_index("import.7.json"), Some(7));
+        assert_eq!((import_index("observers.7.json"), incoming_index("import.7.json")), (None, None), "the two kinds never mix");
+        for bad in ["import.07.json", "import..json", "import.123456789.json", "import.1.json.tmp", "Import.1.json"] {
+            assert_eq!(import_index(bad), None, "{bad}");
+        }
         assert_eq!(incoming_index("observers.1.json"), Some(1));
         assert_eq!(incoming_index("observers.12345678.json"), Some(12_345_678));
         assert_eq!(incoming_index("observers.0.json"), Some(0));

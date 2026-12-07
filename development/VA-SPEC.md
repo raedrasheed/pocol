@@ -1947,6 +1947,8 @@ against scripted observers signing with the vectors' test keys) and the unit tes
    address, key or ticket. The gate part is computed when status is read, so it is current even while the client
    waits; `incoming` names why `incoming/` is not read (`not-private`, `cannot-create`); a client thread that failed
    stays reported as `failed` (it then leaves no connection, key copy or marker behind, and takes no new key copy).
+   Stage 4 PR C1 adds `manualImport` (the last manual import's SHA-256, result and time, memory only; §8.23 item 5)
+   and the counters `importsProcessed` and `importsAdopted`.
 10. **HTTPS pickup (A7).** The platform downloads (C1–C3); the engine reads `incoming/observers.<n>.json` (n decimal,
     1 to 8 digits, no leading zero) from `incoming/` in the engine home, which it creates private (mode 0700; on
     Windows a protected DACL granting only the current user, inherited by its files) and refuses to read when it is not
@@ -1958,7 +1960,8 @@ against scripted observers signing with the vectors' test keys) and the unit tes
     adopts (channel HTTPS); an adoption ends the hold (item 4). The refresh is recorded only after an adoption (a
     "not newer" verdict is decided before the signatures are checked, so it proves nothing): garbage, a portal page or
     a tampered file never postpones the next download.
-    Only while the gate holds. HTTPS notice downloads are out of scope.
+    Only while the gate holds. HTTPS notice downloads are out of scope. Stage 4 PR C1 adds manual imports,
+    `incoming/import.<n>.json` (same rules), processed after the downloads of the pass (§8.23 item 5).
 11. **The marker and restart state (A6, A8).** `presence-fetch-wanted` (the configuration URLs) exists only while the
     gate holds and an HTTPS refresh is due: the last pickup missing, invalid, future-dated (more than 10 minutes ahead,
     or a next time more than a day and its jitter after it) or older than its next time (one day plus up to 10% jitter), the expired path ended, or the bootstrap source in
@@ -2002,6 +2005,131 @@ against scripted observers signing with the vectors' test keys) and the unit tes
       the beacon, a check-in or HTTPS) or the administrator ends the hold (`--end-hold`). Ending it on an observer's
       signed "nothing newer" would need a protocol change (a signed freshness statement), which A2 asked to present
       first; none is made.
-    - **The HTTPS downloader is the platform's** (C1–C3): until it exists, the marker is written and nothing reads it.
+    - **The HTTPS downloader is the platform's** (C1–C3): Windows has it since C1 (§8.23); until C2 and C3, the
+      marker is written and nothing reads it on Android and Linux.
     - **Status and the wallet read `presence.json`** on every status call while the key is armed in the miner role (a
       small file, at most 4,096 bytes).
+
+### 8.23 The C1 Windows integration and its choices (for review)
+
+Stage 4 PR C1 (owner decisions 2026-12-06 C1 D1–D6, `development/decisions/OWNER-DECISIONS-2026-12-06-C1.md`): location
+sharing in the Windows wallet (`prototypes/pocol-windows`), the Windows HTTPS downloader, and two narrow engine
+extensions (the withdrawal outcome field and manual import). The engine stays the authority on consent, the gate,
+configurations and the refresh; the app asks, shows what the engine reports, downloads only while the engine's gate
+holds, and never treats an HTTP success as an adoption.
+
+1. **Nothing visible before G3.** Every new screen, the consent questions and the downloader act only while the
+   engine reports a presence client (`presence.available` with a `client` object), which needs `Limits::beacon`,
+   set by no build (B9). In every current build the Settings card stays hidden, the role switch asks nothing new, no
+   question is shown at start and nothing is downloaded.
+2. **Consent (A9, D5).** Explicit, nothing preselected: the question has two equal buttons, *Share my country* and
+   *Don't share*, neither default; closing it never means yes.
+   - *Wallet and miner* (Settings, device role) cannot complete without an answer while none is recorded for the
+     current disclosure version: cancel or close keeps wallet only. The app sends `set_mode miner`, then, once the
+     engine answers `mode` with the miner role, `set_presence` with the answer (on or off). Wallet only closes the
+     downloader before `set_mode wallet` is sent.
+   - An existing miner home with no answer (neither `presence.json` nor `presence-withdrawn`) is asked once per
+     start; *Decide later* writes nothing (sharing stays off; asked again at the next start). A consent recorded for
+     another disclosure version is asked again (renewal); an answer of off, or a withdrawal record, asks nothing.
+   - The app reads those two files only to decide whether to ask: anything but the exact bytes the engine writes
+     (malformed, missing, a BOM, another version, a withdrawal record) is never read as yes.
+   - Consent is sent only for the version the app presents (1) and only while the engine asks for that version;
+     otherwise the controls are withheld and the card says to update the app.
+   - The card keeps four things apart: the saved choice (the engine's reading of the files), whether sharing is
+     effective (the client's state and gate), why it is not, and actual check-ins (the last accepted one, from the
+     observers' `lastOk`): an open gate alone is never shown as shared. Also: the configuration's source, sequence,
+     expiry and hold, the downloader's state, an `incoming` problem, a recorded withdrawal. No IP address, observer
+     address, endpoint, ticket, key or record address is shown.
+3. **Withdrawal outcomes (D2).** `set_presence` off answers with `withdrawal`: `saved` and `partly` in the
+   `presence` status reply, `unconfirmed` and `not-saved` in the `error` reply, each with its message unchanged (so
+   earlier apps read them as before). The app words the outcome from the field alone (EN/AR), never from the English
+   text; an error without the field is not taken for a withdrawal outcome. `partly` says what was saved keeps sharing
+   off after a restart; `unconfirmed` says sharing is off for this run and to check after a restart; `not-saved` says
+   it is off for this run only and could resume after a restart if the folder becomes writable (the physical limit
+   of item 8 of §8.22, which no app can remove). Answers are matched to commands in order (the engine answers
+   strictly in order), so rapid On and Off each get their own wording. A withdrawal is written to the engine at once, never queued behind
+   another pending command or a download, and closes the downloader before it is sent.
+4. **The downloader (A6–A8, D3, D4).** `PresenceDownloader.cs`, `HttpWebRequest` over SChannel (no new
+   dependency).
+   - *Gate*, checked before each request, after each wait and before publication: the latest status snapshot is
+     open and no older than 5 s (monotonic clock), meaning the miner role, mining on, a presence client whose gate has
+     `eligible`, `minerRole`, `consent`, `miningKeyArmed`, `activity` and `configFetch` all true, state `active`, no
+     `incoming` problem and 1–4 valid configuration URLs (any missing or malformed field closes it); the engine process
+     alive; the app's own reading of `presence.json` (exactly "on" for version 1) with no withdrawal record; and the
+     pass's URLs still the engine's. A pass starts only while the marker exists and lists the same URLs; within a
+     pass every URL is fetched while the gate holds, even after the engine adopted one file and removed the marker.
+   - *Cancellation*: a snapshot with the gate closed, the user turning sharing or mining off or choosing wallet only
+     (before the command is sent), the engine exiting or the app closing cancel the pass and abort the request in
+     flight; while a pass runs, a 250 ms watchdog aborts it once the last snapshot is older than 5 s, even with no
+     new snapshot. The engine reports status every 2 s, so an eligibility loss or key disarm the app has not yet
+     received is noticed within about 2 s plus the watchdog period; a silent engine within 5.25 s. Measured in the
+     tests: under 0.06 s from the app learning of a change to the abort (50 ms test watchdog), 0.5 s for a 0.5 s
+     staleness limit.
+   - *Requests*: every authorized URL once per pass in random order, 5–30 s random gaps; TLS 1.2 or later (TLS 1.3
+     where Windows offers it), normal certificate validation (no callback, and none tolerated in the process), no
+     redirect followed (any 3xx refused), `User-Agent: PoCol`, no cookies, credentials, referer or compression, the
+     system proxy allowed; a hard 60 s deadline from connection to last byte; HTTP 200 only; a declared length over
+     65,536 refused before reading and any body read to 65,537 bytes refused (chunked or not).
+   - *Publication* (A7): only into the engine's existing `incoming/` (never created by the app), opened once with a
+     handle that denies delete sharing (the directory cannot be renamed, deleted or replaced by a junction while a
+     document is written), checked as a plain directory (no reparse point) with a protected DACL whose allowing
+     entries all name the user (the engine's rule); the document goes to a new temporary file `.pocol-dl-<random>.tmp`
+     (create-new, write-through, no reparse point followed) whose final path must lie in that directory, the gate and
+     the directory are checked again, and it is renamed by handle to the next free `observers.<n>.json`, never over an
+     existing name; a failure or a closed gate deletes it. Cleanup removes at most 16 of the app's own stale
+     temporary files and nothing else.
+   - *Schedule* (D3): `presence-download.json` in the engine home, `{"version":1,"next":t,"failures":k}` (at most 256
+     bytes read, written atomically: temporary file written through, then renamed over the file, on Windows with
+     write-through so the rename itself is on disk before any request), only times and a count. Every read and write
+     of it is serialized, so a pass reads, checks and reserves in one step; a reset the engine asked for before a
+     pass reserved is discarded, never undoing that reservation, and only one reset runs at a time. Before
+     any request the pass saves the next permitted time pessimistically: after the k-th consecutive pass the engine did
+     not end (its marker still there), 1, 2, 4, 8, then 12 h, plus up to 10% jitter; a random 30–300 s delay follows
+     each app start. A file that cannot be saved suspends automatic downloads until the app restarts. A corrupt file
+     means an hour's wait, and one dated further ahead than the longest wait (the clock went back) is clamped to it;
+     both are written back. The count returns to 0 only when the engine reports, with the gate open, that it no longer
+     wants a refresh (it adopted a configuration, or none is due): never on an HTTP success. Neither a persistent
+     marker, invalid answers, status polling nor restarts cause extra downloads.
+   - *Idle cost*: no timer while no pass runs; with the gate closed a status snapshot costs no file or network
+     access, and with it open and nothing wanted, none either once the count is known to be 0.
+5. **Manual import (D1).** A narrow extension of the engine's `incoming/` pickup, with no command and no change to
+   B10: `incoming/import.<n>.json` is submitted to the beacon worker as `Channel::Import`, which runs the same
+   verification as HTTPS (signatures, roots and rotation, chain and genesis, sequence and anti-rollback, expiry,
+   revocations). The worker, the state's only owner, refuses it while configurations are held (`import-held`), in
+   the same step that would adopt, after evaluating the hold for the current time (an offline period that has just
+   passed `configFetchSec`, or a clock that jumped, arms it there), so no window remains; and a manual import is never a successful round (it never
+   ends a hold) and never records the HTTPS refresh. Only the administrator's `--end-hold` (§8.19) and a verified
+   check-in or HTTPS round end a hold. Status `manualImport` reports the SHA-256 of the exact bytes and the result
+   (`adopted`, a refusal code, `unreadable`).
+   The app's review shows the file's name and size, the SHA-256 of the exact bytes it will submit, and what the file
+   claims (sequence, issue and expiry dates) labelled *not verified*; it submits those bytes unchanged, only while the
+   gate holds (the engine reads `incoming/` only then; importing never turns sharing on), and reports the engine's
+   verdict matched by the SHA-256 and by a verdict time no earlier than the submission (the same bytes imported
+   before keep their old verdict in status until the engine reads the new file, which it does at its next pass,
+   within about a minute).
+6. **Languages (D5).** English and Arabic strings for the new screens only (`PresenceText.cs`); Windows' display
+   language picks one at start, a switch on the card and in the dialogs changes it for the session, and the new
+   screens are laid out right to left in Arabic. The English disclosure is `DISCLOSURE_EN` byte for byte (checked by
+   `deploy/standalone/test_windows_presence_text.py`, with the version constants); a paragraph's terminal line breaks
+   are joined for display only. The Arabic disclosure is a faithful translation of that version 1 text, for review
+   with D5 and the legal review before G3; any material change needs a new disclosure version and renewed consent.
+7. **Tests.** Engine: `presence_client` (manual import refused while held, never ending the hold, no refresh, adopted
+   when not held, tampered refused), `v3_execution` (the `withdrawal` field through the wallet protocol), unit tests.
+   Windows app: `PresenceUiTests.cs` (in `WalletUiTests.exe`, real WPF) and `PresenceDownloaderTests.cs` (the
+   downloader, with the real incoming/ ACL, junction and rename-race checks and real HTTPS through SChannel against a
+   local TLS server: untrusted certificate refused; with a test root trusted for the run only, success, redirects,
+   size limits with and without a length, deadline, cancellation and the request's headers), run by
+   `build-windows-wallet.ps1` on the Windows runner (the test root only when `CI=true`, never on a developer's
+   machine), which also renders the EN and AR screenshots, the Settings page laid out at exactly 1440 and 860 px
+   (checked) and the dialogs.
+   Here (Linux) the C# sources are only compile-checked (Roslyn, C# 5, the .NET Framework 4.8 reference assemblies)
+   and the downloader's logic is run under Mono as a simulation (portable publisher; the Windows-only cases reported
+   as not run); neither replaces the Windows run.
+8. **Residuals (for the owner).**
+   - Windows runtime results and screenshots come only from the Windows workflow (dispatch or PR, owner's approval).
+   - The HTTPS success-path cases need a test root trusted on the runner for the run (added and removed by the test);
+     where that is not possible they are reported as not run.
+   - The disclosure points missing from `DISCLOSURE_EN` against revision 5 §5.3 (partner or federated observers, the
+     explorer's memory of about a day, that the map shows when mining is on, the 15/45 timing) stay recorded for D5
+     and the legal review before G3.
+   - G1 drills and the G2 24-hour Windows and Linux soaks remain required before any release.

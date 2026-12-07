@@ -120,6 +120,13 @@ pub fn write_mode(dir:&std::path::Path,mode:AppMode)->Result<(),String>{
 pub fn mode_change_refusal(to:AppMode,rejoin_in_progress:bool)->Option<&'static str>{
     (to==AppMode::Wallet&&rejoin_in_progress).then_some("Rejoining is in progress: switching to wallet only now would lose the reactivation. Wait until the account is back in the active set or the rejoin stops, then switch.")
 }
+/// Stage 4 PR C1 (owner decision D2): a withdrawal's outcome for the wallet protocol's `withdrawal` field: `saved`
+/// (both records confirmed on disk), `partly` (one confirmed, which alone keeps sharing off), `unconfirmed` (written,
+/// in force now, neither confirmed) or `not-saved` (nothing written).
+pub fn withdrawal_field(outcome:&Result<crate::node::presence::client::Withdrawn,String>)->&'static str{
+    use crate::node::presence::client::Withdrawn;
+    match outcome{Ok(Withdrawn::Saved)=>"saved",Ok(Withdrawn::SavedPartly)=>"partly",Ok(Withdrawn::Unconfirmed(_))=>"unconfirmed",Err(_)=>"not-saved"}
+}
 /// Whether a reviewed quote of `kind` may still be confirmed in `mode`: wallet only keeps transfers alone (a
 /// registration, top-up, rejoin or reactivation is mining).
 pub fn quote_allowed(mode:AppMode,kind:&str)->bool{mode==AppMode::Miner||kind=="transfer"}
@@ -676,14 +683,20 @@ impl<'a> Wallet<'a>{
                     // Off in memory for this run in every case (mining and the wallet are never affected), then on disk:
                     // the withdrawal record first, then presence.json. Not saved at all: the error says so plainly.
                     n.presence_withdraw();
-                    match withdraw_file(&self.home.path){
+                    // Stage 4 PR C1 (owner decision D2): the outcome as a field, `withdrawal`, so that an app never has
+                    // to infer it from the English text. The replies keep their types and messages: a confirmed
+                    // withdrawal is the `presence` status, the other two the same `error` objects as before.
+                    let outcome=withdraw_file(&self.home.path);
+                    let field=withdrawal_field(&outcome);
+                    match outcome{
                         // Confirmed on disk: the disk keeps it off; the in-memory stop is lifted so a later consent
                         // counts again.
                         Ok(Withdrawn::Saved|Withdrawn::SavedPartly)=>n.presence_withdrawal_saved(),
                         // Written but not confirmed on disk: never reported as saved, and the in-memory stop stays.
-                        Ok(Withdrawn::Unconfirmed(why))=>return Err(format!("Location sharing is off now, and this app keeps it off until it restarts. The choice was written, but the device could not confirm that it reached storage ({why}). If the device crashes or loses power before it is stored, the choice could be lost: after a restart, check that sharing is off and turn it off again if needed.")),
-                        Err(e)=>return Err(format!("Location sharing is off now for this run, but the choice could NOT be saved anywhere ({e}). This app stops sharing until it restarts. Nothing records this withdrawal, so after a restart sharing could resume if the PoCol home can be written by then (while it cannot, sharing stays off): turn it off again then.")),
+                        Ok(Withdrawn::Unconfirmed(why))=>return Ok(json!({"type":"error","withdrawal":field,"message":format!("Location sharing is off now, and this app keeps it off until it restarts. The choice was written, but the device could not confirm that it reached storage ({why}). If the device crashes or loses power before it is stored, the choice could be lost: after a restart, check that sharing is off and turn it off again if needed.")})),
+                        Err(e)=>return Ok(json!({"type":"error","withdrawal":field,"message":format!("Location sharing is off now for this run, but the choice could NOT be saved anywhere ({e}). This app stops sharing until it restarts. Nothing records this withdrawal, so after a restart sharing could resume if the PoCol home can be written by then (while it cannot, sharing stays off): turn it off again then.")})),
                     }
+                    let mut v=self.status(n);v["type"]=json!("presence");v["withdrawal"]=json!(field);return Ok(v);
                 }
                 let mut v=self.status(n);v["type"]=json!("presence");Ok(v)
             },
@@ -924,6 +937,13 @@ pub fn stdio(home:&Home,stop:impl Fn()->bool)->Result<(),String>{
             let old:VecDeque<Value>=serde_json::from_slice(OLD_ACTIVITY).unwrap();
             assert_eq!(w.activity,if step==1{old}else{VecDeque::new()},"crash before restore step {step}");
         }
+    }
+    #[test] fn withdrawal_outcomes_have_stable_field_values(){
+        use crate::node::presence::client::Withdrawn;
+        assert_eq!(withdrawal_field(&Ok(Withdrawn::Saved)),"saved");
+        assert_eq!(withdrawal_field(&Ok(Withdrawn::SavedPartly)),"partly");
+        assert_eq!(withdrawal_field(&Ok(Withdrawn::Unconfirmed("x".into()))),"unconfirmed");
+        assert_eq!(withdrawal_field(&Err("x".into())),"not-saved");
     }
     #[test] fn decimal_amounts_never_use_floats(){
         for s in ["1","0.000000000000000001","123456789.012345678901234567"]{assert_eq!(coins(amount(s).unwrap()),s)}

@@ -567,6 +567,38 @@ mod on_chain {
         assert_eq!(wallet.handle(&mut node,r#"{"method":"mining","enabled":false}"#)["miningEnabled"],false);
     }
 
+    /// Stage 4 PR C1 (owner decision D2): `set_presence` off reports its outcome in `withdrawal`, with the replies' types
+    /// and messages unchanged for existing apps: `saved` (the presence status), `partly` (only the withdrawal record
+    /// could be written; the status as well), `not-saved` (nothing could be written: the same error object and message
+    /// as before, plus the field). `unconfirmed` needs a failed flush, which the library's own tests inject. Giving
+    /// consent carries no such field. Mining is untouched by every outcome.
+    #[test]
+    fn a_withdrawal_reports_its_outcome_as_a_field(){
+        let dir=Temp::new();let cfg=node_cfg(|_|{});
+        let mut node=pocold::node::Node::open(node_config(&dir,false),node_spec(&cfg)).unwrap();
+        let home_dir=Temp::new();let home=pocold::launcher::Home::open(&home_dir.0).unwrap();
+        let mut wallet=pocold::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        let v=pocold::node::presence::client::DISCLOSURE_VERSION;
+        let on=wallet.handle(&mut node,&serde_json::json!({"method":"set_presence","consent":true,"disclosure_version":v}).to_string());
+        assert_eq!((&on["type"],on.get("withdrawal")),(&serde_json::json!("presence"),None),"{on}");
+        assert_eq!(on["presence"]["consent"],true,"{on}");
+        let off=|w:&mut pocold::wallet::Wallet,n:&mut pocold::node::Node|w.handle(n,&serde_json::json!({"method":"set_presence","consent":false,"disclosure_version":v}).to_string());
+        let saved=off(&mut wallet,&mut node);
+        assert_eq!((&saved["type"],&saved["withdrawal"],&saved["presence"]["consent"]),(&serde_json::json!("presence"),&serde_json::json!("saved"),&serde_json::json!(false)),"{saved}");
+        // presence.json cannot be rewritten, removed or rewritten in place (a directory in the way of each): the record alone.
+        let h=&home_dir.0;let block=|p:std::path::PathBuf|{std::fs::create_dir_all(p.join("x")).unwrap();};
+        std::fs::remove_file(h.join("presence.json")).unwrap();
+        block(h.join("presence.json"));block(h.join("presence.json.tmp"));
+        let partly=off(&mut wallet,&mut node);
+        assert_eq!((&partly["type"],&partly["withdrawal"],&partly["presence"]["consent"]),(&serde_json::json!("presence"),&serde_json::json!("partly"),&serde_json::json!(false)),"{partly}");
+        // Nothing writable: no record before, none can be written.
+        std::fs::remove_file(h.join("presence-withdrawn")).unwrap();block(h.join("presence-withdrawn.tmp"));
+        let none=off(&mut wallet,&mut node);
+        assert_eq!((&none["type"],&none["withdrawal"]),(&serde_json::json!("error"),&serde_json::json!("not-saved")),"{none}");
+        assert!(none["message"].as_str().unwrap().starts_with("Location sharing is off now for this run, but the choice could NOT be saved anywhere"),"the message is unchanged: {none}");
+        assert!(node.cfg.miner.is_none()&&wallet.status(&node)["type"]=="status","the wallet still answers");
+    }
+
     /// Deploys each runtime from bob (nonces 0, 1, ...) in one imported block at `clock`; their addresses.
     fn deploy(node:&mut pocold::node::Node,runtimes:&[Vec<u8>],clock:u64)->Vec<Address>{
         let bob=devnet::account_key("bob");
