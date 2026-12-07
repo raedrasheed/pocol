@@ -15,5 +15,9 @@ final class Native {
     static native String exportKey(String home, byte[] passphrase);
     static native String inspectKeyBackup(String home, byte[] backup, byte[] passphrase);
     static native String importKey(String home, byte[] backup, byte[] passphrase, String replace);
+    /** Stage 4 PR C2 (A6): renames `from` to `to` inside the directory open as `dirfd`, never replacing an existing name
+     *  (bridge.c: renameat2 RENAME_NOREPLACE where allowed and available, else a locked check and renameat). Returns 0 or
+     *  an errno value (EEXIST: the name is taken). */
+    static native int publishNoReplace(int dirfd, String from, String to, boolean renameat2);
     private Native() {}
 }

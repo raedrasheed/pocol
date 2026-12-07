@@ -103,7 +103,14 @@ public final class PresenceHostTest {
             } catch (IOException e) { error[0] = "io"; return null; }
         }
     }
-    static final class Energy implements PresenceCore.Energy { volatile String why; public String restriction() { return why; } }
+    static final class Energy implements PresenceCore.Energy {
+        volatile String why; volatile Thread hookThread; volatile Runnable hook;
+        public String restriction() {
+            String r = why; Runnable h = hook;
+            if (h != null && Thread.currentThread() == hookThread) { hook = null; h.run(); }
+            return r;
+        }
+    }
 
     static PresenceCore.Tune fast() {
         PresenceCore.Tune t = new PresenceCore.Tune();
@@ -232,7 +239,8 @@ public final class PresenceHostTest {
         w.fresh(); w.kick(); check(w.fetch.urls.size() == 1, "a restart bypassed the wait");
         double[] want = {2, 4, 8, 12, 12};
         for (double h : want) {
-            w.clock.wallOffset += 13 * 3600; w.fresh(); w.kick(); now = w.clock.wallSeconds(); sc = w.sched();
+            // Past the longest wait the last pass can have set (12 h plus up to 10% jitter = 13.2 h).
+            w.clock.wallOffset += 14 * 3600; w.fresh(); w.kick(); now = w.clock.wallSeconds(); sc = w.sched();
             check(sc.next >= now + h * 3600 && sc.next <= now + h * 3600 * 1.1 + 5, "wait " + h + " h: " + w.schedule());
         }
         check(w.fetch.urls.size() == 6, "one request per permitted pass: " + w.fetch.urls.size());
@@ -419,7 +427,7 @@ public final class PresenceHostTest {
         ok("the marker going after an adoption keeps fetching every authorized URL; going with a closed gate cancels at once");
     }
     static void energyRestrictions() throws Exception {
-        for (String why : new String[]{"battery-saver", "data-saver", "doze"}) {
+        for (String why : new String[]{"battery-saver", "data-saver", "doze", "no-network"}) {
             World w = new World("energy", U1); w.energy.why = why; w.kick();
             check(w.fetch.urls.isEmpty() && w.schedule() == null && w.dl.displayState().equals("restricted"), "fetched under " + why);
             w.energy.why = null; w.dl.onEnvironmentChanged(); w.settle();
@@ -448,6 +456,56 @@ public final class PresenceHostTest {
         ok("a pass the engine did not end schedules the next permitted pass; each closing reason is lifted only by its own opposite");
     }
     /** Review C2: a publisher that can never work (Android refuses link(2)) means no request at all, not a download thrown away. */
+    /** C2 A4: the network goes during a pass before any server answered: a deferral, not a failed download (the
+     *  reservation is given back, the failure count unchanged); the next network change resumes at once. A pass in which
+     *  a server answered keeps its reservation even if the network goes afterwards. */
+    static void networkLossIsADeferral() throws Exception {
+        World w = new World("netloss", U1);
+        w.fetch.bodies.clear();
+        w.fetch.onFetch = u -> w.energy.why = "no-network";
+        PresenceHostTest.Engine eng = w.engine;
+        // The fake fetch answers "http-404" (a server answered) unless told otherwise: make this one unreachable.
+        PresenceCore.Fetch unreachable = (url, c, d, err) -> { w.fetch.fetch(url, c, d, new String[]{""}); err[0] = "dns"; return null; };
+        w.dl.shutdown(); w.dl = new PresenceCore.Downloader(w.home, unreachable, new PortableIncoming(w.home.resolve("incoming")), w.clock, w.tune, eng, w.energy, null);
+        w.kick();
+        check(w.fetch.urls.size() == 1, "one request");
+        PresenceCore.Schedule sc = w.sched();
+        check(sc.failures == 0 && sc.next <= w.clock.wallSeconds() && w.dl.displayState().equals("restricted"), "a network loss before any answer counted as a failed download: " + w.schedule());
+        w.energy.why = null; w.fetch.onFetch = null; w.dl.onEnvironmentChanged(); w.settle();
+        check(w.fetch.urls.size() == 2, "the network's return did not resume at once: " + w.fetch.urls.size());
+        check(w.sched().failures == 1, "the resumed pass did not reserve: " + w.schedule());
+        w.close();
+        // A server answered (404), then the network went: an attempt, counted.
+        World v = new World("netloss2", U1); v.fetch.bodies.clear(); v.fetch.onFetch = u -> v.energy.why = "no-network"; v.kick();
+        check(v.sched().failures == 1, "an answered attempt was given back: " + v.schedule());
+        v.close();
+        // Headers came, then the connection broke: an attempt, counted (review C2).
+        World x = new World("netloss3", U1); x.fetch.bodies.clear();
+        PresenceCore.Fetch broken = (url, c, d, err) -> { x.fetch.fetch(url, c, d, new String[]{""}); x.energy.why = "no-network"; err[0] = "body-network"; return null; };
+        x.dl.shutdown(); x.dl = new PresenceCore.Downloader(x.home, broken, new PortableIncoming(x.home.resolve("incoming")), x.clock, x.tune, x.engine, x.energy, null); x.kick();
+        check(x.sched().failures == 1, "a failure after the server answered was given back: " + x.schedule());
+        x.close();
+        // The network came back just after the pass found it gone (its last check) and before the pass ended: the
+        // change seen while the pass still ran is checked once it ends (review C2), not lost.
+        World y = new World("netloss4", U1); y.fetch.bodies.clear();
+        int[] calls = {0};
+        PresenceCore.Fetch flap = (url, c, d, err) -> {
+            y.fetch.fetch(url, c, d, new String[]{""});
+            if (calls[0]++ == 0) {
+                y.energy.why = "no-network"; y.energy.hookThread = Thread.currentThread();
+                y.energy.hook = () -> {
+                    y.energy.why = null; y.dl.onEnvironmentChanged();
+                    try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                };
+                err[0] = "dns";
+            } else err[0] = "http-404";
+            return null;
+        };
+        y.dl.shutdown(); y.dl = new PresenceCore.Downloader(y.home, flap, new PortableIncoming(y.home.resolve("incoming")), y.clock, y.tune, y.engine, y.energy, null); y.kick(); y.settle();
+        check(y.fetch.urls.size() == 2 && y.sched().failures == 1, "a network return during a deferred pass was lost: " + y.fetch.urls.size() + " " + y.schedule());
+        y.close();
+        ok("C2 A4: a network loss before any server answered gives the reservation back and resumes on the next change, also when it returned during the pass; an answered attempt counts");
+    }
     static void unusablePublisher() throws Exception {
         World w = new World("unusable", U1);
         PresenceCore.Incoming never = new PresenceCore.Incoming() {
@@ -561,7 +619,7 @@ public final class PresenceHostTest {
         System.out.println("PoCol Android presence logic on the host JVM (SIMULATED platform: portable publisher, fake HTTPS; the Os publisher, TLS, FileObserver and power checks run in the emulator tests)");
         json(); closedGatesFetchNothing(); filesMustAgree(); allUrlsRandomOrderAndGaps(); scheduleBoundsRetriesAcrossRestarts(); scheduleFileSafety(); scheduleRaces();
         cancellationAndLatency(); noPublicationAfterTheGateCloses(); responses(); manualImport();
-        eventsNotPolling(); freshStatusRequired(); adoptionVersusClosure(); energyRestrictions(); recheckAndLatches(); unusablePublisher(); droppedRequests(); replies(); screens();
+        eventsNotPolling(); freshStatusRequired(); adoptionVersusClosure(); energyRestrictions(); recheckAndLatches(); networkLossIsADeferral(); unusablePublisher(); droppedRequests(); replies(); screens();
         for (String m : measures) System.out.println("measure " + m);
         System.out.println(String.format(java.util.Locale.ROOT, "measure host-JVM: test run %.1f s wall, main-thread CPU %.0f ms", (System.nanoTime() - t0) / 1e9, (java.lang.management.ManagementFactory.getThreadMXBean().getCurrentThreadCpuTime() - cpu0) / 1e6));
         System.out.println("PASS " + passed + " Android presence checks");

@@ -105,48 +105,80 @@ public final class EmulatorTests extends Instrumentation {
 
     // ---- A6: publication ----------------------------------------------------------------------------------------
     private void publication() throws Exception {
-        File home = fresh("pub"); String inc = privateDir(home, "incoming");
-        byte[] doc = "{\"signed\":\"document\"}".getBytes(StandardCharsets.UTF_8); String[] e = {""};
-        PresenceAndroid.OsIncoming p = new PresenceAndroid.OsIncoming(inc);
+        // The app runs in its SELinux domain (untrusted_app) under an enforcing policy: what follows is what devices do.
+        String enforce = shell("getenforce");
+        check("Enforcing".equals(enforce), "SELinux is not enforcing on this image: " + enforce);
+        line("measure emulator: SELinux " + enforce + ", API " + Build.VERSION.SDK_INT + "; publication path: " + (Build.VERSION.SDK_INT >= 30 ? "renameat2 RENAME_NOREPLACE (and the locked path, forced)" : "locked check and renameat (renameat2 not used below API 30)"));
+        if (Build.VERSION.SDK_INT >= 30) publicationPath("renameat2", true);
+        publicationPath("locked", false);
+    }
+    private void publicationPath(String label, boolean renameat2) throws Exception {
+        File home = fresh("pub-" + label); String inc = privateDir(home, "incoming");
+        byte[] doc = ("{\"signed\":\"" + label + "\"}").getBytes(StandardCharsets.UTF_8); String[] e = {""};
+        PresenceAndroid.OsIncoming p = new PresenceAndroid.OsIncoming(inc); p.renameat2 = renameat2;
+        check(p.unusable() == null, label + ": the bridge's helper is missing");
         String name = p.publish(doc, "observers.", () -> true, e);
-        // AOSP sepolicy: `neverallow all_untrusted_apps file_type:file link;`. If the link is refused, publication must
-        // fail closed (nothing published, nothing left); the checks that come before the link still run below, and the
-        // test then fails with the open owner decision (A6 native helper).
-        boolean linkDenied = name == null && e[0].equals("link-denied");
-        if (linkDenied) {
-            check(new File(inc).list().length == 0, "a refused link left a file");
-            line("measure emulator: SELinux refused link(2) for this app (targetSdk " + ctx().getApplicationInfo().targetSdkVersion + "): publication fails closed");
-            check("publication-unsupported".equals(p.unusable()), "an unusable publisher is not reported before a pass: " + p.unusable());
-        } else {
-            check("observers.1.json".equals(name), "published as " + name + " (" + e[0] + ")");
-            check(Arrays.equals(Files.readAllBytes(new File(inc, name).toPath()), doc), "bytes changed");
-            check(mode(inc + "/" + name) == 0600 && Os.lstat(inc + "/" + name).st_uid == Os.getuid() && Os.lstat(inc + "/" + name).st_nlink == 1, "file not private, or a second name left: mode " + Integer.toOctalString(mode(inc + "/" + name)));
-            for (String n : new File(inc).list()) check(!n.startsWith(".pocol-dl-"), "temporary file left: " + n);
-            // A name taken at the last moment is never replaced: the next index is used.
-            p.beforeLink = root -> { try { Files.write(new File(inc, "observers.2.json").toPath(), "keep".getBytes(StandardCharsets.UTF_8)); } catch (IOException x) { throw new RuntimeException(x); } };
-            name = p.publish(doc, "observers.", () -> true, e); p.beforeLink = null;
-            check("observers.3.json".equals(name) && new String(Files.readAllBytes(new File(inc, "observers.2.json").toPath()), StandardCharsets.UTF_8).equals("keep"), "an existing name was replaced: " + name);
-        }
+        check("observers.1.json".equals(name), label + ": published as " + name + " (" + e[0] + ")");
+        check(Arrays.equals(Files.readAllBytes(new File(inc, name).toPath()), doc), label + ": bytes changed");
+        check(mode(inc + "/" + name) == 0600 && Os.lstat(inc + "/" + name).st_uid == Os.getuid() && Os.lstat(inc + "/" + name).st_nlink == 1, label + ": file not private, or a second name: mode " + Integer.toOctalString(mode(inc + "/" + name)));
+        for (String n : new File(inc).list()) check(!n.startsWith(".pocol-dl-"), label + ": temporary file left: " + n);
+        // A name taken at the last moment is never replaced: the next index is used; the same for a dangling link.
+        p.beforePublish = root -> { try { Files.write(new File(inc, "observers.2.json").toPath(), "keep".getBytes(StandardCharsets.UTF_8)); } catch (IOException x) { throw new RuntimeException(x); } };
+        name = p.publish(doc, "observers.", () -> true, e);
+        check("observers.3.json".equals(name) && new String(Files.readAllBytes(new File(inc, "observers.2.json").toPath()), StandardCharsets.UTF_8).equals("keep"), label + ": an existing name was replaced: " + name);
+        p.beforePublish = root -> { try { Os.symlink("/nonexistent-target", inc + "/observers.4.json"); } catch (Exception x) { throw new RuntimeException(x); } };
+        name = p.publish(doc, "observers.", () -> true, e);
+        check("observers.5.json".equals(name) && "/nonexistent-target".equals(Os.readlink(inc + "/observers.4.json")), label + ": a link at the name was replaced: " + name);
+        p.beforePublish = null;
         // The gate closes just before publication: nothing published, nothing left.
         int before = new File(inc).list().length;
-        e[0] = ""; check(p.publish(doc, "observers.", () -> false, e) == null && e[0].equals("gate-closed") && new File(inc).list().length == before, "published after the gate closed");
-        // The directory swapped between the write and the link: refused, nothing written into either directory.
-        p.beforeLink = root -> { try { Os.rename(inc, inc + "-moved"); Os.mkdir(inc, 0700); } catch (Exception x) { throw new RuntimeException(x); } };
-        e[0] = ""; check(p.publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-changed"), "a swapped directory was written: " + e[0]);
-        p.beforeLink = null;
-        check(new File(inc).list().length == 0, "the new directory got a file");
-        for (String n : new File(inc + "-moved").list()) check(!n.startsWith(".pocol-dl-") && !n.equals("observers.4.json"), "the moved directory got " + n);
-        // Shared, linked or missing directories are refused before anything is written.
-        Os.chmod(inc, 0750); e[0] = ""; check(p.publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-not-private"), "a group-readable directory: " + e[0]);
+        e[0] = ""; check(p.publish(doc, "observers.", () -> false, e) == null && e[0].equals("gate-closed") && new File(inc).list().length == before, label + ": published after the gate closed");
+        // The directory swapped between the write and the rename: refused, nothing written into either directory.
+        p.beforePublish = root -> { try { Os.rename(inc, inc + "-moved"); Os.mkdir(inc, 0700); } catch (Exception x) { throw new RuntimeException(x); } };
+        e[0] = ""; check(p.publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-changed"), label + ": a swapped directory was written: " + e[0]);
+        p.beforePublish = null;
+        check(new File(inc).list().length == 0, label + ": the new directory got a file");
+        for (String n : new File(inc + "-moved").list()) check(!n.startsWith(".pocol-dl-") && !n.equals("observers.6.json"), label + ": the moved directory got " + n);
+        // Shared, unusable, linked or missing directories are refused before anything is written.
+        Os.chmod(inc, 0750); e[0] = ""; check(p.publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-not-private"), label + ": a group-readable directory: " + e[0]);
+        Os.chmod(inc, 0500); e[0] = ""; check(p.publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-not-usable"), label + ": a read-only directory: " + e[0]);
         Os.chmod(inc, 0700);
-        File other = fresh("pub-link"); String target = privateDir(other, "real"); String link = new File(other, "incoming").getAbsolutePath(); Os.symlink(target, link);
-        e[0] = ""; check(new PresenceAndroid.OsIncoming(link).publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-not-plain") && new File(target).list().length == 0, "published through a link: " + e[0]);
-        e[0] = ""; check(new PresenceAndroid.OsIncoming(new File(other, "missing").getAbsolutePath()).publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-missing"), "missing: " + e[0]);
-        // Stale temporary files of this app are cleaned; nothing else is touched.
-        Files.write(new File(inc, ".pocol-dl-old.tmp").toPath(), new byte[1]); Files.write(new File(inc, "notes.tmp").toPath(), new byte[1]);
+        File other = fresh("pub-link-" + label); String target = privateDir(other, "real"); String link = new File(other, "incoming").getAbsolutePath(); Os.symlink(target, link);
+        e[0] = ""; check(new PresenceAndroid.OsIncoming(link).publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-not-plain") && new File(target).list().length == 0, label + ": published through a link: " + e[0]);
+        e[0] = ""; check(new PresenceAndroid.OsIncoming(new File(other, "missing").getAbsolutePath()).publish(doc, "observers.", () -> true, e) == null && e[0].equals("incoming-missing"), label + ": missing: " + e[0]);
+        // Publishers on separate descriptors at once (the bridge's lock or renameat2): every document kept.
+        File busy = fresh("pub-busy-" + label); String bdir = privateDir(busy, "incoming");
+        int threads = 4, each = 25; java.util.concurrent.atomic.AtomicInteger failed = new java.util.concurrent.atomic.AtomicInteger();
+        List<Thread> ts = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            final int id = t;
+            Thread th = new Thread(() -> {
+                try {
+                    java.io.FileDescriptor d = Os.open(bdir, OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
+                    ParcelFileDescriptor pin = ParcelFileDescriptor.dup(d);
+                    try {
+                        for (int i = 0; i < each; i++) {
+                            String tmp = ".pocol-dl-t" + id + "-" + i + ".tmp";
+                            Files.write(new File(bdir, tmp).toPath(), (id + "-" + i).getBytes(StandardCharsets.UTF_8));
+                            int n = 1, r;
+                            while ((r = Native.publishNoReplace(pin.getFd(), tmp, "observers." + n + ".json", renameat2)) == OsConstants.EEXIST) n++;
+                            if (r != 0) failed.incrementAndGet();
+                        }
+                    } finally { pin.close(); Os.close(d); }
+                } catch (Exception x) { failed.incrementAndGet(); }
+            });
+            ts.add(th); th.start();
+        }
+        for (Thread th : ts) th.join(60000);
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String n : new File(bdir).list()) if (n.startsWith("observers.")) seen.add(new String(Files.readAllBytes(new File(bdir, n).toPath()), StandardCharsets.UTF_8));
+        check(failed.get() == 0 && seen.size() == threads * each, label + ": publishers at once lost documents: kept " + seen.size() + " of " + threads * each + ", failures " + failed.get());
+        // Stale temporary files of this app (10 minutes untouched) are cleaned; a fresh one and anything else is kept.
+        File stale = new File(inc, ".pocol-dl-old.tmp"); Files.write(stale.toPath(), new byte[1]); check(stale.setLastModified(System.currentTimeMillis() - 3600_000L), "mtime");
+        Files.write(new File(inc, ".pocol-dl-new.tmp").toPath(), new byte[1]); Files.write(new File(inc, "notes.tmp").toPath(), new byte[1]);
         e[0] = ""; String cleaned = p.publish(doc, "import.", () -> true, e);
-        check((cleaned != null || (linkDenied && e[0].equals("link-denied"))) && !new File(inc, ".pocol-dl-old.tmp").exists() && new File(inc, "notes.tmp").exists(), "cleanup");
-        if (linkDenied) throw new AssertionError("A6 not met on Android: SELinux denies link(2) to apps, so atomic no-overwrite publication needs the narrow native helper (renameat2 RENAME_NOREPLACE) awaiting the owner's approval; every other publication check above passed");
+        check(cleaned != null && !stale.exists() && new File(inc, ".pocol-dl-new.tmp").exists() && new File(inc, "notes.tmp").exists(), label + ": cleanup (" + e[0] + ")");
+        line("measure emulator: " + label + " path: collisions, a link at the name, gate closed, swapped/shared/read-only/linked/missing directory, " + threads + "x" + each + " concurrent publications: all as required");
     }
 
     // ---- the schedule on Android storage --------------------------------------------------------------------------
@@ -191,6 +223,9 @@ public final class EmulatorTests extends Instrumentation {
         check(get(ok, "/cookie", 10, e) != null && get(ok, "/after-cookie", 10, e) != null, "cookie fetches: " + e[0]);
         long t0 = SystemClock.elapsedRealtime();
         check(get(ok, "/slow", 2, e) == null && e[0].equals("deadline") && SystemClock.elapsedRealtime() - t0 < 4000, "deadline: " + e[0] + " " + (SystemClock.elapsedRealtime() - t0));
+        // After the headers, a failure is an attempt (counted), never a deferral (review C2).
+        t0 = SystemClock.elapsedRealtime();
+        check(get(ok, "/slowbody", 2, e) == null && e[0].equals("body-deadline") && SystemClock.elapsedRealtime() - t0 < 4000, "body deadline: " + e[0] + " " + (SystemClock.elapsedRealtime() - t0));
         PresenceCore.Cancel cancel = new PresenceCore.Cancel(Executors.newSingleThreadExecutor());
         String[] ce = {""}; long[] took = {0};
         Thread th = new Thread(() -> { long s = SystemClock.elapsedRealtime(); PresenceAndroid.Https.fetchUrl("https://localhost:" + ok + "/slow", null, cancel, 30, ce); took[0] = SystemClock.elapsedRealtime() - s; });
@@ -269,29 +304,61 @@ public final class EmulatorTests extends Instrumentation {
     }
 
     // ---- A4: power and data saver -----------------------------------------------------------------------------------
+    /** Battery Saver on or off: `cmd power set-mode` from API 28, the low_power setting before. */
+    private void saver(boolean on) throws IOException {
+        if (Build.VERSION.SDK_INT >= 28) shell("cmd power set-mode " + (on ? 1 : 0)); else shell("settings put global low_power " + (on ? 1 : 0));
+    }
+    private void network(boolean wifi, boolean data) throws IOException { shell("svc wifi " + (wifi ? "enable" : "disable")); shell("svc data " + (data ? "enable" : "disable")); }
     private void energy() throws Exception {
         PresenceAndroid.DeviceEnergy e = new PresenceAndroid.DeviceEnergy(ctx());
-        shell("cmd power set-mode 0"); shell("cmd netpolicy set restrict-background false");
-        check(e.restriction() == null, "restricted at rest: " + e.restriction());
+        saver(false); shell("cmd netpolicy set restrict-background false"); network(true, true);
+        check(waitFor(() -> e.restriction() == null, 20000), "restricted at rest: " + e.restriction());
         List<String> got = new ArrayList<>();
         BroadcastReceiver r = new BroadcastReceiver() { @Override public void onReceive(Context c, Intent i) { synchronized (got) { got.add(i.getAction()); } } };
         if (Build.VERSION.SDK_INT >= 33) ctx().registerReceiver(r, PresenceAndroid.DeviceEnergy.changes(), Context.RECEIVER_NOT_EXPORTED); else ctx().registerReceiver(r, PresenceAndroid.DeviceEnergy.changes());
+        // The network callback, as the service registers it, waking a downloader that has nothing to do.
+        PresenceCore.Tune t = new PresenceCore.Tune(); t.startMinSeconds = 3600; t.startMaxSeconds = 3600;
+        File home = fresh("energy");
+        PresenceCore.Downloader dl = new PresenceCore.Downloader(home.toPath(), (u, c, d, x) -> null, (d, p, o, x) -> null, new PresenceAndroid.DeviceClock(), t, () -> null, e, null);
+        android.net.ConnectivityManager.NetworkCallback cb = e.callback(dl); e.register(cb);
         try {
             // Battery Saver cannot turn on while the emulator reports AC power: run on (simulated) battery.
             shell("dumpsys battery unplug");
-            shell("cmd power set-mode 1");
+            saver(true);
             check(waitFor(() -> "battery-saver".equals(e.restriction()), 5000), "Battery Saver not seen: " + e.restriction());
-            shell("cmd power set-mode 0"); check(waitFor(() -> e.restriction() == null, 5000), "Battery Saver did not end");
+            saver(false); check(waitFor(() -> e.restriction() == null, 5000), "Battery Saver did not end");
+            // C2 A4: no usable network defers; its return is an event.
+            check(dl.drain(5), "control"); Thread.sleep(1000); long w0 = dl.wakeups.get();
+            Thread.sleep(5000);
+            long idle = dl.wakeups.get() - w0;
+            check(idle == 0, "the network callback woke the downloader with nothing changed: " + idle + " wake-ups in 5 s");
+            network(false, false);
+            check(waitFor(() -> "no-network".equals(e.restriction()), 20000), "no network not seen: " + e.restriction());
+            check(waitFor(() -> dl.wakeups.get() > w0, 10000), "the network loss did not wake the downloader");
+            network(true, true);
+            check(waitFor(() -> e.restriction() == null, 30000), "the network did not come back: " + e.restriction());
+            line("measure emulator: network callback: 0 wake-ups in 5 s while nothing changed; " + (dl.wakeups.get() - w0) + " for a network loss and return");
+            // Data Saver applies to a metered network only: tested on the metered (cellular) network when the emulator has
+            // one, and an unmetered one is never held by it.
+            android.net.ConnectivityManager cm = ctx().getSystemService(android.net.ConnectivityManager.class);
             shell("cmd netpolicy set restrict-background true");
-            check(waitFor(() -> "data-saver".equals(e.restriction()), 5000), "Data Saver not seen: " + e.restriction());
-            shell("cmd netpolicy set restrict-background false"); check(waitFor(() -> e.restriction() == null, 5000), "Data Saver did not end");
+            check(waitFor(() -> { boolean metered = cm.isActiveNetworkMetered(); String why = e.restriction(); return metered ? "data-saver".equals(why) : why == null; }, 5000), "Data Saver on the default network: " + e.restriction());
+            shell("svc wifi disable");
+            boolean cellular = waitFor(() -> cm.getActiveNetwork() != null && cm.isActiveNetworkMetered(), 20000);
+            if (cellular) check(waitFor(() -> "data-saver".equals(e.restriction()), 10000), "Data Saver on a metered network not seen: " + e.restriction());
+            line("measure emulator: Data Saver " + (cellular ? "holds downloads on the metered cellular network" : "not tested on a metered network (this image has no cellular data)") + " and never on an unmetered one");
+            shell("svc wifi enable"); shell("cmd netpolicy set restrict-background false");
+            check(waitFor(() -> e.restriction() == null, 30000), "Data Saver did not end: " + e.restriction());
             check(waitFor(() -> { synchronized (got) { return got.contains(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) && got.contains(android.net.ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED); } }, 5000), "change broadcasts not received: " + got);
             shell("dumpsys deviceidle enable"); shell("dumpsys deviceidle force-idle");
             boolean doze = waitFor(() -> "doze".equals(e.restriction()), 5000);
             shell("dumpsys deviceidle unforce");
             if (doze) line("measure emulator: Doze (forced idle) seen as a restriction");
             else line("measure emulator: Doze could not be forced on this emulator image; its check is the platform's isDeviceIdleMode");
-        } finally { shell("cmd power set-mode 0"); shell("cmd netpolicy set restrict-background false"); shell("dumpsys battery reset"); ctx().unregisterReceiver(r); }
+        } finally {
+            saver(false); shell("cmd netpolicy set restrict-background false"); network(true, true); shell("dumpsys battery reset");
+            ctx().unregisterReceiver(r); e.unregister(cb); dl.shutdown();
+        }
     }
     interface Cond { boolean ok() throws Exception; }
     private static boolean waitFor(Cond c, long ms) throws Exception { long end = SystemClock.elapsedRealtime() + ms; while (SystemClock.elapsedRealtime() < end) { if (c.ok()) return true; Thread.sleep(50); } return c.ok(); }

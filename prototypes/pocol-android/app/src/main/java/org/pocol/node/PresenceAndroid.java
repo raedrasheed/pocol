@@ -45,10 +45,10 @@ final class PresenceAndroid {
 
     /** The production downloader for the engine home `home`: real HTTPS, private publication, the device clock, power and
      *  data-saver checks; the status is the engine's own (Native.status, in this process). */
-    static PresenceCore.Downloader create(Context context, java.io.File home) {
+    static PresenceCore.Downloader create(java.io.File home, DeviceEnergy energy) {
         Path h = home.toPath();
         return new PresenceCore.Downloader(h, new Https(), new OsIncoming(home.getAbsolutePath() + "/" + PresenceCore.Files2.INCOMING),
-            new DeviceClock(), new PresenceCore.Tune(), Native::status, new DeviceEnergy(context), PresenceAndroid::syncDir);
+            new DeviceClock(), new PresenceCore.Tune(), Native::status, energy, PresenceAndroid::syncDir);
     }
 
     /** Wall time and SystemClock.elapsedRealtime (C2: monotonic, counting deep sleep). */
@@ -71,11 +71,11 @@ final class PresenceAndroid {
     }
     static void close(FileDescriptor fd) { if (fd != null) try { Os.close(fd); } catch (ErrnoException ignored) {} }
 
-    /** Owner decision C2 A4: background downloads wait while Battery Saver is on, while Data Saver restricts this app, and
-     *  while the device idles (Doze). None of these checks needs a permission. Whether the network is up or metered would
-     *  need ACCESS_NETWORK_STATE, which this app does not hold (not added: it needs the owner's approval); without it a
-     *  request with no network fails at once and counts as a failed pass, and Data Saver on holds every download, metered
-     *  or not (fewer downloads, never more). */
+    /** Owner decision C2 A4 (ACCESS_NETWORK_STATE approved 2026-12-07): background downloads wait while no usable network
+     *  is available (none, no internet capability, or not validated: a captive portal), while Data Saver restricts this
+     *  app on a metered network, while Battery Saver is on, and while the device idles (Doze, light Doze from API 33).
+     *  Only availability, validation and metering are read: no network name, identifier, address or location, and
+     *  nothing is kept or sent. A deferral uses no reservation and counts as no failure (PresenceCore). */
     static final class DeviceEnergy implements PresenceCore.Energy {
         private final PowerManager power; private final ConnectivityManager net;
         DeviceEnergy(Context c) { power = c.getSystemService(PowerManager.class); net = c.getSystemService(ConnectivityManager.class); }
@@ -84,11 +84,21 @@ final class PresenceAndroid {
                 if (power != null && power.isPowerSaveMode()) return "battery-saver";
                 if (power != null && power.isDeviceIdleMode()) return "doze";
                 if (power != null && android.os.Build.VERSION.SDK_INT >= 33 && power.isDeviceLightIdleMode()) return "doze";
-                if (net != null && net.getRestrictBackgroundStatus() == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) return "data-saver";
-                return null;
+                return network();
             } catch (RuntimeException e) { return "unknown"; }
         }
-        /** The broadcasts that tell a restriction changed (no permission; registered by the service while it runs). */
+        /** Null when the default network can be used now; else why not. */
+        String network() {
+            if (net == null) return "no-network";
+            android.net.Network n = net.getActiveNetwork();
+            android.net.NetworkCapabilities c = n == null ? null : net.getNetworkCapabilities(n);
+            if (c == null || !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) return "no-network";
+            if (!c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return "no-network";
+            boolean metered = !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+            if (metered && net.getRestrictBackgroundStatus() == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) return "data-saver";
+            return null;
+        }
+        /** The broadcasts that tell a power or Data Saver restriction changed (no permission; the service registers them). */
         static IntentFilter changes() {
             IntentFilter f = new IntentFilter();
             f.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
@@ -100,6 +110,29 @@ final class PresenceAndroid {
         static BroadcastReceiver receiver(PresenceCore.Downloader dl) {
             return new BroadcastReceiver() { @Override public void onReceive(Context c, Intent i) { dl.onEnvironmentChanged(); } };
         }
+        /** The default network's changes, reduced to what the downloader uses (usable or not, metered or not), taken from
+         *  the callbacks' own arguments as the platform asks (no query from inside a callback): the downloader is woken only
+         *  when that changes, not at each signal-strength or link update. The decision itself (`restriction`, with Data
+         *  Saver) is made afresh by the downloader on its own thread. */
+        ConnectivityManager.NetworkCallback callback(PresenceCore.Downloader dl) {
+            return new ConnectivityManager.NetworkCallback() {
+                private String last = "";
+                private void state(String now) {
+                    synchronized (this) { if (now.equals(last)) return; last = now; }
+                    dl.onEnvironmentChanged();
+                }
+                @Override public void onCapabilitiesChanged(android.net.Network n, android.net.NetworkCapabilities c) {
+                    boolean usable = c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) && c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    boolean metered = !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                    state((usable ? "usable" : "unusable") + (metered ? "-metered" : ""));
+                }
+                @Override public void onLost(android.net.Network n) { state("lost"); }
+                // Blocked for this app (Data Saver, a firewall rule): always a check (API 29 and later).
+                @Override public void onBlockedStatusChanged(android.net.Network n, boolean blocked) { dl.onEnvironmentChanged(); }
+            };
+        }
+        void register(ConnectivityManager.NetworkCallback cb) { if (net != null) net.registerDefaultNetworkCallback(cb); }
+        void unregister(ConnectivityManager.NetworkCallback cb) { if (net != null) try { net.unregisterNetworkCallback(cb); } catch (RuntimeException ignored) {} }
     }
 
     /** Owner decision C2 A3: the engine home watched for the presence files (the marker appearing or going, the consent
@@ -202,10 +235,12 @@ final class PresenceAndroid {
             Runnable abort = () -> { tls.closeAll(); try { c.disconnect(); } catch (Throwable ignored) {} };
             Runnable unregister = cancel == null ? () -> {} : cancel.onCancel(abort);
             // Monotonic (review C2: java.util.Timer follows the wall clock, which can jump).
+            boolean[] answered = {false};
             java.util.concurrent.ScheduledFuture<?> timer = DEADLINES.schedule(() -> { expired.set(true); try { abort.run(); } catch (Throwable ignored) {} }, ms, java.util.concurrent.TimeUnit.MILLISECONDS);
             try {
                 if (cancel != null && cancel.cancelled()) { error[0] = "cancelled"; return null; }
                 int code = c.getResponseCode();
+                answered[0] = true; // the server answered: any later failure is an attempt, not a deferral
                 if (code >= 300 && code < 400) { error[0] = "redirect"; return null; }
                 if (code != 200) { error[0] = "http-" + code; return null; }
                 if (!PresenceTls.ok(c.getCipherSuite())) { error[0] = "weak-tls"; return null; }
@@ -222,6 +257,7 @@ final class PresenceAndroid {
             } finally {
                 timer.cancel(false); unregister.run();
                 if (cancel != null && cancel.cancelled() && error[0].isEmpty()) error[0] = "cancelled";
+                if (answered[0] && (error[0].equals("network") || error[0].equals("deadline") || error[0].equals("cancelled"))) error[0] = "body-" + error[0];
                 abort.run();
             }
         }
@@ -231,53 +267,44 @@ final class PresenceAndroid {
     // ---------------------------------------------------------------------------------------------------------------
     // Publication into incoming/ (owner decision C2 A6).
     // ---------------------------------------------------------------------------------------------------------------
-    /** The engine's incoming/ in app-private storage. The directory is opened once without following a link and must be a
-     *  directory owned by this app's user with no group or other access (the engine's own rule); it is then pinned: every
-     *  later path goes through /proc/self/fd/<fd>, so a rename or swap of incoming/ cannot redirect the write. The
-     *  document goes to a new private temporary file (exclusive creation, no link followed, mode 0600), synced, and is
-     *  published by a hard link to its final name, which never replaces an existing name; the temporary name is then
-     *  removed and the directory synced. Just before the link, the gate is asked again and the path is checked to still
-     *  name the pinned directory (a replaced directory is refused, not written into). Only this app's own temporary
-     *  files are ever cleaned up. */
+    /** The engine's incoming/ in app-private storage (owner decision C2 A6, with the native helper approved on
+     *  2026-12-07). The directory is opened afresh for every publication without following a link, and must be a
+     *  directory owned by this app's user with no group or other access (the engine's own rule); it is then pinned:
+     *  every later operation is relative to that descriptor (/proc/self/fd/<fd> for the temporary file, the descriptor
+     *  itself for the rename), so a rename or swap of incoming/ cannot redirect the write. The document goes to a new
+     *  private temporary file (exclusive creation, no link followed, mode 0600, one link), synced. Just before
+     *  publication the pinned directory is checked again, its path must still name it, and the gate is asked; then the
+     *  bridge renames the file to its final name without ever replacing a name (Native.publishNoReplace:
+     *  renameat2 RENAME_NOREPLACE on API 30 and later where the C library offers it, else a check and renameat under an
+     *  exclusive lock on the directory, which every publication takes); a taken name moves to the next index. The
+     *  directory is synced after. No hard link is used (Android's SELinux refuses them to apps). Only this app's own
+     *  temporary files are ever cleaned up. */
     static final class OsIncoming implements PresenceCore.Incoming {
         static final String TEMP_PREFIX = ".pocol-dl-";
         private final String dir; private final SecureRandom rng = new SecureRandom();
-        /** One publication at a time in this process (the downloader and a manual import). */
+        /** One publication at a time in this process (the downloader and a manual import); across processes the
+         *  directory lock in the bridge serializes them. */
         private static final Object ONE = new Object();
-        /** Test hook: called with the pinned path between writing the temporary file and linking it. */
-        volatile java.util.function.Consumer<String> beforeLink;
+        /** renameat2 is used only from API 30, where bionic exports it and its seccomp policy allows it (the bridge also
+         *  looks the symbol up before using it). Tests turn it off to run the locked path. */
+        volatile boolean renameat2 = android.os.Build.VERSION.SDK_INT >= 30;
+        /** Test hook: called with the pinned path between writing the temporary file and publishing it. */
+        volatile java.util.function.Consumer<String> beforePublish;
         OsIncoming(String dir) { this.dir = dir; }
-        /** The platform refused link(2) (AOSP SELinux forbids hard links to every untrusted app). */
-        static volatile boolean linkRefused;
-        /** Review C2: whether publication can work at all, known before any request: a first refused link answers it;
-         *  until then a probe in the pinned directory finds out (a temporary file linked to a second temporary name,
-         *  both removed). */
+        /** The bridge's helper is present (a library without it cannot publish: nothing is requested then). */
+        private static volatile Boolean helper;
         @Override public String unusable() {
-            if (linkRefused) return "publication-unsupported";
-            FileDescriptor d = null, f = null; ParcelFileDescriptor pin = null; String a = null, b = null; boolean linking = false;
-            try {
-                d = Os.open(dir, OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK | CLOEXEC, 0);
-                if (privateDir(Os.fstat(d)) != null) return null; // the publication itself reports this
-                pin = ParcelFileDescriptor.dup(d); String root = "/proc/self/fd/" + pin.getFd();
-                a = root + "/" + TEMP_PREFIX + hex(8) + ".tmp"; b = root + "/" + TEMP_PREFIX + hex(8) + ".tmp";
-                f = Os.open(a, OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW | CLOEXEC, 0600);
-                linking = true; Os.link(a, b);
-                return null;
-            } catch (ErrnoException e) {
-                // Only the link itself tells: a temporary file that cannot be created is the publication's own error.
-                if (linking && (e.errno == OsConstants.EACCES || e.errno == OsConstants.EPERM)) { linkRefused = true; return "publication-unsupported"; }
-                return null;
-            } catch (IOException | RuntimeException e) {
-                return null;
-            } finally {
-                close(f);
-                for (String x : new String[]{a, b}) if (x != null) try { Os.remove(x); } catch (ErrnoException ignored) {}
-                if (pin != null) try { pin.close(); } catch (IOException ignored) {}
-                close(d);
+            Boolean h = helper;
+            if (h == null) {
+                // An invalid descriptor: the helper answers EINVAL before any system call.
+                try { h = Native.publishNoReplace(-1, "a", "b", false) == OsConstants.EINVAL; } catch (UnsatisfiedLinkError | RuntimeException e) { h = false; }
+                helper = h;
             }
+            return h ? null : "publication-unsupported";
         }
         public String publish(byte[] doc, String prefix, BooleanSupplier stillOpen, String[] error) {
             if (doc == null || doc.length > PresenceCore.Tune.MAX_DOCUMENT) { error[0] = "too-large"; return null; }
+            if (!prefix.equals("observers.") && !prefix.equals("import.")) { error[0] = "prefix"; return null; }
             synchronized (ONE) { return publishLocked(doc, prefix, stillOpen, error); }
         }
         private String publishLocked(byte[] doc, String prefix, BooleanSupplier stillOpen, String[] error) {
@@ -294,7 +321,8 @@ final class PresenceAndroid {
                 if (names == null) { error[0] = "incoming-unreadable"; return null; }
                 cleanup(root, names);
                 long n = nextIndex(names, prefix); if (n < 0) { error[0] = "incoming-full"; return null; }
-                tmp = root + "/" + TEMP_PREFIX + hex(8) + ".tmp";
+                String tmpName = TEMP_PREFIX + hex(8) + ".tmp";
+                tmp = root + "/" + tmpName;
                 FileDescriptor f = Os.open(tmp, OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW | CLOEXEC, 0600);
                 try {
                     StructStat fs = Os.fstat(f);
@@ -302,7 +330,7 @@ final class PresenceAndroid {
                     int off = 0; while (off < doc.length) off += Os.write(f, doc, off, doc.length - off);
                     Os.fsync(f);
                 } finally { close(f); }
-                java.util.function.Consumer<String> hook = beforeLink; if (hook != null) hook.accept(root);
+                java.util.function.Consumer<String> hook = beforePublish; if (hook != null) hook.accept(root);
                 // Last: the directory (by its pinned handle, and its path still naming it), then the gate.
                 StructStat again = Os.fstat(d);
                 if (privateDir(again) != null || !same(again, st)) { error[0] = "incoming-changed"; return null; }
@@ -312,21 +340,18 @@ final class PresenceAndroid {
                 for (int k = 0; k < 8; k++, n++) {
                     if (n > PresenceCore.MAX_INDEX) { error[0] = "incoming-full"; return null; }
                     String name = prefix + n + ".json";
-                    try { Os.link(tmp, root + "/" + name); }
-                    catch (ErrnoException e) {
-                        if (e.errno == OsConstants.EEXIST) continue;
-                        if (e.errno == OsConstants.EACCES || e.errno == OsConstants.EPERM) { linkRefused = true; error[0] = "link-denied"; } else error[0] = "link";
-                        return null;
-                    }
-                    // Published. The directory sync is best effort here (it is repeated below); a directory replaced at
-                    // the last moment means the file went into the pinned, now unnamed directory the engine no longer
-                    // reads: reported, never written anywhere else.
+                    int e = Native.publishNoReplace(pin.getFd(), tmpName, name, renameat2);
+                    if (e == OsConstants.EEXIST) continue;
+                    if (e != 0) { error[0] = "publish-errno-" + e; return null; }
+                    tmp = null; // renamed: nothing to remove
+                    // Published. A directory replaced at the last moment means the file went into the pinned, now unnamed
+                    // directory the engine no longer reads: reported, never written anywhere else.
                     try { Os.fsync(d); } catch (ErrnoException ignored) {}
-                    boolean still; try { still = same(Os.lstat(dir), st); } catch (ErrnoException e) { still = false; }
+                    boolean still; try { still = same(Os.lstat(dir), st); } catch (ErrnoException x) { still = false; }
                     if (!still) { error[0] = "incoming-changed"; return null; }
                     return name;
                 }
-                error[0] = "rename"; return null;
+                error[0] = "incoming-busy"; return null;
             } catch (ErrnoException | IOException | RuntimeException e) {
                 if (error[0].isEmpty()) error[0] = "io";
                 return null;
@@ -342,6 +367,7 @@ final class PresenceAndroid {
             if (!OsConstants.S_ISDIR(st.st_mode)) return "not-plain";
             if (st.st_uid != Os.getuid()) return "other-owner";
             if ((st.st_mode & 0077) != 0) return "not-private";
+            if ((st.st_mode & 0700) != 0700) return "not-usable";
             return null;
         }
         static boolean same(StructStat a, StructStat b) { return a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
@@ -352,13 +378,14 @@ final class PresenceAndroid {
             for (String nm : names) { if (++seen > 256) break; max = Math.max(max, PresenceCore.incomingIndex(nm, prefix)); }
             return max + 1 > PresenceCore.MAX_INDEX ? -1 : max + 1;
         }
-        /** At most 16 of this app's own stale temporary files (regular files only), never anything else. */
+        /** At most 16 of this app's own stale temporary files (regular files untouched for 10 minutes, so never one that
+         *  another publication is writing), never anything else. */
         private static void cleanup(String root, String[] names) {
-            int k = 0;
+            int k = 0; long old = System.currentTimeMillis() / 1000 - 600;
             for (String nm : names) {
                 if (!nm.startsWith(TEMP_PREFIX) || !nm.endsWith(".tmp")) continue;
                 if (++k > 16) break;
-                try { if (OsConstants.S_ISREG(Os.lstat(root + "/" + nm).st_mode)) Os.remove(root + "/" + nm); } catch (ErrnoException ignored) {}
+                try { StructStat t = Os.lstat(root + "/" + nm); if (OsConstants.S_ISREG(t.st_mode) && t.st_mtime < old) Os.remove(root + "/" + nm); } catch (ErrnoException ignored) {}
             }
         }
     }

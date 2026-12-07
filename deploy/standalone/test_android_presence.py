@@ -124,6 +124,41 @@ class HostTls(unittest.TestCase):
                 server.terminate(); server.wait(10); server.stdout.close()
 
 
+class NativePublish(unittest.TestCase):
+    """Owner decision C2 A6: the bridge's no-replace publication (bridge.c pocol_publish_noreplace) built for the host
+    (glibc), with a 500 us window between the locked path's check and rename: both paths refuse every taken name; eight
+    processes at once lose nothing; and with the lock compiled out the same contention does lose documents, which shows
+    the lock is what enforces the exclusive-writer invariant."""
+    def build_and_run(self, *defines):
+        cc = shutil.which("cc")
+        jdk = pathlib.Path(shutil.which("javac") or "").resolve().parents[1] if shutil.which("javac") else None
+        if not cc or not jdk or not (jdk / "include/jni.h").is_file():
+            self.skipTest("C compiler and JDK JNI headers required")
+        with tempfile.TemporaryDirectory() as d:
+            exe = pathlib.Path(d, "publish")
+            subprocess.run([cc, "-Wall", "-Wextra", "-Werror", "-O1", *defines, "-I" + str(jdk / "include"), "-I" + str(jdk / "include/linux"),
+                            str(APP / "src/main/cpp/bridge.c"), str(ROOT / "deploy/standalone/test_android_publish.c"), "-o", str(exe),
+                            "-Wl,--unresolved-symbols=ignore-all", "-ldl"], check=True)
+            work = pathlib.Path(d, "work"); work.mkdir(mode=0o700)
+            return subprocess.run([str(exe), str(work)], capture_output=True, text=True, timeout=300)
+
+    def test_both_paths_refuse_taken_names_and_lose_nothing_under_contention(self):
+        r = self.build_and_run("-DPOCOL_PUBLISH_TEST_DELAY_US=500")
+        print(r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS native publication", r.stdout)
+
+    def test_without_the_lock_the_race_is_real(self):
+        r = self.build_and_run("-DPOCOL_PUBLISH_TEST_DELAY_US=500", "-DPOCOL_PUBLISH_TEST_NO_LOCK")
+        print(r.stdout)
+        self.assertEqual(r.returncode, 0, "the unlocked variant lost nothing: the contention test would not detect a missing lock\n" + r.stdout)
+
+    def test_the_shipped_bridge_has_no_test_switch_set(self):
+        for script in ("build-android.sh", "build-android-emulator.sh"):
+            text = (ROOT / "deploy/standalone" / script).read_text(encoding="utf-8")
+            self.assertNotIn("POCOL_PUBLISH_TEST", text, script)
+
+
 class Texts(unittest.TestCase):
     def setUp(self):
         self.rust = RUST.read_text(encoding="utf-8")
@@ -167,15 +202,20 @@ class StaticRules(unittest.TestCase):
         perms = re.findall(r'uses-permission android:name="([^"]+)"', self.manifest)
         self.assertEqual(sorted(perms), sorted(["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",
                                                 "android.permission.FOREGROUND_SERVICE_SPECIAL_USE", "android.permission.POST_NOTIFICATIONS",
-                                                "android.permission.WAKE_LOCK"]))
+                                                "android.permission.WAKE_LOCK", "android.permission.ACCESS_NETWORK_STATE"]))
         for banned in ["LocationManager", "FusedLocation", "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION", "getLastKnownLocation",
-                       "TelephonyManager", "WifiManager", "getActiveNetwork", "isActiveNetworkMetered", "ACCESS_NETWORK_STATE",
-                       "AlarmManager", "setExact", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "newWakeLock"]:
+                       "TelephonyManager", "WifiManager", "WifiInfo", "getSsid", "getBSSID", "getLinkProperties", "getTransportInfo",
+                       "NetworkInfo", "getSubscriberId", "AlarmManager", "setExact", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "newWakeLock"]:
             for name, text in self.sources.items():
                 if name == "NodeService.java" and banned == "newWakeLock":
                     continue  # the node's own wake lock (unchanged; presence adds none)
                 self.assertFalse(banned in text, f"{banned} in {name}")
         self.assertNotIn("WakeLock", self.sources["PresenceCore.java"] + self.sources["PresenceAndroid.java"])
+        # C2 A4: the network-state permission is read only for availability, validation and metering, in one place.
+        users = sorted(n for n, t in self.sources.items() if re.search(r"getActiveNetwork|getNetworkCapabilities|registerDefaultNetworkCallback", t))
+        self.assertEqual(users, ["PresenceAndroid.java"])
+        caps = set(re.findall(r"NET_CAPABILITY_[A-Z_]+", self.sources["PresenceAndroid.java"]))
+        self.assertEqual(caps, {"NET_CAPABILITY_INTERNET", "NET_CAPABILITY_VALIDATED", "NET_CAPABILITY_NOT_METERED"})
 
     def test_tls_is_never_weakened(self):
         for banned in ["X509TrustManager", "TrustManager[]", "setHostnameVerifier", "setDefaultHostnameVerifier", "ALLOW_ALL",
@@ -202,9 +242,19 @@ class StaticRules(unittest.TestCase):
 
     def test_files_are_private_and_never_followed(self):
         a = self.sources["PresenceAndroid.java"]
-        for needed in ["O_EXCL", "O_NOFOLLOW", "0600", "Os.fsync", "Os.link", "/proc/self/fd/", "same(Os.lstat(dir), st)", "(st.st_mode & 0077) != 0"]:
-            self.assertIn(needed, a, needed)
-        self.assertNotIn("Os.rename", a, "publication must never replace a name")
+        for needed in ["O_EXCL", "O_NOFOLLOW", "0600", "Os.fsync", "Native.publishNoReplace(pin.getFd()", "/proc/self/fd/", "same(Os.lstat(dir), st)",
+                       "(st.st_mode & 0077) != 0", "android.os.Build.VERSION.SDK_INT >= 30"]:
+            self.assertTrue(needed in a, needed)
+        # Owner decision A6 (2026-12-07): no hard link (Android's SELinux refuses them), and never a rename that could
+        # replace a name: publication goes through the bridge's no-replace helper only.
+        for banned in ["Os.link", "Os.rename"]:
+            self.assertFalse(banned in a, banned)
+        bridge = (APP / "src/main/cpp/bridge.c").read_text(encoding="utf-8")
+        for needed in ['dlsym(RTLD_DEFAULT, "renameat2")', "RENAME_NOREPLACE", "flock(dirfd, LOCK_EX)", "fstatat(dirfd, to, &target, AT_SYMLINK_NOFOLLOW)",
+                       "renameat(dirfd, from, dirfd, to)", "plain_name(from)", "plain_name(to)"]:
+            self.assertTrue(needed in bridge, needed)
+        self.assertNotRegex(bridge, r"syscall\s*\(", "no raw system call: availability is established through the C library, never probed")
+        self.assertNotRegex(bridge, r"\blinkat?\s*\(", "no hard link")
 
     def test_rtl_declared_and_existing_screens_pinned(self):
         self.assertIn('android:supportsRtl="true"', self.manifest)

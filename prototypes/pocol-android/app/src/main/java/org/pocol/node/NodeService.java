@@ -15,6 +15,8 @@ public final class NodeService extends Service {
     private PresenceCore.Downloader presence;
     private PresenceAndroid.Watcher presenceWatch;
     private BroadcastReceiver presenceEnergy;
+    private PresenceAndroid.DeviceEnergy presenceDevice;
+    private android.net.ConnectivityManager.NetworkCallback presenceNetwork;
     private final Messenger messages = new Messenger(new Handler(Looper.getMainLooper(), msg -> {
         if (msg.what == 1 && msg.replyTo != null) {
             Message reply = Message.obtain(null, 1);
@@ -77,12 +79,15 @@ public final class NodeService extends Service {
     private void presenceStart() {
         try {
             java.io.File home = new java.io.File(getFilesDir(), "pocol");
-            PresenceCore.Downloader dl = PresenceAndroid.create(this, home);
+            presenceDevice = new PresenceAndroid.DeviceEnergy(this);
+            PresenceCore.Downloader dl = PresenceAndroid.create(home, presenceDevice);
             presenceWatch = new PresenceAndroid.Watcher(home.getAbsolutePath(), dl); presenceWatch.start();
             presenceEnergy = PresenceAndroid.DeviceEnergy.receiver(dl);
             // System broadcasts only (power save, idle, restrict background); nothing else may send to it.
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(presenceEnergy, PresenceAndroid.DeviceEnergy.changes(), Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(presenceEnergy, PresenceAndroid.DeviceEnergy.changes());
+            // C2 A4: network availability and metering changes, filtered to what the downloader uses (no polling).
+            presenceNetwork = presenceDevice.callback(dl); presenceDevice.register(presenceNetwork);
             presence = dl; dl.start();
         } catch (RuntimeException e) { presenceStop(); }
     }
@@ -90,6 +95,7 @@ public final class NodeService extends Service {
         PresenceCore.Downloader dl = presence; presence = null;
         if (presenceWatch != null) { presenceWatch.stop(); presenceWatch = null; }
         if (presenceEnergy != null) { try { unregisterReceiver(presenceEnergy); } catch (RuntimeException ignored) {} presenceEnergy = null; }
+        if (presenceNetwork != null && presenceDevice != null) { presenceDevice.unregister(presenceNetwork); presenceNetwork = null; }
         if (dl != null) dl.shutdown();
     }
     private final Runnable renew = new Runnable() {

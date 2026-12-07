@@ -206,11 +206,11 @@ See VA-SPEC §8.24 (items 1–10). In short:
   watchdog only while a pass runs, freshness from the advancing `statusSeq`, adoption told from closure by a fresh
   status when the marker goes.
 - **A4** — Battery Saver, Doze and Data Saver hold and cancel passes (no permission). Network availability and
-  metering need `ACCESS_NETWORK_STATE`: **not added; for the owner's decision.**
+  metering needed `ACCESS_NETWORK_STATE`, then not added (approved and implemented below).
 - **A5** — `HttpsURLConnection`, platform trust and hostname verification, TLS 1.2/1.3 only on every socket, the C1
   request contract.
 - **A6** — pinned private directory (`/proc/self/fd`), exclusive no-follow 0600 temporary file, synced, path re-check,
-  publication that must never replace a name, directory sync. **Not met on Android:** AOSP SELinux forbids hard links
+  publication that must never replace a name, directory sync. **At `fd438de4`, not met on Android** (resolved below): AOSP SELinux forbids hard links
   to all untrusted apps (`neverallow all_untrusted_apps file_type:file link;`), so the `link(2)` publication fails
   closed (nothing published). As A6 requires, a narrow native helper is proposed and not implemented:
   `renameat2(RENAME_NOREPLACE)` on the pinned directory fd through the JNI bridge (API 30+ in bionic; on API 26-29
@@ -222,12 +222,100 @@ See VA-SPEC §8.24 (items 1–10). In short:
 - **A8** — `supportsRtl` declared; existing screens and dialogs pinned left to right; the presence card and dialogs
   follow the chosen language (EN/AR).
 
+
+## Decisions of 2026-12-07 (second message, after `fd438de4`)
+
+> ## Decision A6 — Android file publication
+>
+> A narrow native helper through the existing JNI bridge is approved.
+>
+> Mandatory conditions:
+>
+> - Preserve Android API 26 and later compatibility.
+> - Do not require root, elevated permissions, SELinux modifications or seccomp exemptions.
+> - Remove the dependency on hard-link publication for Android.
+> - Do not blindly probe a syscall that may terminate the node process under seccomp.
+> - Use descriptor-relative operations and verified private directory ownership and permissions.
+> - Preserve exclusive temporary-file creation, no-follow protection, bounded file sizes, atomic publication and synchronization.
+> - Never overwrite unrelated files.
+>
+> Use `renameat2(RENAME_NOREPLACE)` only where its availability and safety are established.
+>
+> For older Android versions, a descriptor-relative rename fallback is acceptable only if you demonstrate and enforce the exclusive-writer invariant across all automatic and manual publication paths. The fallback must not introduce an uncontrolled check-then-rename race.
+>
+> If this cannot be established safely, prefer a narrow, bounded, in-process JNI submission mechanism to the existing B3 worker instead of file publication.
+>
+> (The conditions for such a submission mechanism follow in the owner's message; it was not needed.)
+>
+> Do not introduce a network-accessible or privileged configuration API.
+>
+> The chosen solution must never interrupt mining, consensus, wallet operations or synchronization.
+>
+> Add actual Android runtime tests on API 26 and a current API level, including SELinux-enforcing publication, collision handling, cancellation, directory replacement and manual-import hold enforcement.
+>
+> Do not skip or weaken the currently failing A6 test.
+>
+> ## Decision A4 — Network-state permission
+>
+> Approved:
+>
+> `android.permission.ACCESS_NETWORK_STATE`
+>
+> Use it only for determining network availability, metering and applicable data restrictions.
+>
+> Requirements:
+>
+> - Defer downloads when no usable network is available.
+> - Respect Data Saver, Battery Saver and Doze.
+> - A deferred attempt must not count as a failed download.
+> - Avoid recurring polling and unnecessary wake-ups.
+> - Reuse bounded event-driven scheduling.
+> - No GPS, Wi-Fi identifiers, SSIDs, precise location or additional location permissions.
+> - No additional Wake Locks or battery exemptions.
+> - Do not persist or transmit network-identifying information.
+>
+> ## Wallet UX plan approval (separate PR after C2 is merged)
+>
+> UX-01 thousands separators (Android and Windows), UX-02 the `{"method":"max_send","to":"0x…"}` command with the
+> listed safeguards, and UX-03 the Android bottom navigation are approved for a separate branch from the main that
+> results from merging C2. Execution order: complete C2; push and obtain approval to open the PR; pass the emulator
+> and all applicable CI; obtain explicit approval to merge C2; then start the Wallet UX branch. Do not mix UX financial
+> changes with C2.
+
+### How they are implemented
+
+- **A6** — `bridge.c` `pocol_publish_noreplace` / `Native.publishNoReplace`: descriptor-relative on the pinned private
+  directory; `renameat2(RENAME_NOREPLACE)` only on API 30 and later and only when bionic exports it (`dlsym`; the
+  system call is never issued to find out); otherwise, and on a filesystem without the flag, an exclusive `flock` on
+  the directory, `fstatat` (no link followed) and `renameat`. Every creator of `observers.<n>.json` and
+  `import.<n>.json` is `OsIncoming` (downloads and manual imports; the engine only reads and removes them), each
+  publication on its own descriptor, so the lock enforces the exclusive-writer invariant; the host test shows 0 of 320
+  documents lost under eight-process contention with the lock and most of them lost without it. Hard links are gone.
+  The in-process submission alternative was not needed. The emulator job runs on API 26 and API 35: publication
+  under enforcing SELinux on both paths, collisions (a taken name, a dangling link), concurrent publishers, the gate
+  closing just before publication, a swapped directory, shared, read-only, linked and missing directories; and the
+  engine's B3 hold enforcement (`presence_client` tests) as an x86_64 Android executable. The A6 test was not skipped
+  or weakened: it now requires publication to succeed.
+- **A4** — `ACCESS_NETWORK_STATE` declared; `DeviceEnergy.network()` reads only the default network's internet,
+  validated and not-metered capabilities and the Data Saver status. Deferred before any reservation; a pass cut by a
+  restriction before any server answered gives its reservation back. A default-network callback reduced to
+  (usable, metered) changes wakes the downloader; nothing polls.
+- **Final focused review** (independent reviewers, each finding checked by two skeptics). Five findings were confirmed
+  and fixed before the push: a change arriving while a pass ran could be dropped after a deferral (now remembered and
+  checked when the pass ends; host test, verified to fail without the fix); a failure after the server's response
+  status (body cut by the network, deadline or cancellation) was treated as unreached (now `body-…`, counted; host
+  and emulator tests); the network callback queried the platform from inside the callback and ignored the blocked
+  status (now derived from the callback's arguments, `onBlockedStatusChanged` checks); the emulator job asserted the
+  engine tests before saving its evidence (all evidence is now saved first, assertions last); the host contention test
+  counted a failing publisher as a lost document (successes are now reported per process; failures and losses are
+  separate, and the no-lock control requires losses with no failures). Five other candidate findings were refuted.
+
 ## Open items for the owner
 
-1. `ACCESS_NETWORK_STATE` (a normal, install-time permission) for network-availability and metered-network checks (A4).
-2. The A6 native helper (required: publication into `incoming/` does not work on Android without it), and how to
-   treat API 26-29 (see above).
-3. The Wallet UX plan and the UX-02 wallet-engine API design (separate PR; presented for approval, not implemented).
-4. Unchanged open follow-ups: Dependabot (one high, two low, pending independent verification), B6's intermittent
+1. Approval to open the C2 pull request, then the emulator (API 26 and 35) and all applicable CI, then approval to
+   merge C2; the Wallet UX branch starts from the resulting main.
+2. Unchanged open follow-ups: Dependabot (one high, two low, pending independent verification), B6's intermittent
    equal-work convergence failure, the isolated-mining / network-partition investigation, C1's intermittent Observer
-   sustained-load test failure.
+   sustained-load test failure; and, found while porting, the C1 Windows downloader test advances its clock 13 h past
+   a 12 h wait that can carry up to 10 % jitter (13.2 h), so its last backoff check can fail about one run in six
+   (the C2 port steps 14 h).

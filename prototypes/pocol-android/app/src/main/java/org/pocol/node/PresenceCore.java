@@ -322,6 +322,8 @@ final class PresenceCore {
         private Gate lastGate = Gate.closed("not-read");
         /** The engine adopted a configuration (the marker went while the gate held) during the running pass. */
         private boolean adoptedDuringPass;
+        /** A check found a pass running (a network or power change, a file event): one more check when it ends. */
+        private boolean wokeDuringPass;
         private final Object scheduleLock = new Object();
         private final AtomicLong reservations = new AtomicLong();
         private volatile int knownFailures = -1;
@@ -463,7 +465,8 @@ final class PresenceCore {
                 if ("restricted".equals(state) && running == null) state = "idle";
                 if (closedByUser()) return;
                 if (!g.fetchWanted) { if (running != null) adoptedDuringPass = true; }
-                if (running != null) return;
+                // Review C2: a change seen while a pass runs is remembered, and checked once the pass ends.
+                if (running != null) { wokeDuringPass = true; return; }
             }
             if (!g.fetchWanted) { if (knownFailures != 0) resetFailures(reservations.get()); return; }
             synchronized (sync) {
@@ -522,7 +525,7 @@ final class PresenceCore {
             Cancel c = new Cancel(cancels);
             synchronized (sync) {
                 if (running != null || shut) return;
-                running = c; closedAt = -1; adoptedDuringPass = false;
+                running = c; closedAt = -1; adoptedDuringPass = false; wokeDuringPass = false;
                 int ms = tune.watchdogMillis;
                 watchdog = control.scheduleWithFixedDelay(guard(() -> {
                     watchdogTicks.incrementAndGet();
@@ -536,26 +539,44 @@ final class PresenceCore {
             double h = tune.backoffHours[Math.min(Math.max(failures, 1), tune.backoffHours.length) - 1];
             return h * 3600 * (1 + 0.1 * rand());
         }
+        /** Errors that mean no server answered (DNS, connection, TLS, deadline or cancellation before an answer); a failure
+         *  after the server answered carries the prefix "body-" and never counts as unreached. */
+        private static final java.util.Set<String> UNREACHED = new HashSet<>(java.util.Arrays.asList("dns", "network", "deadline", "cancelled", "tls", ""));
+        /** Gives back the reservation `mine` (only if no later pass reserved since): the schedule as it was before it. */
+        private void refund(Path path, long mine) {
+            synchronized (scheduleLock) {
+                if (reservations.get() != mine) return;
+                if (Schedule.save(path, prevNext, prevFailures, dirSync)) knownFailures = prevFailures;
+            }
+            synchronized (sync) { monoNext = clock.monoSeconds(); }
+        }
+        /** The schedule before the running pass reserved its time (pass thread and scheduleLock only). */
+        private long prevNext; private int prevFailures;
         private void pass(Cancel ct) {
-            boolean again = false;
+            boolean again = false, responded = false; long myReservation = 0; Path path = home.resolve(Files2.SCHEDULE);
             try {
                 // The marker (the engine wants a refresh) starts a pass; it lists the same URLs as the engine's status.
                 List<String> urls = Files2.markerUrls(home);
                 if (urls == null || !stillOpen(urls, true)) { skipped.incrementAndGet(); state = "idle"; return; }
                 String unusable = incoming.unusable();
                 if (unusable != null) { suspended = true; state = "suspended"; lastError = unusable; return; }
+                // C2 A4: no usable network, Data Saver on a metered network, Battery Saver or Doze: deferred, before any
+                // reservation (a deferral is never a failed download); the next network or power change checks again.
+                String held = energy == null ? null : energy.restriction();
+                if (held != null) { state = "restricted"; lastError = "deferred:" + held; return; }
                 // C1 D3: the schedule, persisted before any network activity; no safe persistence suspends downloads.
-                Path path = home.resolve(Files2.SCHEDULE); double wait;
+                double wait;
                 synchronized (scheduleLock) {
                     long now = clock.wallSeconds();
                     Schedule s = Schedule.load(path, now, tune);
+                    prevNext = s.missing ? now : s.next; prevFailures = s.missing ? 0 : s.failures;
                     if (s.rewrite && !Schedule.save(path, s.next, s.failures, dirSync)) { suspended = true; state = "suspended"; lastError = "schedule-not-saved"; return; }
                     if (!s.missing && now < s.next) {
                         synchronized (sync) { monoNext = Math.max(monoNext, clock.monoSeconds() + Math.min(s.next - now, 3600)); }
                         skipped.incrementAndGet(); state = "waiting"; again = true; return;
                     }
                     int failures = Math.min(s.failures + 1, tune.backoffHours.length); wait = backoff(failures);
-                    reservations.incrementAndGet();
+                    myReservation = reservations.incrementAndGet();
                     if (!Schedule.save(path, now + (long) Math.ceil(wait), failures, dirSync)) { suspended = true; state = "suspended"; lastError = "schedule-not-saved"; return; }
                     knownFailures = failures;
                 }
@@ -571,6 +592,8 @@ final class PresenceCore {
                     if (energy != null && energy.restriction() != null) { synchronized (sync) { cancelLocked("restricted"); } break; }
                     requests.incrementAndGet(); String[] err = {""};
                     byte[] body = fetch.fetch(order.get(i), ct, tune.requestSeconds, err);
+                    // A server answered (anything but a failure to reach one): the attempt counts from here.
+                    if (body != null || !UNREACHED.contains(err[0])) responded = true;
                     if (ct.cancelled()) break;
                     if (body == null || body.length == 0 || body.length > Tune.MAX_DOCUMENT) { rejected.incrementAndGet(); lastError = body != null && body.length == 0 ? "empty" : err[0]; continue; }
                     bytesIn.addAndGet(body.length);
@@ -580,6 +603,10 @@ final class PresenceCore {
                     else { rejected.incrementAndGet(); lastError = perr[0]; }
                 }
                 if (ct.cancelled()) { cancelledPasses.incrementAndGet(); state = "cancelled"; } else state = "idle";
+                // C2 A4: the network went (or Battery Saver, Data Saver or Doze came) before any server answered: a
+                // deferral, not a failed download. The reservation is given back, and the next change checks again.
+                String now = energy == null ? null : energy.restriction();
+                if (!responded && now != null && myReservation > 0) { refund(path, myReservation); state = "restricted"; lastError = "deferred:" + now; again = false; }
             } catch (Throwable e) { lastError = "internal:" + e.getClass().getSimpleName(); state = "idle"; }
             finally {
                 boolean adopted;
@@ -587,7 +614,7 @@ final class PresenceCore {
                     if (watchdog != null) { watchdog.cancel(false); watchdog = null; }
                     if (closedAt >= 0) lastCancelSeconds = clock.monoSeconds() - closedAt;
                     if (running == ct) running = null;
-                    adopted = adoptedDuringPass; adoptedDuringPass = false;
+                    adopted = adoptedDuringPass || wokeDuringPass; adoptedDuringPass = false; wokeDuringPass = false;
                 }
                 // Review C2: one check once a pass ran or waited. A marker still there (the engine did not adopt) schedules the
                 // next permitted pass as a single deferred check (C1 D3 backoff); an adoption resets the count; a closed

@@ -35,3 +35,15 @@ raw="$root/prototypes/pocol-android/app/src/emulatorTest/res/raw"
 mkdir -p "$raw"
 cp ca.pem "$raw/pocol_test_ca.pem"
 gradle --no-daemon -p "$root/prototypes/pocol-android" -Ppocol.emulatorTest assembleDebug assembleDebugAndroidTest
+# The engine's presence-client tests (B3 worker: manual import refused while held, incoming/ safety) as an x86_64
+# Android executable, run on the emulator by the job (Android's C library and kernel, SELinux enforcing; shell domain).
+tests="$root/prototypes/pocold/target/android-engine-tests"
+mkdir -p "$tests"
+bin=$(cargo +1.99.1 test --locked --release --no-run --target x86_64-linux-android --test presence_client \
+  --manifest-path "$root/prototypes/pocold/Cargo.toml" --message-format=json \
+  | python3 -c 'import json,sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "presence_client": print(m["executable"])' | tail -1)
+test -x "$bin"
+cp "$bin" "$tests/presence_client"

@@ -2199,14 +2199,22 @@ reports a presence client (`presence.available`), which no current build runs.
      never followed), schedule (`presence-download.json`, 1/2/4/8/12 h with 10% jitter, persisted before any request,
      corrupt → one hour, future-dated → clamped, unwritable → suspended) and the stale-reset generation are ported
      unchanged, with their tests.
-5. **Battery and data (A4).** A pass waits, and a running pass is cancelled, while Battery Saver is on, while the
-   device is in Doze (`isDeviceIdleMode`) or while Data Saver restricts this app (`getRestrictBackgroundStatus`); the
-   `ACTION_POWER_SAVE_MODE_CHANGED`, `ACTION_DEVICE_IDLE_MODE_CHANGED` and `ACTION_RESTRICT_BACKGROUND_CHANGED`
-   broadcasts (receiver not exported) re-check. None of this needs a permission, and a held pass uses no reservation.
-   Network availability and metering are **not** checked: both need `ACCESS_NETWORK_STATE`, which the app does not
-   hold and which was not added (it needs the owner's approval). The user's own actions latch downloads closed per
-   reason (withdraw, mining off, wallet only, stopping), each lifted only by its own opposite once the engine accepted it. Without it, Data Saver on holds every download
-   (metered or not), and a request with no network fails at once and counts as a failed pass (the backoff applies).
+5. **Battery, data and network (A4; `ACCESS_NETWORK_STATE` approved 2026-12-07).** A pass waits, and a running pass is
+   cancelled, while no usable network is available (no default network, no internet capability, or not validated:
+   a captive portal), while Data Saver restricts this app on a metered network (an unmetered one is never held by it),
+   while Battery Saver is on, and while the device idles (Doze, and light Doze from API 33). Only availability,
+   validation and metering are read: no network name, SSID, identifier, address or location, and nothing is kept or
+   sent. A deferral uses no reservation and counts as no failure: it is checked before a pass reserves its time, and a
+   pass interrupted by such a restriction before any server answered gives its reservation back (the schedule as it
+   was) and resumes on the next change; a pass in which a server answered keeps it (a server answered once the response
+   status arrived: a body cut afterwards by the network, the deadline or a cancellation is reported as `body-…` and
+   counts). A change that arrives while a pass is still running is remembered and checked once the pass ends, so a
+   network that returns during a deferred pass is not missed. Changes arrive as events: the power, idle and Data Saver
+   broadcasts (receiver not exported) and the default-network callback, reduced to what the downloader uses (usable or
+   not, metered or not, taken from the callback's own arguments, never by querying from inside it; a change of this
+   app's blocked status always checks), so signal or link updates wake nothing. No polling, wake lock,
+   alarm or battery exemption. The user's own actions latch downloads closed per reason (withdraw, mining off, wallet
+   only, stopping), each lifted only by its own opposite once the engine accepted it.
 6. **HTTPS (A5).** `HttpsURLConnection` over the platform TLS stack (Conscrypt) and its default trust and hostname
    verification (no trust manager, hostname verifier or certificate exception anywhere; the release manifest has no
    network security configuration). Every socket has only TLS 1.3 and 1.2 enabled (refused when neither is
@@ -2225,26 +2233,29 @@ reports a presence client (`presence.available`), which no current build runs.
    scheduler. Doze includes light idle (API 33 and later). An overflow is a protocol error the platform never retries
    on another address, and the request's factory opens no further socket. Limit: with a system proxy (used as on
    Windows), the proxy's own CONNECT reply is read before TLS, outside that bound.
-7. **Publication (A6).** Into the engine's `incoming/` in app-private storage (`files/pocol/incoming`, created 0700 by
-   the engine; backups stay excluded). The directory is opened without following a link and must be a directory of
-   this app's uid with no group or other access; it is then pinned and every later path goes through
-   `/proc/self/fd/<fd>`. The document is written to a new temporary file (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, checked
-   private with one link) and synced; just before publication the pinned directory is checked again and its path
-   must still name it (device and inode), then the gate is asked; publication is a hard link to the final name
-   (`link(2)` never replaces a name; a taken name moves to the next index), the temporary name is removed and the
-   directory synced. A directory swapped between the write and the link is refused and nothing is written into the
-   new one. One publication at a time in the process; only this app's own temporary files are cleaned. The schedule
-   file is written the same way (0600, no link followed, synced, renamed, directory synced).
-   **Not met on Android (owner decision needed).** AOSP's SELinux policy forbids hard links to every untrusted app
-   (`system/sepolicy/private/app_neverallows.te`: `neverallow all_untrusted_apps file_type:file link;`), so `link(2)`
-   is refused on every Android version: publication fails closed (`link-denied`; nothing is published, nothing is
-   left, the pass counts as failed) and the emulator test reports A6 as not met while every other publication check
-   passes. Per A6 a narrow native helper is proposed, not implemented: `renameat2(dirfd, tmp, dirfd, name,
-   RENAME_NOREPLACE)` on the pinned directory fd through the existing JNI bridge (atomic, never replaces a name;
-   `rename` is allowed for app data files). Caveat for the decision: `renameat2` reached bionic in API 30, and on API
-   26-29 the app seccomp filter may refuse the raw syscall (it then fails closed); on those versions the only
-   path-based alternative is a rename after an `lstat` under the process lock, which never replaces a name only
-   because this process is the only writer of those names in `incoming/`.
+7. **Publication (A6; native helper approved 2026-12-07).** Into the engine's `incoming/` in app-private storage
+   (`files/pocol/incoming`, created 0700 by the engine; backups stay excluded). For every publication the directory is
+   opened afresh without following a link and must be a directory of this app's uid, readable, writable and searchable
+   by it, with no group or other access; it is then pinned, and every later operation is relative to that descriptor.
+   The document is written to a new temporary file (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, checked private with one link)
+   and synced. Just before publication the pinned directory is checked again and its path must still name it (device
+   and inode), then the gate is asked. The bridge (`bridge.c`, `Native.publishNoReplace`) then gives the file its final
+   name, never replacing one, descriptor-relative on the pinned directory:
+   - API 30 and later: `renameat2(RENAME_NOREPLACE)`, used only when the C library exports it (looked up with
+     `dlsym`, never by issuing the system call, so no seccomp policy is ever probed; bionic exports it from API 30,
+     where its seccomp policy allows it);
+   - API 26 to 29, and a filesystem without the flag: an exclusive `flock` on the directory, a check that the name is
+     free (`fstatat`, no link followed) and `renameat`. The exclusive-writer invariant: every creator of
+     `observers.<n>.json` and `import.<n>.json` is this publisher (automatic downloads and manual imports; one lock in
+     the process, the directory lock across processes, each publication opening its own descriptor since the lock
+     belongs to the open description); the engine only reads and removes those names. With the lock, eight processes
+     publishing 320 documents at once lose none; without it the same contention loses most of them (host test).
+   A taken name, or a link at it, moves to the next index. The temporary name is removed on failure and the directory
+   synced. A directory swapped before publication is refused and nothing is written into the new one; one swapped in
+   the last instant leaves the file in the pinned, now unnamed directory, reported. No hard link is used (Android's
+   SELinux forbids them to apps). Only this app's own temporary files untouched for 10 minutes are cleaned up. The
+   schedule file is written through a temporary file the same way (0600, no link followed, synced), renamed over its
+   own name, the directory synced.
 8. **Screens and languages (A8, C1 D1, D3, D5).** The Windows flow, ported: the role switch to Wallet and miner asks
    first when no answer is recorded for the current disclosure version (cancel keeps wallet only; the answer is sent
    after the engine confirms the role), an existing miner is asked once per start (Decide later writes nothing), a
@@ -2272,7 +2283,9 @@ reports a presence client (`presence.available`), which no current build runs.
    versus closure, Battery Saver / Data Saver / Doze, request-id matching and the screens' decisions; mutation-checked
    (the stale-reset generation, freshness, adoption and energy guards). Static rules (no location API or new
    permission, TLS never weakened, private no-follow files, RTL pinning, downloader in `:node` only, arm64 release).
-   Emulator (`.github/workflows/android-emulator.yml`, API 35 x86_64, test-only debug build, a test CA generated per
+   Native publication on the host (`deploy/standalone/test_android_publish.c`): both paths, collisions, a link at the
+   name, invalid names, eight concurrent processes, and the same contention without the lock losing documents.
+   Emulator (`.github/workflows/android-emulator.yml`, API 26 and API 35 x86_64, test-only debug build, a test CA generated per
    run and trusted for `localhost` only; that configuration and the x86_64 libraries come from `src/emulatorTest`, used only with
    `-Ppocol.emulatorTest`, so an ordinary debug build has neither): Os publication (permissions,
    no overwrite, swapped/shared/linked/missing directory), the schedule on device storage, HTTPS against a local TLS
@@ -2284,8 +2297,10 @@ reports a presence client (`presence.available`), which no current build runs.
 10. **Residuals (for the owner).**
     - Emulator results and screenshots come only from the emulator workflow, which runs on a pull request or dispatch
       (owner's approval); no KVM is available in the development container.
-    - The A6 native helper of item 7 (publication does not work on Android without it) and `ACCESS_NETWORK_STATE`
-      (item 5) need the owner's decision.
+    - The A6 helper and the A4 permission were approved on 2026-12-07 (items 5 and 7). Their runtime proof is the
+      emulator job on API 26 and API 35 (publication under enforcing SELinux on both paths, collisions, concurrent
+      publishers, cancellation, a swapped directory; network loss and return, Data Saver on a metered network; the
+      engine's hold enforcement run as an Android executable), which runs on a pull request or dispatch.
     - G1 drills and the G2 physical-device measurements (low-end and mid-range arm64, Android 8 and current, Wi-Fi and
       LTE, screen-off, Doze, Battery Saver, Data Saver, batterystats and TrafficStats) remain required before G3;
       emulator and host figures are not device measurements.

@@ -8,6 +8,9 @@ on:
     paths:
       - 'prototypes/pocol-android/**'
       - 'prototypes/pocold/src/mobile.rs'
+      - 'prototypes/pocold/src/node/presence/**'
+      - 'prototypes/pocold/tests/presence_client.rs'
+      - 'deploy/standalone/test_android_publish.c'
       - 'deploy/standalone/build-android-emulator.sh'
       - 'deploy/standalone/android_tls_test_server.py'
       - 'deploy/standalone/test_android_presence.py'
@@ -20,8 +23,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   emulator:
+    # Owner decision C2 A6/A7: the lowest supported API (26, Android 8.0) and a current one (35, Android 15).
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 35]
+    name: Android ${{ matrix.api }} emulator
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 110
     env:
       CARGO_BUILD_JOBS: '2'
       EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -46,7 +55,7 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal --target x86_64-linux-android
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdk" --licenses > /dev/null || true
-          "$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'emulator' 'platform-tools' 'system-images;android-35;default;x86_64'
+          "$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'emulator' 'platform-tools' "system-images;android-${{ matrix.api }};default;x86_64"
           curl --fail --location --output "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
           curl --fail --location --output "$RUNNER_TEMP/gradle.sha256" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip.sha256
           printf '%s  %s\n' "$(cat "$RUNNER_TEMP/gradle.sha256")" "$RUNNER_TEMP/gradle.zip" | sha256sum -c -
@@ -68,7 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n c2 -k 'system-images;android-35;default;x86_64' --device pixel_6
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n c2 -k "system-images;android-${{ matrix.api }};default;x86_64" --device pixel_6
           emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on > "$RUNNER_TEMP/emulator.log" 2>&1 &
           adb wait-for-device
           for i in $(seq 1 120); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 5; done
@@ -79,20 +88,34 @@ jobs:
           for p in 8443 8444 8445; do adb reverse tcp:$p tcp:$p; done
           adb install -r prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk
           adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-          adb shell am instrument -w -e tls 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests | tee "$RUNNER_TEMP/instrument.txt"
+          # Evidence is collected before any assertion, so a failing run still uploads what it saw (review C2).
+          mkdir -p evidence/screens
+          status=0
+          adb shell am instrument -w -e tls 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests > "$RUNNER_TEMP/instrument.txt" 2>&1 || status=$?
           # The screens again at a wide (tablet landscape) window size.
           adb shell wm size 2560x1600; adb shell wm density 320
-          adb shell am instrument -w -e screens wide org.pocol.wallet.test/org.pocol.node.EmulatorTests | tee -a "$RUNNER_TEMP/instrument.txt"
+          adb shell am instrument -w -e screens wide org.pocol.wallet.test/org.pocol.node.EmulatorTests >> "$RUNNER_TEMP/instrument.txt" 2>&1 || status=$?
           adb shell wm size reset; adb shell wm density reset
-          mkdir -p evidence/screens
           adb pull /sdcard/Android/data/org.pocol.wallet/files/screens evidence/ || true
           cp "$RUNNER_TEMP/instrument.txt" evidence/
-          # Both runs must report their own PASS summary; a crashed run prints none (am instrument exits 0 regardless).
+          # The engine's B3 worker on Android (bionic, the emulator's kernel, SELinux enforcing; shell domain): a manual
+          # import refused while held and never ending the hold, and incoming/ safety.
+          engine=0
+          { adb push prototypes/pocold/target/android-engine-tests/presence_client /data/local/tmp/presence_client \
+            && adb shell chmod 755 /data/local/tmp/presence_client \
+            && adb shell "cd /data/local/tmp && TMPDIR=/data/local/tmp ./presence_client --test-threads=1 --exact a_manual_import_is_refused_while_held_and_never_ends_the_hold incoming_files_are_handled_safely garbage_in_incoming_records_no_refresh the_expired_path_and_incoming_https_files"; } > "$RUNNER_TEMP/engine-tests.txt" 2>&1 || engine=$?
+          cp "$RUNNER_TEMP/engine-tests.txt" evidence/
+          cat "$RUNNER_TEMP/instrument.txt" "$RUNNER_TEMP/engine-tests.txt"
+          # All assertions after the evidence: both runs report their own PASS summary (a crashed run prints none, and
+          # am instrument exits 0 regardless), no failure line, and the four engine tests passed.
+          test "$status" -eq 0
           test "$(grep -c '^PASS ' "$RUNNER_TEMP/instrument.txt")" -eq 2
           ! grep -q -E '^FAIL |INSTRUMENTATION_FAILED|Process crashed|INSTRUMENTATION_ABORTED' "$RUNNER_TEMP/instrument.txt"
+          test "$engine" -eq 0
+          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/engine-tests.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: android-presence-emulator-${{ env.EXPECTED_COMMIT }}
+          name: android-presence-emulator-api${{ matrix.api }}-${{ env.EXPECTED_COMMIT }}
           path: evidence/
           retention-days: 30

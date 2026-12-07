@@ -84,6 +84,15 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/slow":
             time.sleep(20)
             self.send(200, b"{}")
+        elif p == "/slowbody":
+            # Headers at once, then the body stalls: a failure after the server answered.
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(20)
+            self.wfile.write(b"{}")
         else:
             self.send(404)
 
