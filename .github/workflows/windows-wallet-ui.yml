@@ -2,7 +2,7 @@ name: Windows wallet UI
 on:
   pull_request:
     branches: [main]
-    paths: ['prototypes/pocol-windows/**', 'deploy/standalone/build-windows-wallet.ps1', '.github/workflows/windows-wallet-ui.yml']
+    paths: ['prototypes/pocol-windows/**', 'deploy/standalone/build-windows-wallet.ps1', 'deploy/standalone/test_windows_presence_text.py', 'prototypes/pocold/src/node/presence/client.rs', '.github/workflows/windows-wallet-ui.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +27,9 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -ne $env:EXPECTED_COMMIT) { throw 'Unexpected source commit' }
           ./deploy/standalone/build-windows-wallet.ps1
+      - name: Presence disclosure matches the engine
+        shell: powershell
+        run: python -B deploy/standalone/test_windows_presence_text.py -v
       - name: Stage the GUI update and test evidence
         shell: powershell
         run: |
@@ -34,6 +37,7 @@ jobs:
           Copy-Item prototypes/pocold/target/release/PoCol-Wallet.exe dist/
           Copy-Item wallet-ui-tests/*.log dist/
           Copy-Item wallet-ui-tests/activity-fixture.png dist/
+          Copy-Item wallet-ui-tests/presence-*.png dist/
           Copy-Item wallet-preview.png dist/PoCol-Wallet-preview.png
           $env:EXPECTED_COMMIT | Set-Content dist/UI-SOURCE-COMMIT.txt
           $hash=(Get-FileHash dist/PoCol-Wallet.exe -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -779,7 +779,21 @@ impl Worker {
     /// B6: verifies and applies a submitted document, publishes the view, then answers.
     fn on_submit(&mut self, doc: &[u8], kind: SubmitKind) -> Submitted {
         let (now, head) = (now_s(), self.head.map_or(0, |h| h.ts));
+        // C1 D1: a manual import is judged against the hold as it stands now (an offline period that has just passed
+        // `configFetchSec`, or a clock that jumped, arms it here), not against the flag the last step left.
+        if matches!(kind, SubmitKind::Config(config::Channel::Import)) {
+            self.check_offline(now);
+        }
         let verdict = match kind {
+            // Stage 4 PR C1 (owner decision D1): a manual import (`Channel::Import`, picked up from `incoming/import.<n>.json`)
+            // is refused while beacon configurations are held. The check is made here, by the state's sole owner, in the
+            // same step that would adopt: there is no window between it and the adoption. A manual import never ends
+            // the hold either (its submitter never calls `round_succeeded`); only the administrator's `--end-hold`
+            // and a verified check-in or HTTPS round do.
+            SubmitKind::Config(config::Channel::Import) if self.st.beacon().held() => {
+                *self.counters.submitted_refused.entry("import-held").or_default() += 1;
+                Submitted::Refused("import-held")
+            }
             SubmitKind::Config(channel) => match self.st.accept_config(doc, channel, now, head) {
                 Ok(a) => {
                     self.counters.submitted_adopted += 1;
