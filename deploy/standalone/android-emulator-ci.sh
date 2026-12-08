@@ -28,6 +28,10 @@ PUSH_SECONDS="${POCOL_EMU_PUSH_SECONDS:-300}"             # push the presence_cl
 ENGINE_SECONDS="${POCOL_EMU_ENGINE_SECONDS:-480}"         # run presence_client
 ADB_SECONDS=30                                            # any other single adb command
 PIDFILE="$RUNNER_TEMP/emulator.pid"
+# One job-local Android user and AVD directory for avdmanager and the emulator alike: on the ubuntu-24.04 runner the
+# two otherwise disagree (the emulator did not list the AVD avdmanager had just created; ~/.android/avd absent).
+export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
 LOG="$EVIDENCE/emulator.log"
 
 note() { echo "[emulator-ci $(date -u +%H:%M:%S)] $*"; }
@@ -97,10 +101,16 @@ start() {
   [ -e /dev/kvm ] || fail "/dev/kvm does not exist on this runner: no hardware virtualisation, so the x86_64 emulator cannot start"
   { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || fail "/dev/kvm exists but is not readable and writable by $(id -un) (the udev rule did not apply): $(ls -l /dev/kvm)"
 
+  mkdir -p "$ANDROID_AVD_HOME"
   echo no | timeout 180 avdmanager create avd -n c2 -k "system-images;android-${api};default;x86_64" --device pixel_6 --force > "$EVIDENCE/avdmanager.txt" 2>&1 \
     || { cat "$EVIDENCE/avdmanager.txt"; fail "avdmanager could not create the AVD"; }
+  ls -la "$ANDROID_AVD_HOME" "$ANDROID_AVD_HOME/c2.avd" > "$EVIDENCE/avd-home.txt" 2>&1
+  { [ -f "$ANDROID_AVD_HOME/c2.ini" ] && [ -f "$ANDROID_AVD_HOME/c2.avd/config.ini" ]; } \
+    || { cat "$EVIDENCE/avdmanager.txt" "$EVIDENCE/avd-home.txt"; fail "avdmanager did not create c2.ini and c2.avd/config.ini in ANDROID_AVD_HOME=$ANDROID_AVD_HOME"; }
+  cp "$ANDROID_AVD_HOME/c2.ini" "$EVIDENCE/avd-c2.ini"; cp "$ANDROID_AVD_HOME/c2.avd/config.ini" "$EVIDENCE/avd-config.ini"
   timeout 60 emulator -list-avds > "$EVIDENCE/avds.txt" 2>&1 || { cat "$EVIDENCE/avds.txt"; fail "emulator -list-avds failed"; }
-  grep -qx c2 "$EVIDENCE/avds.txt" || { cat "$EVIDENCE/avds.txt"; ls -la "$HOME/.android/avd" 2>&1; fail "the emulator does not list the AVD c2 that avdmanager created (AVD home mismatch; ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-unset})"; }
+  grep -qx c2 "$EVIDENCE/avds.txt" || { cat "$EVIDENCE/avds.txt" "$EVIDENCE/avd-home.txt"; fail "the emulator does not list the AVD c2 that avdmanager created (ANDROID_AVD_HOME=$ANDROID_AVD_HOME)"; }
+  note "AVD c2 in $ANDROID_AVD_HOME, listed by the emulator"
 
   timeout 60 adb start-server || fail "the adb server did not start"
   note "starting the API $api emulator"

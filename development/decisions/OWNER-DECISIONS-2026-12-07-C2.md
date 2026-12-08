@@ -319,3 +319,8 @@ See VA-SPEC §8.24 (items 1–10). In short:
    sustained-load test failure; and, found while porting, the C1 Windows downloader test advances its clock 13 h past
    a 12 h wait that can carry up to 10 % jitter (13.2 h), so its last backoff check can fail about one run in six
    (the C2 port steps 14 h).
+3. Separate discovery and network-partition investigation (recorded 2026-12-08, not part of C2): on PR #137 at
+   `21f90ae4` the native Linux job failed once in `tests/discovery.rs:124`,
+   `a_node_asks_its_configured_peer_and_answers_inbound_peers` (expected 3 entries with 1 verified, got 2 entries with
+   1 verified; run 48026150147). C2 changes neither discovery nor that test; the next CI runs establish whether it
+   recurs. To be investigated with the isolated-mining / partition item above, without weakening the test.
