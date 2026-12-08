@@ -172,7 +172,7 @@ run() {
   { timeout "$PUSH_SECONDS" adb push prototypes/pocold/target/android-engine-tests/presence_client /data/local/tmp/presence_client \
     && a shell chmod 755 /data/local/tmp/presence_client; } > "$eng" 2>&1 || push=$?
   if [ "$push" -eq 0 ]; then
-    timeout "$ENGINE_SECONDS" adb shell "cd /data/local/tmp && TMPDIR=/data/local/tmp ./presence_client --test-threads=1 --exact a_manual_import_is_refused_while_held_and_never_ends_the_hold incoming_files_are_handled_safely garbage_in_incoming_records_no_refresh the_expired_path_and_incoming_https_files" >> "$eng" 2>&1 || engine=$?
+    timeout "$ENGINE_SECONDS" adb shell "cd /data/local/tmp && TMPDIR=/data/local/tmp ./presence_client --test-threads=1 --show-output --exact a_manual_import_is_refused_while_held_and_never_ends_the_hold incoming_files_are_handled_safely garbage_in_incoming_records_no_refresh the_expired_path_and_incoming_https_files" >> "$eng" 2>&1 || engine=$?
     [ "$engine" -ne 124 ] || echo "TIMEOUT engine tests after $ENGINE_SECONDS s" >> "$eng"
   else
     echo "NOT RUN engine tests: pushing presence_client failed or timed out after $PUSH_SECONDS s (status $push)" >> "$eng"

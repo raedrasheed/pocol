@@ -324,3 +324,30 @@ See VA-SPEC §8.24 (items 1–10). In short:
    `a_node_asks_its_configured_peer_and_answers_inbound_peers` (expected 3 entries with 1 verified, got 2 entries with
    1 verified; run 48026150147). C2 changes neither discovery nor that test; the next CI runs establish whether it
    recurs. To be investigated with the isolated-mining / partition item above, without weakening the test.
+4. Separate Observer performance investigation (recorded 2026-12-08, not part of C2; nothing changed):
+   `tests/observer.rs:1831` `sustained_load_and_floods_at_the_production_limits` needs 76.8 Challenges/s sustained
+   (0.6 x CHALLENGE_RATE 128) and measured 75.88, then 54.35 on the native Linux release job (run 48074013175). Alone
+   on a 4-vCPU Linux host it sustained exactly 128.0/s (44 105 Hellos/s offered, process CPU 40 s in 20 s, listener
+   loop at most 8.7 ms). In CI (`five-device-build.yml`) the observer test binary runs its 23 tests in parallel in one
+   process, so the 16 flooding client threads and the observer's listener compete with 22 other tests on the runner:
+   the falling, variable rate fits CPU starvation of the measurement rather than the rate limiter (which is exact when
+   alone). Next step, for separate approval: read the run's "B5 SUSTAINED" line (Hellos offered per second, CPU, loop
+   maximum) and, if confirmed, run this test by itself (`--exact`, one test thread) in CI. The threshold, the observer
+   and consensus stay unchanged.
+
+## Emulator CI corrections (2026-12-08, PR #137)
+
+- Infrastructure: bounded device steps with evidence (`android-emulator-ci.sh`), `libpulse0` for the emulator's
+  QEMU, a job-local `ANDROID_AVD_HOME`. Both API 26 and API 35 then booted; A6 publication passed under enforcing
+  SELinux on both (API 35: `renameat2` and the forced locked path).
+- Arabic dialogs were left to right: the direction was set on the dialog window only after `show()`, and the window's
+  first layout pass replaces a direction still unset when it was added with the configuration's (LTR). It is now set
+  before `show()` as well (`PresenceUi.ask` and `review`); the test's assertion is unchanged.
+- Android 8 wide screenshots: Android 8 refuses a capture larger than the physical panel, which the 2560x1600 override
+  is on the phone-sized emulator. The test retries (bounded), then on Android 8 only renders the same windows at the
+  display's full size from their view hierarchies (no system bars, said in the output). Every screenshot is now
+  checked to have the display's size, and the wide run's display to be landscape with at least 600 dp on its short side.
+- Engine FIFO case on Android: `mkfifo` failed in the shell test domain under `/data/local/tmp`. On Android only, an
+  EACCES or EPERM there is reported with its errno as a platform restriction of the test fixture and the symlink,
+  oversized, malformed and unsafe-directory cases still run; any other failure, and any failure off Android, fails the
+  test, and the FIFO rejection runs in full on Linux. The CI shows the test output (`--show-output`).

@@ -148,6 +148,9 @@ final class PresenceUi {
         dialog[0] = new AlertDialog.Builder(a).setView(a.scrollBody(body)).setCancelable(true).create();
         dialog[0].setOnDismissListener(d -> { open.remove(dialog[0]); if (!sent[0]) { sent[0] = true; if (done != null) done.accept(result[0]); } });
         open.add(dialog[0]);
+        // Set before show(): the window's first layout pass replaces a direction still unset (inherit) when it was added
+        // with the configuration's (LTR for an English device), so a direction set only after show() is lost (C2 CI).
+        if (dialog[0].getWindow() != null) dialog[0].getWindow().getDecorView().setLayoutDirection(dir());
         dialog[0].show(); a.styleDialog(dialog[0]);
         if (dialog[0].getWindow() != null) dialog[0].getWindow().getDecorView().setLayoutDirection(dir());
         return dialog[0];
@@ -199,6 +202,9 @@ final class PresenceUi {
         dialog[0] = new AlertDialog.Builder(a).setView(a.scrollBody(body)).setCancelable(true).create();
         dialog[0].setOnDismissListener(d -> { open.remove(dialog[0]); if (ok[0]) submit(doc, sha); else importing = false; });
         open.add(dialog[0]);
+        // Set before show(): the window's first layout pass replaces a direction still unset (inherit) when it was added
+        // with the configuration's (LTR for an English device), so a direction set only after show() is lost (C2 CI).
+        if (dialog[0].getWindow() != null) dialog[0].getWindow().getDecorView().setLayoutDirection(dir());
         dialog[0].show(); a.styleDialog(dialog[0]);
         if (dialog[0].getWindow() != null) dialog[0].getWindow().getDecorView().setLayoutDirection(dir());
         return dialog[0];

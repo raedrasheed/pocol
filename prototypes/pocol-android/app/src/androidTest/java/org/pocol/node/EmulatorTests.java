@@ -365,13 +365,44 @@ public final class EmulatorTests extends Instrumentation {
 
     // ---- A8: the screens --------------------------------------------------------------------------------------------
     private <T> T onMain(java.util.concurrent.Callable<T> c) { Object[] r = {null}; RuntimeException[] e = {null}; runOnMainSync(() -> { try { r[0] = c.call(); } catch (Exception x) { e[0] = new RuntimeException(x); } }); if (e[0] != null) throw e[0]; @SuppressWarnings("unchecked") T t = (T) r[0]; return t; }
-    private void screenshot(String name) throws Exception {
-        waitForIdleSync(); Thread.sleep(400);
-        Bitmap b = getUiAutomation().takeScreenshot(); check(b != null, "no screenshot");
-        String size = args.getString("screens"); if (size != null) name = name + "-" + size;
+    /** A screenshot of the display at its full (logical) size, checked against that size. `windows` are the windows on
+     *  screen, bottom first (the activity, then any dialog). Android 8 refuses a capture larger than the physical panel
+     *  (SurfaceFlinger "size mismatch"), which the wide run's 2560x1600 override is on a phone-sized emulator: there,
+     *  after bounded retries, the same windows are rendered at the display's full size from their view hierarchies (no
+     *  system bars), and the output says so. A phone-sized image never stands in for the wide one. */
+    private void screenshot(String name, View... windows) throws Exception {
+        android.util.DisplayMetrics real = new android.util.DisplayMetrics();
+        ctx().getSystemService(android.view.WindowManager.class).getDefaultDisplay().getRealMetrics(real);
+        String size = args.getString("screens");
+        if ("wide".equals(size)) {
+            int smallestDp = Math.min(real.widthPixels, real.heightPixels) * 160 / real.densityDpi;
+            check(real.widthPixels > real.heightPixels && smallestDp >= 600, "the wide run's display is not a wide one: " + real.widthPixels + "x" + real.heightPixels + " at " + real.densityDpi + " dpi");
+        }
+        Bitmap b = null; String how = "captured";
+        for (int i = 0; i < 4 && b == null; i++) { waitForIdleSync(); Thread.sleep(400 + 400L * i); b = getUiAutomation().takeScreenshot(); }
+        if (b == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.P && windows.length > 0) {
+            b = onMain(() -> render(real.widthPixels, real.heightPixels, windows));
+            how = "rendered from the app's windows (Android 8 cannot capture a display larger than its panel; no system bars)";
+        }
+        check(b != null, "no screenshot (display " + real.widthPixels + "x" + real.heightPixels + ")");
+        check(b.getWidth() == real.widthPixels && b.getHeight() == real.heightPixels, "screenshot " + b.getWidth() + "x" + b.getHeight() + " is not the display's " + real.widthPixels + "x" + real.heightPixels);
+        if (size != null) name = name + "-" + size;
         File d = ctx().getExternalFilesDir("screens"); check(d != null && (d.isDirectory() || d.mkdirs()), "screens dir");
         try (FileOutputStream o = new FileOutputStream(new File(d, name + ".png"))) { b.compress(Bitmap.CompressFormat.PNG, 100, o); }
-        line("measure emulator: screenshot " + name + ".png " + b.getWidth() + "x" + b.getHeight());
+        line("measure emulator: screenshot " + name + ".png " + b.getWidth() + "x" + b.getHeight() + " " + how);
+    }
+    private static Bitmap render(int width, int height, View... windows) {
+        Bitmap b = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(b);
+        c.drawColor(android.graphics.Color.BLACK);
+        for (View w : windows) {
+            int[] at = new int[2]; w.getLocationOnScreen(at);
+            ViewGroup.LayoutParams p = w.getLayoutParams();
+            if (p instanceof android.view.WindowManager.LayoutParams && (((android.view.WindowManager.LayoutParams) p).flags & android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0)
+                c.drawColor(android.graphics.Color.argb(Math.round(((android.view.WindowManager.LayoutParams) p).dimAmount * 255), 0, 0, 0));
+            c.save(); c.translate(at[0], at[1]); w.draw(c); c.restore();
+        }
+        return b;
     }
     private static View find(View root, java.util.function.Predicate<View> p) {
         if (p.test(root)) return root;
@@ -399,7 +430,7 @@ public final class EmulatorTests extends Instrumentation {
                 check(onMain(root::getLayoutDirection) == View.LAYOUT_DIRECTION_LTR, lang + ": the screen changed direction");
                 for (String tag : new String[]{"on", "off", "read", "import"}) { View b = onMain(() -> root.findViewWithTag(tag)); check(b != null && b.getHeight() >= a.dp(48), lang + ": button " + tag + " missing or under 48 dp"); }
                 onMain(() -> { View sv = find(root, v -> v instanceof ScrollView); if (sv != null) ((ScrollView) sv).scrollTo(0, card.getTop()); return null; });
-                screenshot("settings-presence-" + lang);
+                screenshot("settings-presence-" + lang, root);
                 // The consent question: two equal choices, neither preselected; closing sends nothing.
                 List<String> choices = new ArrayList<>();
                 AlertDialog d = onMain(() -> a.presence.ask("startup", c -> choices.add(String.valueOf(c))));
@@ -409,7 +440,7 @@ public final class EmulatorTests extends Instrumentation {
                 check(on != null && off != null && on.getWidth() == off.getWidth() && on.getHeight() == off.getHeight(), lang + ": the two choices differ in size");
                 check(!onMain(on::isFocused) && !onMain(off::isFocused), lang + ": a choice is preselected");
                 check(onMain(dr::getLayoutDirection) == want, lang + ": dialog direction");
-                screenshot("consent-" + lang);
+                screenshot("consent-" + lang, root, dr);
                 onMain(() -> { d.cancel(); return null; }); waitForIdleSync();
                 check(choices.equals(Arrays.asList("null")), lang + ": closing gave " + choices);
                 // The review of a manual import: the SHA-256 of the exact bytes, left to right in either language.
@@ -418,7 +449,7 @@ public final class EmulatorTests extends Instrumentation {
                 waitForIdleSync();
                 View sha = onMain(() -> rv.getWindow().getDecorView().findViewWithTag("sha"));
                 check(sha != null && ((TextView) sha).getText().toString().equals(PresenceModel.sha256(doc)) && onMain(sha::getLayoutDirection) == View.LAYOUT_DIRECTION_LTR, lang + ": SHA-256 shown wrongly");
-                screenshot("import-review-" + lang);
+                screenshot("import-review-" + lang, root, rv.getWindow().getDecorView());
                 onMain(() -> { rv.cancel(); return null; }); waitForIdleSync();
             }
             // The role switch waits for an answer: cancel keeps wallet only; "Don't share" switches, then sends off.
