@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Stage 4 PR C2: the device part of the Android emulator job (.github/workflows/android-emulator.yml), CI
+# infrastructure only. Every wait is bounded, the emulator's own output is streamed into the CI log while it starts
+# and kept as evidence, and evidence is collected whatever happened before.
+#
+#   android-emulator-ci.sh start API   create the AVD, start the emulator, wait (bounded) for adb, boot and the
+#                                      package manager; fails at once, with the emulator's output, if it exits
+#   android-emulator-ci.sh run         the instrumentation (two runs) and the engine's presence_client tests, each
+#                                      bounded; evidence saved first, then the same assertions as before
+#   android-emulator-ci.sh collect     (if: always()) adb state, device properties, logcat, screenshots, the test
+#                                      outputs and the emulator log; stops the emulator; never fails the job
+#
+# Nothing here changes what is tested: SELinux stays enforcing, no test is skipped and no assertion is relaxed.
+set -uo pipefail
+
+: "${ANDROID_HOME:?Android SDK required}"
+: "${RUNNER_TEMP:?RUNNER_TEMP required}"
+export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+
+EVIDENCE="${POCOL_EVIDENCE:-evidence}"
+DEVICE_SECONDS="${POCOL_EMU_DEVICE_SECONDS:-300}"         # the emulator registers with adb as "device"
+BOOT_SECONDS="${POCOL_EMU_BOOT_SECONDS:-600}"             # sys.boot_completed
+PM_SECONDS="${POCOL_EMU_PM_SECONDS:-120}"                 # the package manager answers
+INSTALL_SECONDS="${POCOL_EMU_INSTALL_SECONDS:-600}"       # each adb install
+INSTRUMENT_SECONDS="${POCOL_EMU_INSTRUMENT_SECONDS:-1500}" # the main instrumentation run
+WIDE_SECONDS="${POCOL_EMU_WIDE_SECONDS:-600}"             # the wide-screen screenshot run
+PUSH_SECONDS="${POCOL_EMU_PUSH_SECONDS:-300}"             # push the presence_client test binary
+ENGINE_SECONDS="${POCOL_EMU_ENGINE_SECONDS:-480}"         # run presence_client
+ADB_SECONDS=30                                            # any other single adb command
+PIDFILE="$RUNNER_TEMP/emulator.pid"
+LOG="$EVIDENCE/emulator.log"
+
+note() { echo "[emulator-ci $(date -u +%H:%M:%S)] $*"; }
+fail() { echo "::error::$*"; note "FAILED: $*"; exit 1; }
+a() { timeout "$ADB_SECONDS" adb "$@"; }
+emulator_pid() { cat "$PIDFILE" 2>/dev/null; }
+alive() { local p; p=$(emulator_pid) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+device_up() { [ "$(a get-state 2>/dev/null | tr -d '\r')" = device ]; }
+booted() { [ "$(a shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
+pm_ready() { a shell pm path android 2>/dev/null | grep -q '^package:'; }
+
+# New lines of the emulator's output since the last call, into the CI log.
+shown=0
+stream() {
+  [ -f "$LOG" ] || return 0
+  local n; n=$(wc -l < "$LOG")
+  if [ "$n" -gt "$shown" ]; then sed -n "$((shown + 1)),${n}p" "$LOG" | sed 's/^/  emulator| /'; shown=$n; fi
+}
+
+# wait_until LABEL SECONDS COMMAND...: polls COMMAND every 5 s, streaming the emulator's output; fails at once when the
+# emulator process has exited (with its exit status and output), or when SECONDS have passed.
+wait_until() {
+  local label=$1 seconds=$2; shift 2
+  local begin=$SECONDS end=$((SECONDS + seconds)) next=$((SECONDS + 30)) st p
+  note "waiting for $label (at most $seconds s)"
+  while :; do
+    stream
+    if "$@"; then note "$label after $((SECONDS - begin)) s"; return 0; fi
+    if ! alive; then
+      p=$(emulator_pid); st=unknown
+      if [ -n "$p" ] && wait "$p" 2>/dev/null; then st=0; else st=$?; fi
+      stream
+      fail "the emulator process exited (status $st) while waiting for $label; its output is above and in $LOG"
+    fi
+    [ "$SECONDS" -lt "$end" ] || { stream; a devices -l || true; fail "$label did not happen within $seconds s (the emulator is still running)"; }
+    if [ "$SECONDS" -ge "$next" ]; then
+      note "still waiting for $label: $((SECONDS - begin)) s; adb sees: $(a devices 2>&1 | tail -n +2 | tr '\n\t' '; ' || true)"
+      next=$((SECONDS + 30))
+    fi
+    sleep 5
+  done
+}
+
+start() {
+  local api=${1:?API level required}
+  mkdir -p "$EVIDENCE/screens"
+  echo "::group::Host, KVM and emulator"
+  {
+    echo "api $api"; uname -a; echo "cpus $(nproc)"; free -m
+    ls -l /dev/kvm 2>&1
+    echo "cpu virtualisation flags (vmx/svm) on $(grep -c -E 'vmx|svm' /proc/cpuinfo) cpu(s)"
+    emulator -version 2>&1 | head -n 1
+    echo "emulator -accel-check:"; timeout 60 emulator -accel-check 2>&1
+  } 2>&1 | tee "$EVIDENCE/host.txt"
+  echo "::endgroup::"
+  # The x86_64 emulator refuses to start without hardware acceleration (it exits in about a second with "x86_64
+  # emulation currently requires hardware acceleration!"): say so instead of waiting for a device that never comes.
+  [ -e /dev/kvm ] || fail "/dev/kvm does not exist on this runner: no hardware virtualisation, so the x86_64 emulator cannot start"
+  { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || fail "/dev/kvm exists but is not readable and writable by $(id -un) (the udev rule did not apply): $(ls -l /dev/kvm)"
+
+  echo no | timeout 180 avdmanager create avd -n c2 -k "system-images;android-${api};default;x86_64" --device pixel_6 --force > "$EVIDENCE/avdmanager.txt" 2>&1 \
+    || { cat "$EVIDENCE/avdmanager.txt"; fail "avdmanager could not create the AVD"; }
+  timeout 60 emulator -list-avds > "$EVIDENCE/avds.txt" 2>&1 || true
+  grep -qx c2 "$EVIDENCE/avds.txt" || { cat "$EVIDENCE/avds.txt"; fail "the emulator does not list the AVD c2 that avdmanager created (AVD home mismatch)"; }
+
+  timeout 60 adb start-server || fail "the adb server did not start"
+  note "starting the API $api emulator"
+  nohup emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on > "$LOG" 2>&1 &
+  echo $! > "$PIDFILE"
+  echo "::group::Emulator startup"
+  wait_until "the emulator to register with adb" "$DEVICE_SECONDS" device_up
+  wait_until "boot completion" "$BOOT_SECONDS" booted
+  wait_until "the package manager" "$PM_SECONDS" pm_ready
+  stream
+  echo "::endgroup::"
+  local k
+  for k in window_animation_scale transition_animation_scale animator_duration_scale; do
+    a shell settings put global "$k" 0 || fail "settings put global $k 0 failed"
+  done
+  { echo "sdk $(a shell getprop ro.build.version.sdk | tr -d '\r')"; echo "selinux $(a shell getenforce | tr -d '\r')"; } | tee "$EVIDENCE/device.txt"
+  note "emulator ready"
+}
+
+run() {
+  mkdir -p "$EVIDENCE/screens"
+  alive || fail "the emulator is not running (see the start step)"
+  device_up || fail "adb does not see the emulator as a device"
+  local tls=$RUNNER_TEMP/tls.log
+  python3 deploy/standalone/android_tls_test_server.py "$RUNNER_TEMP/certs" > "$tls" 2>&1 &
+  local server=$! port
+  for port in 8443 8444 8445; do
+    for _ in $(seq 1 30); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; kill -0 "$server" 2>/dev/null || break; sleep 1; done
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || { cat "$tls"; fail "the local TLS test server is not listening on $port"; }
+    a reverse "tcp:$port" "tcp:$port" || fail "adb reverse $port failed"
+  done
+  timeout "$INSTALL_SECONDS" adb install -r prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk || fail "installing the app failed or timed out"
+  timeout "$INSTALL_SECONDS" adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || fail "installing the instrumentation failed or timed out"
+
+  # Evidence is collected before any assertion, so a failing run still uploads what it saw (review C2).
+  local status=0 wide=0 engine=0 display=0 push=0
+  local out=$RUNNER_TEMP/instrument.txt eng=$RUNNER_TEMP/engine-tests.txt
+  note "instrumentation (at most $INSTRUMENT_SECONDS s)"
+  timeout "$INSTRUMENT_SECONDS" adb shell am instrument -w -e tls 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests > "$out" 2>&1 || status=$?
+  [ "$status" -ne 124 ] || { echo "TIMEOUT instrumentation after $INSTRUMENT_SECONDS s" >> "$out"; a shell am force-stop org.pocol.wallet || true; }
+  # The screens again at a wide (tablet landscape) window size.
+  # Review C2: a failed size or density change fails the job (as under the old set -e), so phone-size screens never
+  # pass as the wide run; the wide run is not started without it.
+  { a shell wm size 2560x1600 && a shell wm density 320; } || display=$?
+  if [ "$display" -eq 0 ]; then
+    note "wide-screen instrumentation (at most $WIDE_SECONDS s)"
+    timeout "$WIDE_SECONDS" adb shell am instrument -w -e screens wide org.pocol.wallet.test/org.pocol.node.EmulatorTests >> "$out" 2>&1 || wide=$?
+    [ "$wide" -ne 124 ] || { echo "TIMEOUT wide-screen instrumentation after $WIDE_SECONDS s" >> "$out"; a shell am force-stop org.pocol.wallet || true; }
+  else
+    echo "NOT RUN wide-screen instrumentation: wm size/density failed ($display)" >> "$out"
+  fi
+  { a shell wm size reset && a shell wm density reset; } || { [ "$display" -ne 0 ] || display=1; }
+  timeout 120 adb pull /sdcard/Android/data/org.pocol.wallet/files/screens "$EVIDENCE/" || true
+  cp "$out" "$EVIDENCE/"
+  # The engine's B3 worker on Android (bionic, the emulator's kernel, SELinux enforcing; shell domain): a manual
+  # import refused while held and never ending the hold, and incoming/ safety.
+  note "engine presence_client tests (at most $ENGINE_SECONDS s)"
+  # The test binary carries debug information (tens of MB): its push has its own bound, reported separately.
+  { timeout "$PUSH_SECONDS" adb push prototypes/pocold/target/android-engine-tests/presence_client /data/local/tmp/presence_client \
+    && a shell chmod 755 /data/local/tmp/presence_client; } > "$eng" 2>&1 || push=$?
+  if [ "$push" -eq 0 ]; then
+    timeout "$ENGINE_SECONDS" adb shell "cd /data/local/tmp && TMPDIR=/data/local/tmp ./presence_client --test-threads=1 --exact a_manual_import_is_refused_while_held_and_never_ends_the_hold incoming_files_are_handled_safely garbage_in_incoming_records_no_refresh the_expired_path_and_incoming_https_files" >> "$eng" 2>&1 || engine=$?
+    [ "$engine" -ne 124 ] || echo "TIMEOUT engine tests after $ENGINE_SECONDS s" >> "$eng"
+  else
+    echo "NOT RUN engine tests: pushing presence_client failed or timed out after $PUSH_SECONDS s (status $push)" >> "$eng"
+  fi
+  cp "$eng" "$EVIDENCE/"
+  cp "$tls" "$EVIDENCE/tls-server.log" 2>/dev/null || true
+  kill "$server" 2>/dev/null || true
+  cat "$out" "$eng"
+  # All assertions after the evidence: both runs exited and report their own PASS summary (a crashed run prints none,
+  # and am instrument exits 0 regardless), no failure line, and the four engine tests passed.
+  note "exit statuses: instrumentation $status, display size $display, wide-screen $wide, engine push $push, engine $engine (124 = timed out)"
+  [ "$status" -eq 0 ] || fail "the instrumentation run ended with status $status"
+  [ "$display" -eq 0 ] || fail "changing or resetting the display size or density failed (status $display)"
+  [ "$wide" -eq 0 ] || fail "the wide-screen run ended with status $wide"
+  [ "$push" -eq 0 ] || fail "pushing the engine test binary failed (status $push)"
+  [ "$(grep -c '^PASS ' "$out")" -eq 2 ] || fail "expected two PASS summaries"
+  ! grep -q -E '^FAIL |INSTRUMENTATION_FAILED|Process crashed|INSTRUMENTATION_ABORTED' "$out" || fail "the instrumentation reported a failure"
+  [ "$engine" -eq 0 ] || fail "the engine tests ended with status $engine"
+  grep -q 'test result: ok. 4 passed' "$eng" || fail "the four engine tests did not all pass"
+  note "all emulator tests passed"
+}
+
+collect() {
+  mkdir -p "$EVIDENCE/screens"
+  {
+    echo "emulator process: $(alive && echo "running (pid $(emulator_pid))" || echo "not running")"
+    echo "adb devices:"; a devices -l 2>&1
+  } > "$EVIDENCE/adb.txt" 2>&1
+  if device_up; then
+    a shell getprop > "$EVIDENCE/getprop.txt" 2>&1
+    a shell getenforce >> "$EVIDENCE/adb.txt" 2>&1
+    timeout 120 adb logcat -d -v threadtime > "$EVIDENCE/logcat.txt" 2>&1
+    timeout 60 adb logcat -d -b crash -v threadtime > "$EVIDENCE/logcat-crash.txt" 2>&1
+    [ -n "$(ls -A "$EVIDENCE/screens" 2>/dev/null)" ] || timeout 120 adb pull /sdcard/Android/data/org.pocol.wallet/files/screens "$EVIDENCE/" > /dev/null 2>&1
+  else
+    echo "no device: logcat and screenshots unavailable" >> "$EVIDENCE/adb.txt"
+  fi
+  for f in instrument.txt engine-tests.txt; do [ -f "$RUNNER_TEMP/$f" ] && [ ! -f "$EVIDENCE/$f" ] && cp "$RUNNER_TEMP/$f" "$EVIDENCE/"; done
+  [ -f "$RUNNER_TEMP/tls.log" ] && [ ! -f "$EVIDENCE/tls-server.log" ] && cp "$RUNNER_TEMP/tls.log" "$EVIDENCE/tls-server.log"
+  timeout 10 sudo -n dmesg 2>/dev/null | grep -i -E 'kvm|oom|killed process' | tail -n 50 > "$EVIDENCE/host-dmesg.txt"
+  if alive; then
+    a emu kill > /dev/null 2>&1
+    for _ in $(seq 1 20); do alive || break; sleep 1; done
+    alive && kill "$(emulator_pid)" 2>/dev/null
+  fi
+  echo "::group::Emulator log (last 100 lines)"; tail -n 100 "$LOG" 2>/dev/null; echo "::endgroup::"
+  echo "::group::Evidence"; ls -la "$EVIDENCE" "$EVIDENCE/screens" 2>&1; cat "$EVIDENCE/adb.txt"; echo "::endgroup::"
+  return 0
+}
+
+case "${1:-}" in
+  start) shift; start "$@" ;;
+  run) run ;;
+  collect) collect; exit 0 ;;
+  *) echo "usage: $0 start API | run | collect" >&2; exit 2 ;;
+esac

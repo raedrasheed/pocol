@@ -1,7 +1,8 @@
 name: Android presence emulator tests
-# Stage 4 PR C2 (owner decision C2 A7): the TEST-ONLY x86_64 debug build on an Android 15 (API 35) emulator. The
-# release APK is built elsewhere (five-device-build.yml) and stays arm64-v8a only; this job's test CA is generated per
-# run and trusted by the debug build for localhost only. Physical-device testing (G1/G2) is not replaced by this job.
+# Stage 4 PR C2 (owner decision C2 A7): the TEST-ONLY x86_64 debug build on Android 8.0 (API 26) and Android 15
+# (API 35) emulators. The release APK is built elsewhere (five-device-build.yml) and stays arm64-v8a only; this job's
+# test CA is generated per run and trusted by the debug build for localhost only. Physical-device testing (G1/G2) is
+# not replaced by this job.
 on:
   pull_request:
     branches: [main]
@@ -12,6 +13,7 @@ on:
       - 'prototypes/pocold/tests/presence_client.rs'
       - 'deploy/standalone/test_android_publish.c'
       - 'deploy/standalone/build-android-emulator.sh'
+      - 'deploy/standalone/android-emulator-ci.sh'
       - 'deploy/standalone/android_tls_test_server.py'
       - 'deploy/standalone/test_android_presence.py'
       - '.github/workflows/android-emulator.yml'
@@ -72,47 +74,22 @@ jobs:
           unzip -l "$apk" | grep -q 'lib/x86_64/libpocold.so'
           ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/'
           test ! -e prototypes/pocol-android/app/src/main/res/raw/pocol_test_ca.pem
-      - name: Run the emulator tests
+      # Every device wait is bounded inside the script (adb registration, boot, package manager, installs, each
+      # instrumentation run, the engine tests); the step timeouts are a second bound. The emulator's own output is
+      # streamed into the log while it starts, and a start that exits fails at once with that output.
+      - name: Start the emulator
+        timeout-minutes: 20
         shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n c2 -k "system-images;android-${{ matrix.api }};default;x86_64" --device pixel_6
-          emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          adb wait-for-device
-          for i in $(seq 1 120); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 5; done
-          [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]
-          adb shell settings put global window_animation_scale 0; adb shell settings put global transition_animation_scale 0; adb shell settings put global animator_duration_scale 0
-          python3 deploy/standalone/android_tls_test_server.py "$RUNNER_TEMP/certs" > "$RUNNER_TEMP/tls.log" 2>&1 &
-          sleep 2
-          for p in 8443 8444 8445; do adb reverse tcp:$p tcp:$p; done
-          adb install -r prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk
-          adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-          # Evidence is collected before any assertion, so a failing run still uploads what it saw (review C2).
-          mkdir -p evidence/screens
-          status=0
-          adb shell am instrument -w -e tls 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests > "$RUNNER_TEMP/instrument.txt" 2>&1 || status=$?
-          # The screens again at a wide (tablet landscape) window size.
-          adb shell wm size 2560x1600; adb shell wm density 320
-          adb shell am instrument -w -e screens wide org.pocol.wallet.test/org.pocol.node.EmulatorTests >> "$RUNNER_TEMP/instrument.txt" 2>&1 || status=$?
-          adb shell wm size reset; adb shell wm density reset
-          adb pull /sdcard/Android/data/org.pocol.wallet/files/screens evidence/ || true
-          cp "$RUNNER_TEMP/instrument.txt" evidence/
-          # The engine's B3 worker on Android (bionic, the emulator's kernel, SELinux enforcing; shell domain): a manual
-          # import refused while held and never ending the hold, and incoming/ safety.
-          engine=0
-          { adb push prototypes/pocold/target/android-engine-tests/presence_client /data/local/tmp/presence_client \
-            && adb shell chmod 755 /data/local/tmp/presence_client \
-            && adb shell "cd /data/local/tmp && TMPDIR=/data/local/tmp ./presence_client --test-threads=1 --exact a_manual_import_is_refused_while_held_and_never_ends_the_hold incoming_files_are_handled_safely garbage_in_incoming_records_no_refresh the_expired_path_and_incoming_https_files"; } > "$RUNNER_TEMP/engine-tests.txt" 2>&1 || engine=$?
-          cp "$RUNNER_TEMP/engine-tests.txt" evidence/
-          cat "$RUNNER_TEMP/instrument.txt" "$RUNNER_TEMP/engine-tests.txt"
-          # All assertions after the evidence: both runs report their own PASS summary (a crashed run prints none, and
-          # am instrument exits 0 regardless), no failure line, and the four engine tests passed.
-          test "$status" -eq 0
-          test "$(grep -c '^PASS ' "$RUNNER_TEMP/instrument.txt")" -eq 2
-          ! grep -q -E '^FAIL |INSTRUMENTATION_FAILED|Process crashed|INSTRUMENTATION_ABORTED' "$RUNNER_TEMP/instrument.txt"
-          test "$engine" -eq 0
-          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/engine-tests.txt"
+        run: bash deploy/standalone/android-emulator-ci.sh start ${{ matrix.api }}
+      - name: Run the emulator tests
+        timeout-minutes: 50
+        shell: bash
+        run: bash deploy/standalone/android-emulator-ci.sh run
+      - name: Collect emulator evidence
+        if: always()
+        timeout-minutes: 8
+        shell: bash
+        run: bash deploy/standalone/android-emulator-ci.sh collect
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
