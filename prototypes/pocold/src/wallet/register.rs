@@ -16,7 +16,7 @@
 //! operator reviewed its quote and typed yes). The signed transaction always names this network's chain id, the
 //! registry, the quoted bond and gas, and a maximum fee the quote shows. The registry judges the transaction again when it is included; a lost race (the
 //! per-block registration limit, or a replaced member that mined or was taken first) reverts it and spends only the fee.
-use super::{amount, coins, register_calldata, replacing_calldata, ReplacePlan, EARNIN_REGISTER_GAS, REPLACE_GAS};
+use super::{amount, coins, grouped, register_calldata, replacing_calldata, ReplacePlan, EARNIN_REGISTER_GAS, REPLACE_GAS};
 use crate::{launcher::HomeReader, site::Rpc, types};
 use pocol_lp4_execution::{apply, txsign::Tx};
 use revm::primitives::{keccak256, Address, U256};
@@ -179,8 +179,8 @@ impl Plan {
             }
             None => {
                 q["steps"] = json!([
-                    format!("Registers {:#x} as a miner with a {} PCOL bond{}.", self.me, coins(value),
-                        if value < self.b_reg { format!(", filled from its mining rewards up to {} PCOL (accruing)", coins(self.b_reg)) } else { String::new() }),
+                    format!("Registers {:#x} as a miner with a {} PCOL bond{}.", self.me, grouped(value),
+                        if value < self.b_reg { format!(", filled from its mining rewards up to {} PCOL (accruing)", grouped(self.b_reg)) } else { String::new() }),
                     if self.reward == self.me { "Rewards are paid to the identity itself.".to_owned() } else { format!("Rewards are paid to {:#x}.", self.reward) },
                     "Once the transaction is included the node already running with this identity mines with it; no restart is needed.".to_owned(),
                 ]);
@@ -232,7 +232,7 @@ pub fn decide(net: &Network, facts: &Facts, me: Address, reward: Address, bond: 
         return Err(format!("This identity already has a registry record (status {}, bond state {}); registration is never repeated. See pocol register status.", r.status, r.bond_state));
     }
     if bond > net.b_reg {
-        return Err(format!("The bond is at most {} PCOL", coins(net.b_reg)));
+        return Err(format!("The bond is at most {} PCOL", grouped(net.b_reg)));
     }
     if reward != me && !facts.reward_durable {
         return Err(format!("--reward-address {reward:#x} cannot receive registry rewards yet: the registry accepts a reward account other than the identity only once it has sent a transaction (or holds code), so this registration would revert. Send one transaction from it first, or leave --reward-address out."));
@@ -270,7 +270,7 @@ pub fn decide(net: &Network, facts: &Facts, me: Address, reward: Address, bond: 
     let cost = max_fee.checked_mul(U256::from(gas)).ok_or("Fee overflow")?;
     let total = bond.checked_add(cost).ok_or("Total overflow")?;
     if total > facts.balance {
-        return Err(format!("Insufficient available balance for the bond and maximum fee: needs {} PCOL, holds {} PCOL. Fund {:#x} first.", coins(total), coins(facts.balance), me));
+        return Err(format!("Insufficient available balance for the bond and maximum fee: needs {} PCOL, holds {} PCOL. Fund {:#x} first.", grouped(total), grouped(facts.balance), me));
     }
     let tx = Tx { chain_id: net.chain_id, nonce: facts.nonce_latest, max_priority: priority, max_fee, gas, to: Some(apply::program_address(0)), value: bond, data: to_data };
     Ok(Plan { me, reward, tx, replacing, b_reg: net.b_reg })
