@@ -58,6 +58,10 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdk" --licenses > /dev/null || true
           "$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'emulator' 'platform-tools' "system-images;android-${{ matrix.api }};default;x86_64"
+          # The emulator's QEMU needs the PulseAudio client library, which the ubuntu-24.04 image lacks; the start step
+          # checks every other library with ldd and names any still missing.
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libpulse0
           curl --fail --location --output "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
           curl --fail --location --output "$RUNNER_TEMP/gradle.sha256" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip.sha256
           printf '%s  %s\n' "$(cat "$RUNNER_TEMP/gradle.sha256")" "$RUNNER_TEMP/gradle.zip" | sha256sum -c -

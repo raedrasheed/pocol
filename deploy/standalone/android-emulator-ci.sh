@@ -83,6 +83,15 @@ start() {
     echo "emulator -accel-check:"; timeout 60 emulator -accel-check 2>&1
   } 2>&1 | tee "$EVIDENCE/host.txt"
   echo "::endgroup::"
+  # Every shared library the emulator and its QEMU executables need resolves (the bundled ones through the paths the
+  # launcher sets): a missing system library (libpulse.so.0 on a fresh ubuntu-24.04 runner) is named here, not later.
+  local emu_dir=$ANDROID_HOME/emulator bin missing=""
+  for bin in "$emu_dir/emulator" "$emu_dir/qemu/linux-x86_64/qemu-system-x86_64" "$emu_dir/qemu/linux-x86_64/qemu-system-x86_64-headless"; do
+    [ -e "$bin" ] || continue
+    missing+=$(LD_LIBRARY_PATH="$emu_dir/lib64:$emu_dir/lib64/qt/lib" ldd "$bin" 2>&1 | grep 'not found' | sed "s|^|$(basename "$bin"): |")
+  done
+  [ -z "$missing" ] || { echo "$missing" | tee "$EVIDENCE/ldd-missing.txt"; fail "the emulator has unresolved shared libraries (see above and ldd-missing.txt)"; }
+  timeout 60 emulator -version > "$EVIDENCE/emulator-version.txt" 2>&1 || { cat "$EVIDENCE/emulator-version.txt"; fail "emulator -version failed"; }
   # The x86_64 emulator refuses to start without hardware acceleration (it exits in about a second with "x86_64
   # emulation currently requires hardware acceleration!"): say so instead of waiting for a device that never comes.
   [ -e /dev/kvm ] || fail "/dev/kvm does not exist on this runner: no hardware virtualisation, so the x86_64 emulator cannot start"
@@ -90,8 +99,8 @@ start() {
 
   echo no | timeout 180 avdmanager create avd -n c2 -k "system-images;android-${api};default;x86_64" --device pixel_6 --force > "$EVIDENCE/avdmanager.txt" 2>&1 \
     || { cat "$EVIDENCE/avdmanager.txt"; fail "avdmanager could not create the AVD"; }
-  timeout 60 emulator -list-avds > "$EVIDENCE/avds.txt" 2>&1 || true
-  grep -qx c2 "$EVIDENCE/avds.txt" || { cat "$EVIDENCE/avds.txt"; fail "the emulator does not list the AVD c2 that avdmanager created (AVD home mismatch)"; }
+  timeout 60 emulator -list-avds > "$EVIDENCE/avds.txt" 2>&1 || { cat "$EVIDENCE/avds.txt"; fail "emulator -list-avds failed"; }
+  grep -qx c2 "$EVIDENCE/avds.txt" || { cat "$EVIDENCE/avds.txt"; ls -la "$HOME/.android/avd" 2>&1; fail "the emulator does not list the AVD c2 that avdmanager created (AVD home mismatch; ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-unset})"; }
 
   timeout 60 adb start-server || fail "the adb server did not start"
   note "starting the API $api emulator"
