@@ -18,7 +18,7 @@ import org.json.*;
 /** Native wallet. Only public data crosses the service bridge; signing remains in Rust. */
 public final class MainActivity extends Activity {
     private static final int IMPORT_NETWORK=1, UPGRADE_NETWORK=3, SAVE_KEY_BACKUP=4, OPEN_KEY_BACKUP=5;
-    private static final int BLUE=Color.rgb(26,169,228), INK=Color.rgb(244,248,251), MUTED=Color.rgb(161,177,195), BG=Color.rgb(6,14,24), PANEL=Color.rgb(11,22,35), SOFT=Color.rgb(12,34,51), LINE=Color.rgb(33,49,64);
+    static final int BLUE=Color.rgb(26,169,228), INK=Color.rgb(244,248,251), MUTED=Color.rgb(161,177,195), BG=Color.rgb(6,14,24), PANEL=Color.rgb(11,22,35), SOFT=Color.rgb(12,34,51), LINE=Color.rgb(33,49,64);
     private final Handler main=new Handler(Looper.getMainLooper());
     private Messenger service;
     private boolean bound, updating, requestPending, networkActionPending, keyActionPending;
@@ -48,53 +48,71 @@ public final class MainActivity extends Activity {
     /** The engine's roleWarning on the wallet card and the Settings role card (wallet only; hidden when empty). */
     private TextView walletWarning,modeWarning;
     private AlertDialog quoteDialog;
+    /** Stage 4 PR C2 (owner decision C2 A1): requests awaited by id, and the kinds of commands whose service replies
+     *  (accepted with an id, or refused) are still to come, in the order sent (one service thread answers in order). */
+    // Process-wide (main thread only): a request sent before a rotation is still answered on the activity that replaced it.
+    private static final Replies replies=new Replies();
+    /** The general request in flight (a quote, a confirmation, a mode or mining change): one at a time, as before. */
+    final PresenceUi presence=new PresenceUi(this);
+    /** Test hook (null in the app): the emulator tests receive the set_presence commands the wallet would send. */
+    java.util.function.BiConsumer<String,String> presenceSink;
     private final Messenger receiver=new Messenger(new Handler(Looper.getMainLooper(),msg->{
-        if(msg.what==1) update(msg.getData().getString("status","{}"));
-        if(msg.what==3) try {JSONObject r=new JSONObject(msg.getData().getString("result","{}"));if(r.has("error")){requestPending=false;notice(r.optString("error"));}}catch(JSONException ignored){}
+        if(msg.what==1){Bundle d=msg.getData();update(d.getString("status","{}"),d.getString("presenceAnswer"),d.getString("presenceDownload"));}
+        // The service echoes each command's kind (review C2: no matching by position, which a disconnect can shift).
+        if(msg.what==3)accepted(msg.getData().getString("result","{}"),msg.getData().getString("kind","general"));
+        if(msg.what==4){MainActivity t=shown();(t!=null?t:this).presence.onImportReply(msg.getData().getString("result","internal"));}
         return true;
     }));
     private final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName name,IBinder binder){service=new Messenger(binder);responseId=0;eventId=-1;}
-        public void onServiceDisconnected(ComponentName name){service=null;requestPending=false;render();}
+        public void onServiceDisconnected(ComponentName name){service=null;requestPending=false;for(Replies.Answer a:replies.disconnected())answered(a);presence.disconnected();render();}
     };
+    Handler main(){return main;}
     private final Runnable refresh=new Runnable(){public void run(){
         if(service!=null){Message request=Message.obtain(null,1);request.replyTo=receiver;try{service.send(request);}catch(RemoteException e){service=null;}}
         else {File result=new File(getFilesDir(),"last-result.json");if(result.isFile())try(InputStream in=new FileInputStream(result)){JSONObject r=new JSONObject(new String(readLimited(in),StandardCharsets.UTF_8));if(r.has("error"))headerStatus.setText(r.optString("error"));}catch(Exception ignored){}}
         main.postDelayed(this,2000);
     }};
-    private int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
+    int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
     private GradientDrawable shape(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
     private GradientDrawable surface(int color,int radius){GradientDrawable d=shape(color,radius);d.setStroke(dp(1),LINE);return d;}
     private android.graphics.drawable.RippleDrawable touch(int color,int radius){return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(Color.argb(45,26,169,228)),shape(color,radius),null);}
-    private TextView text(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setTypeface(Typeface.create(bold?"sans-serif-medium":"sans-serif",Typeface.NORMAL));t.setPadding(0,dp(4),0,dp(4));t.setLineSpacing(dp(2),1f);return t;}
+    TextView text(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setTypeface(Typeface.create(bold?"sans-serif-medium":"sans-serif",Typeface.NORMAL));t.setPadding(0,dp(4),0,dp(4));t.setLineSpacing(dp(2),1f);return t;}
     private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
-    private LinearLayout card(LinearLayout parent){LinearLayout c=column();c.setPadding(dp(20),dp(18),dp(20),dp(18));c.setBackground(surface(PANEL,20));LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.setMargins(0,0,0,dp(16));parent.addView(c,p);return c;}
+    LinearLayout card(LinearLayout parent){LinearLayout c=column();c.setPadding(dp(20),dp(18),dp(20),dp(18));c.setBackground(surface(PANEL,20));LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.setMargins(0,0,0,dp(16));parent.addView(c,p);return c;}
     private void gap(LinearLayout p,int n){Space s=new Space(this);p.addView(s,new LinearLayout.LayoutParams(1,dp(n)));}
     private void divider(LinearLayout p){View line=new View(this);line.setBackgroundColor(LINE);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));lp.setMargins(0,dp(14),0,dp(14));p.addView(line,lp);}
     private TextView eyebrow(LinearLayout p,String label){TextView t=text(label,11,MUTED,true);t.setLetterSpacing(.08f);p.addView(t);return t;}
     private void heading(String title,String description){content.addView(text(title,28,INK,true));content.addView(text(description,14,MUTED,false));gap(content,20);}
-    private Button button(LinearLayout p,String label,boolean primary,Runnable action){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(14);b.setTextColor(primary?BG:INK);b.setTypeface(Typeface.create("sans-serif-medium",0));b.setBackground(touch(primary?BLUE:SOFT,14));b.setMinHeight(dp(52));b.setPadding(dp(12),dp(10),dp(12),dp(10));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(8),0,0);p.addView(b,lp);b.setOnClickListener(v->action.run());return b;}
+    Button button(LinearLayout p,String label,boolean primary,Runnable action){Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(14);b.setTextColor(primary?BG:INK);b.setTypeface(Typeface.create("sans-serif-medium",0));b.setBackground(touch(primary?BLUE:SOFT,14));b.setMinHeight(dp(52));b.setPadding(dp(12),dp(10),dp(12),dp(10));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(8),0,0);p.addView(b,lp);b.setOnClickListener(v->action.run());return b;}
     private TextView chip(String value,int color){TextView t=text(value,11,color,true);t.setPadding(dp(10),dp(6),dp(10),dp(6));t.setBackground(surface(SOFT,12));return t;}
-    private LinearLayout dialogBody(){LinearLayout c=column();c.setPadding(dp(24),dp(12),dp(24),dp(20));return c;}
-    private ScrollView scrollBody(LinearLayout body){ScrollView s=new ScrollView(this);s.setFillViewport(false);s.addView(body);return s;}
-    private void styleDialog(AlertDialog dialog){
-        if(dialog.getWindow()!=null){dialog.getWindow().setBackgroundDrawable(surface(PANEL,20));dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);}
+    LinearLayout dialogBody(){LinearLayout c=column();c.setPadding(dp(24),dp(12),dp(24),dp(20));return c;}
+    ScrollView scrollBody(LinearLayout body){ScrollView s=new ScrollView(this);s.setFillViewport(false);s.addView(body);return s;}
+    void styleDialog(AlertDialog dialog){
+        // Owner decision C2 A8: RTL is on for the new presence screens only; every other screen keeps its layout.
+        if(dialog.getWindow()!=null){dialog.getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_LTR);dialog.getWindow().setBackgroundDrawable(surface(PANEL,20));dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);}
         for(int which:new int[]{AlertDialog.BUTTON_POSITIVE,AlertDialog.BUTTON_NEGATIVE}){Button b=dialog.getButton(which);if(b!=null){b.setTextColor(which==AlertDialog.BUTTON_POSITIVE?BLUE:MUTED);b.setAllCaps(false);b.setMinHeight(dp(48));}}
     }
     private EditText input(LinearLayout form,String label,String hint,int inputType){
         TextView caption=text(label,13,MUTED,true);form.addView(caption);EditText field=new EditText(this);field.setId(View.generateViewId());caption.setLabelFor(field.getId());field.setHint(hint);field.setTextColor(INK);field.setHintTextColor(MUTED);field.setTextSize(16);field.setSingleLine(true);field.setInputType(inputType);field.setMinHeight(dp(54));field.setPadding(dp(14),dp(12),dp(14),dp(12));field.setBackground(surface(BG,12));form.addView(field,new LinearLayout.LayoutParams(-1,-2));gap(form,12);return field;
     }
-    @Override public void onCreate(Bundle state){super.onCreate(state);live=this;home=new File(getFilesDir(),"pocol").getAbsolutePath();
+    @Override public void onCreate(Bundle state){super.onCreate(state);live=this;
+        // Owner decision C2 A8: the app now declares RTL support for the presence screens; every existing screen keeps its
+        // left-to-right layout in any device language.
+        getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_LTR);home=new File(getFilesDir(),"pocol").getAbsolutePath();
         if(state!=null){pendingBackup=state.getByteArray(PENDING_BACKUP);if(pendingBackup!=null)keyActionPending=true;}getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);getWindow().getDecorView().setSystemUiVisibility(0);
         address=getPreferences(MODE_PRIVATE).getString("address","");appMode=getPreferences(MODE_PRIVATE).getString("appMode","");
         if(address.isEmpty())try{JSONObject r=new JSONObject(Native.identity(home));address=r.optString("address");if(!address.isEmpty())getPreferences(MODE_PRIVATE).edit().putString("address",address).apply();else notice(r.optString("error","Cannot create identity"));}catch(JSONException e){notice("Cannot create identity");}
         render();
     }
+    /** Shows a tab (the emulator tests open Settings). */
+    void showTab(String name){tab=name;render();}
     private void render(){
         balance=null;connectionStatus=null;miningSwitch=null;miningStatus=null;rejoinButton=null;topUpButton=null;modeWallet=null;modeMiner=null;modeNote=null;walletWarning=null;modeWarning=null;
         // Wallet only has no Mining tab.
         tab=WalletText.visibleTab(tab,miner());
-        LinearLayout root=column();root.setBackgroundColor(BG);root.setPadding(dp(18),dp(12),dp(18),0);
+        presence.detach();
+        LinearLayout root=column();root.setBackgroundColor(BG);root.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);root.setPadding(dp(18),dp(12),dp(18),0);
         root.setOnApplyWindowInsetsListener((v,i)->{v.setPadding(dp(18)+i.getSystemWindowInsetLeft(),dp(12)+i.getSystemWindowInsetTop(),dp(18)+i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());return i;});setContentView(root);
         LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);root.addView(top,new LinearLayout.LayoutParams(-1,-2));
         ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.pocol_logo);logo.setContentDescription("PoCol Wallet");logo.setScaleType(ImageView.ScaleType.FIT_START);top.addView(logo,new LinearLayout.LayoutParams(0,dp(40),1));
@@ -147,6 +165,8 @@ public final class MainActivity extends Activity {
         modeWallet=button(role,WalletText.modeButton(WalletText.WALLET_ONLY,!miner()),!miner(),()->setMode("wallet"));modeWallet.setContentDescription(WalletText.WALLET_ONLY+(miner()?"":", selected"));
         modeMiner=button(role,WalletText.modeButton(WalletText.WALLET_AND_MINER,miner()),miner(),()->setMode("miner"));modeMiner.setContentDescription(WalletText.WALLET_AND_MINER+(miner()?", selected":""));
         modeNote=text(WalletText.MODE_OFFLINE,12,MUTED,false);role.addView(modeNote);
+        // Stage 4 PR C2: location sharing (shown only when the engine runs a presence client: never before G3).
+        presence.attach(content);
         LinearLayout identity=card(content);eyebrow(identity,"PUBLIC ADDRESS");identity.addView(text("Your account",20,INK,true));TextView a=text(address,12,INK,false);a.setTypeface(Typeface.MONOSPACE);a.setTextIsSelectable(true);identity.addView(a);button(identity,"Copy public address",false,this::copy);divider(identity);identity.addView(text("Stored on this device",15,INK,true));identity.addView(text("This wallet stores its key on this phone. Uninstalling erases the account and local state unless you keep an encrypted backup.",13,MUTED,false));
         LinearLayout keys=card(content);eyebrow(keys,"KEY BACKUP");keys.addView(text("Encrypted backup",20,INK,true));keys.addView(text(WalletText.BACKUP_INFO,13,MUTED,false));gap(keys,6);keys.addView(text(WalletText.BACKUP_STORE,13,MUTED,false));
         button(keys,"Back up key to encrypted file",true,this::backupKey);button(keys,"Restore key from backup",false,this::pickKeyBackup);
@@ -180,12 +200,50 @@ public final class MainActivity extends Activity {
     }
     /** Sends the role chosen in Settings; the engine's next snapshot carries it and re-renders the tabs. The role already
      *  in use is sent again when the engine reports it unsaved (appModeSaved false), so a failed save can be retried. */
-    private void setMode(String mode){if(service==null||!snapshot.has("appMode")){notice(WalletText.MODE_OFFLINE);return;}if(mode.equals(appMode)&&snapshot.optBoolean("appModeSaved",true))return;command(object("method","set_mode","mode",mode));}
-    private void update(String raw){try{JSONObject v=new JSONObject(raw);if(v.has("address")){snapshot=v;
+    private void setMode(String mode){if(service==null||!snapshot.has("appMode")){notice(WalletText.MODE_OFFLINE);return;}if(mode.equals(appMode)&&snapshot.optBoolean("appModeSaved",true))return;
+        // C1 D3: Wallet and miner first needs an answer to the location-sharing question when one is due.
+        // The role-switch answer is dropped when set_mode is not sent at all.
+        if(mode.equals("miner"))presence.beforeMiner(()->{if(!command(object("method","set_mode","mode",mode),"mode"))presence.cancelAfterMode();});else command(object("method","set_mode","mode",mode),"mode");}
+    void update(String raw,String presenceAnswer,String presenceDownload){try{JSONObject v=new JSONObject(raw);if(v.has("address")){snapshot=v;
                 // The engine's role decides the tabs: re-render when it differs from the one on screen.
                 String mode=WalletText.storedMode(v.optString("appMode"));
                 if(!mode.equals(appMode)){appMode=mode;getPreferences(MODE_PRIVATE).edit().putString("appMode",mode).apply();render();}else showSnapshot();
-                showEvent(v);long id=v.optLong("responseId");if(id>responseId){responseId=id;JSONObject r=v.optJSONObject("response");if(r!=null){requestPending=false;String type=r.optString("type");if(type.equals("quote"))review(r);else if(type.equals("error"))notice(r.optString("message"));else if(type.equals("rejoin"))notice(WalletText.rejoinNotice(type,r.optString("state"),r.optString("message")));else if(type.equals("submitted"))new AlertDialog.Builder(this).setTitle("Transaction submitted").setMessage("Waiting for network inclusion.\n\n"+r.optString("hash")).setPositiveButton("Done",null).show();}}}else if(v.has("error")){headerStatus.setText(v.optString("error"));}else headerStatus.setText("Preparing local validation…");}catch(JSONException ignored){}}
+                showEvent(v);
+                java.util.Map<String,Object> map=Json.object(raw);
+                if(map!=null&&map.get("run") instanceof String){
+                    // C2 A1: answers by request id and engine run only.
+                    // The status first, so that an answer handled below reads this status (review C2: the role-switch
+                    // answer checks the role the engine reports now).
+                    presence.noteStatus(map);
+                    for(Replies.Answer a:replies.onStatus(map))answered(a);
+                    presence.onStatus(map,presenceAnswer,presenceDownload,replies.awaiting("on")||replies.awaiting("off"));
+                }else{long id=v.optLong("responseId");if(id>responseId){responseId=id;JSONObject r=v.optJSONObject("response");if(r!=null){requestPending=false;respond(r);}}}
+            }else if(v.has("error")){headerStatus.setText(v.optString("error"));}else headerStatus.setText("Preparing local validation…");}catch(JSONException ignored){}}
+    /** A general command's answer (as before C2: a quote to review, an error, a rejoin step, a submission). */
+    private void respond(JSONObject r){String type=r.optString("type");if(type.equals("quote"))review(r);else if(type.equals("error"))notice(r.optString("message"));else if(type.equals("rejoin"))notice(WalletText.rejoinNotice(type,r.optString("state"),r.optString("message")));else if(type.equals("submitted")){AlertDialog d=new AlertDialog.Builder(this).setTitle("Transaction submitted").setMessage("Waiting for network inclusion.\n\n"+r.optString("hash")).setPositiveButton("Done",null).create();d.show();styleDialog(d);}}
+    /** One awaited request's outcome (C2 A1). */
+    private void answered(Replies.Answer a){
+        MainActivity t=shown();if(t!=this){if(t!=null)t.answered(a);return;}
+        if(a.kind.equals("on")||a.kind.equals("off")){presence.onAnswer(a);return;}
+        requestPending=false;
+        if(a.kind.equals("mode"))presence.onModeAnswer(a); // clears the role-switch answer whatever the outcome
+        if(a.restarted){notice(PresenceText.s("restarted"));return;}
+        if(a.lost||a.response==null){notice("The wallet answered, but the answer is no longer available. Check the result before trying again.");return;}
+        try{respond(new JSONObject(Json.write(a.response)));}catch(JSONException ignored){}
+    }
+    /** The service's reply to a command: accepted with a request id, or refused at once. */
+    private void accepted(String raw,String kind){
+        MainActivity t=shown();if(t!=this&&t!=null){t.acceptedAs(raw,kind);return;}
+        acceptedAs(raw,kind);
+    }
+    private void acceptedAs(String raw,String kind){
+        java.util.Map<String,Object> r=Json.object(raw);
+        String error=replies.accepted(r,kind);
+        for(Replies.Answer d:replies.drainDropped())answered(d);
+        if(error==null)return;
+        if(kind.equals("on")||kind.equals("off")){java.util.Map<String,Object> e=new java.util.LinkedHashMap<>();e.put("type","error");e.put("message",error);presence.onAnswer(new Replies.Answer(-1,kind,e,false,false));}
+        else{requestPending=false;notice(error);if(kind.equals("mode"))presence.cancelAfterMode();}
+    }
     private void showSnapshot(){if(headerStatus==null)return;if(networkBadge!=null)networkBadge.setText(snapshot.optString("networkName","PoCol network"));
         // The role buttons work only while the engine runs and has reported its role.
         boolean roleKnown=service!=null&&snapshot.has("appMode");for(Button b:new Button[]{modeWallet,modeMiner})if(b!=null)b.setEnabled(roleKnown);if(modeNote!=null)modeNote.setVisibility(roleKnown?View.GONE:View.VISIBLE);
@@ -202,12 +260,20 @@ public final class MainActivity extends Activity {
     /** Why no peer is connected (VA-SPEC §2.5): the wallet status carries the node's refusal counts and last reason. */
     private String peerNote(){JSONObject refused=snapshot.optJSONObject("incompatiblePeers");return WalletText.peerNote(refused==null?0:refused.optLong("consensus"),snapshot.isNull("lastIncompatibleReason")?"":snapshot.optString("lastIncompatibleReason"));}
     private void startNode(){if(!new File(home,"network.pocol.json").isFile()){notice("Import the shared network file in Settings first.");tab="Settings";render();return;}if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2);try{startForegroundService(new Intent(this,NodeService.class));attach();headerStatus.setText("Starting local validation…");}catch(RuntimeException e){notice("Cannot start: "+e.getMessage());}}
-    private void command(JSONObject command){if(service==null){notice("Connect your wallet first.");return;}if(requestPending){notice("Please wait for the previous request.");return;}Message m=Message.obtain(null,3);Bundle b=new Bundle();b.putString("command",command.toString());m.setData(b);m.replyTo=receiver;try{service.send(m);requestPending=true;main.postDelayed(()->requestPending=false,10000);}catch(RemoteException e){notice("Wallet service unavailable");}}
+    private void command(JSONObject command){command(command,"general");}
+    /** True when the command was handed to the service. */
+    private boolean command(JSONObject command,String kind){if(service==null){notice("Connect your wallet first.");return false;}if(requestPending){notice("Please wait for the previous request.");return false;}if(send(command.toString(),kind)){requestPending=true;main.postDelayed(()->requestPending=false,10000);return true;}return false;}
+    /** One wallet command to the service; its reply (accepted with an id, or refused) comes back as what 3. */
+    private boolean send(String command,String kind){Message m=Message.obtain(null,3);Bundle b=new Bundle();b.putString("command",command);b.putString("kind",kind);m.setData(b);m.replyTo=receiver;try{service.send(m);return true;}catch(RemoteException e){notice("Wallet service unavailable");return false;}}
+    /** set_presence goes at once, never held behind a pending request (C1 D4); the engine runs a withdrawal first (C2 A2). */
+    void sendPresence(String command,String kind){if(presenceSink!=null){presenceSink.accept(command,kind);return;}if(service==null){notice(PresenceText.s("offline"));return;}send(command,kind);}
+    /** A reviewed observer list to the service (C1 D1); false when the service is unavailable. */
+    boolean sendImport(byte[] doc){if(service==null)return false;Message m=Message.obtain(null,4);Bundle b=new Bundle();b.putByteArray("document",doc);m.setData(b);m.replyTo=receiver;try{service.send(m);return true;}catch(RemoteException e){return false;}}
     private static JSONObject object(Object... pairs){JSONObject j=new JSONObject();try{for(int i=0;i<pairs.length;i+=2)j.put((String)pairs[i],pairs[i+1]);}catch(JSONException ignored){}return j;}
     private String shortAddress(){return address.length()==42?address.substring(0,8)+"…"+address.substring(36):"Account unavailable";}
     private String appVersion(){try{return getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(PackageManager.NameNotFoundException e){return "Version unavailable";}}
     private void copy(){getSystemService(android.content.ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("PoCol address",address));notice("Address copied");}
-    private void notice(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
+    void notice(String message){Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
     private void attach(){if(!bound)bound=bindService(new Intent(this,NodeService.class),connection,0);}
     @Override protected void onStart(){super.onStart();attach();main.post(refresh);}
     @Override protected void onStop(){main.removeCallbacks(refresh);if(bound){unbindService(connection);bound=false;service=null;}super.onStop();}
@@ -215,6 +281,8 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy(){
         // A dialog left open would leak its window and never run its dismiss listener, which wipes the passphrase.
         if(keyDialog!=null){AlertDialog d=keyDialog;keyDialog=null;d.dismiss();}
+        // The presence dialogs too: their dismiss listeners end an import review or a consent question cleanly.
+        presence.dismissAll();
         if(live==this)live=null;
         super.onDestroy();
     }
@@ -423,6 +491,7 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(request==SAVE_KEY_BACKUP||request==OPEN_KEY_BACKUP){keyFileResult(request,result,data);return;}
+        if(request==PresenceUi.IMPORT_REQUEST){if(result==RESULT_OK&&data!=null&&data.getData()!=null)presence.onPicked(data.getData(),data.getData().getLastPathSegment());return;}
         if(request!=IMPORT_NETWORK&&request!=UPGRADE_NETWORK)return;
         if(result!=RESULT_OK||data==null||data.getData()==null){networkActionPending=false;return;}
         new Thread(()->{

@@ -1453,6 +1453,11 @@ fn a_manual_import_is_refused_while_held_and_never_ends_the_hold() {
 
 /// `incoming/` safety (A7): a symlink, a FIFO, an oversized file and a document that fails verification are each
 /// removed without being followed, blocking or adopted; a directory that is not private is not read at all.
+///
+/// Android (C2 emulator job): this test runs as an executable in the `shell` SELinux domain under /data/local/tmp,
+/// where the platform policy may refuse to create a FIFO (`mkfifo` fails with EACCES or EPERM). That is a limit of the
+/// test fixture, not of the engine: the FIFO case is then reported (with its errno) and every other case still runs.
+/// Any other failure, and any `mkfifo` failure off Android, fails the test; on Linux the FIFO case always runs.
 #[test]
 fn incoming_files_are_handled_safely() {
     let mut w = world("incoming", |d| d.config(12), None, |_| {});
@@ -1464,7 +1469,13 @@ fn incoming_files_are_handled_safely() {
     std::os::unix::fs::symlink(&outside, inc.join("observers.2.json")).unwrap();
     let fifo = inc.join("observers.3.json");
     let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let made = unsafe { libc::mkfifo(c.as_ptr(), 0o600) } == 0;
+    if !made {
+        let e = std::io::Error::last_os_error();
+        let restricted = cfg!(target_os = "android") && matches!(e.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM));
+        assert!(restricted, "mkfifo failed: {e} (errno {:?})", e.raw_os_error());
+        println!("PLATFORM RESTRICTION: this Android test domain may not create a FIFO in incoming/ ({e}, errno {:?}); the FIFO case is not exercised here (it runs on Linux), all other cases are", e.raw_os_error());
+    }
     std::fs::write(inc.join("observers.4.json"), vec![b' '; 70_000]).unwrap();
     let mut bad = w.d.config(21);
     let k = bad.len() / 3;
@@ -1472,6 +1483,7 @@ fn incoming_files_are_handled_safely() {
     std::fs::write(inc.join("observers.5.json"), bad).unwrap();
     let by = Instant::now() + Duration::from_secs(20);
     while ["observers.2.json", "observers.3.json", "observers.4.json", "observers.5.json"].iter().any(|n| std::fs::symlink_metadata(inc.join(n)).is_ok()) {
+        // observers.3.json is absent from the start where the FIFO could not be created (Android, reported above).
         w.n.handle_queued();
         assert!(Instant::now() < by, "not all removed");
         std::thread::sleep(Duration::from_millis(20));

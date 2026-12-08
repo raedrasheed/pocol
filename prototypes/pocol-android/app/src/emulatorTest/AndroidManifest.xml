@@ -1,0 +1,5 @@
+<!-- Stage 4 PR C2 (owner decision C2 A7): the emulator test build only (debug with -Ppocol.emulatorTest). Its network security
+     configuration trusts the job's freshly generated test CA for localhost only; nothing here is in the release APK. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:networkSecurityConfig="@xml/network_security_config"/>
+</manifest>

@@ -38,3 +38,6 @@ prototypes/pocol-android/local.properties
 *.keystore
 # Sites W11: the last explorer smoke run (deploy/websites/tests/explorer_smoke.mjs), uploaded as CI evidence.
 deploy/websites/tests/*.last.json
+# Stage 4 PR C2: the emulator job's generated test CA and x86_64 test libraries (debug build only; never committed).
+prototypes/pocol-android/app/src/emulatorTest/res/raw/
+prototypes/pocol-android/app/src/emulatorTest/jniLibs/

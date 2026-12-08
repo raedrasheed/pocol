@@ -1,5 +1,12 @@
 #include <jni.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -258,4 +265,71 @@ JNIEXPORT jstring JNICALL Java_org_pocol_node_Native_importKey(JNIEnv *env, jcla
     free(r);
     free(h);
     return result(env, out);
+}
+
+/* Stage 4 PR C2 (owner decision C2 A6, 2026-12-07): publication of a written temporary file under its final name in the
+ * engine's private incoming/ directory, never replacing an existing name. Android forbids hard links to apps (SELinux),
+ * so the name is taken by a rename, descriptor-relative on the caller's pinned directory descriptor:
+ * - renameat2(RENAME_NOREPLACE) when `allow_renameat2` (the caller passes it only on API 30 and later) and the C library
+ *   exports renameat2: its presence is checked with dlsym, never by issuing the system call, so a seccomp policy that
+ *   would refuse an unknown call is never reached (bionic exports it from API 30, where its seccomp policy allows it);
+ * - otherwise, and when the filesystem does not support the flag: an exclusive flock on the directory, a check that
+ *   the name is free (no link followed), and renameat. Every creator of these names (the app's automatic downloads and
+ *   manual imports, both through this function; the engine only reads and removes them) holds that lock, so no other
+ *   creation can come between the check and the rename: the exclusive-writer invariant.
+ * Both names must be plain file names. `dirfd` must come from the caller's own open of the directory (flock locks
+ * belong to the open file description: a descriptor shared with another publisher would share its lock); OsIncoming
+ * opens the directory for every publication. Returns 0, or an errno value (EEXIST: the name is taken). */
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1u << 0)
+#endif
+typedef int (*renameat2_fn)(int, const char *, int, const char *, unsigned int);
+static int plain_name(const char *n) {
+    size_t length = strlen(n);
+    return length > 0 && length <= 255 && strcmp(n, ".") != 0 && strcmp(n, "..") != 0 && strchr(n, '/') == NULL;
+}
+int pocol_publish_noreplace(int dirfd, const char *from, const char *to, int allow_renameat2) {
+    if (dirfd < 0 || !from || !to || !plain_name(from) || !plain_name(to)) return EINVAL;
+    struct stat d;
+    if (fstat(dirfd, &d) != 0) return errno;
+    if (!S_ISDIR(d.st_mode)) return ENOTDIR;
+    if (allow_renameat2) {
+        renameat2_fn call;
+        void *symbol = dlsym(RTLD_DEFAULT, "renameat2");
+        memcpy(&call, &symbol, sizeof call);
+        if (call) {
+            if (call(dirfd, from, dirfd, to, RENAME_NOREPLACE) == 0) return 0;
+            int e = errno;
+            if (e != EINVAL && e != ENOSYS) return e;
+            /* The filesystem or kernel does not support the flag: the locked path below. */
+        }
+    }
+#ifndef POCOL_PUBLISH_TEST_NO_LOCK /* host race test only: shows the lock is what keeps the check and the rename together */
+    if (flock(dirfd, LOCK_EX) != 0) return errno;
+#endif
+    int result;
+    struct stat target;
+    if (fstatat(dirfd, to, &target, AT_SYMLINK_NOFOLLOW) == 0) result = EEXIST;
+    else if (errno != ENOENT) result = errno;
+    else {
+#ifdef POCOL_PUBLISH_TEST_DELAY_US /* host race test only: widens the window between the check and the rename */
+        usleep(POCOL_PUBLISH_TEST_DELAY_US);
+#endif
+        result = renameat(dirfd, from, dirfd, to) == 0 ? 0 : errno;
+    }
+#ifndef POCOL_PUBLISH_TEST_NO_LOCK
+    flock(dirfd, LOCK_UN);
+#endif
+    return result;
+}
+JNIEXPORT jint JNICALL Java_org_pocol_node_Native_publishNoReplace(JNIEnv *env, jclass cls, jint dirfd, jstring from, jstring to, jboolean renameat2) {
+    (void)cls;
+    char *f = argument(env, from);
+    if (!f) return EINVAL;
+    char *t = argument(env, to);
+    if (!t) { free(f); return EINVAL; }
+    int out = pocol_publish_noreplace((int)dirfd, f, t, renameat2 == JNI_TRUE);
+    free(t);
+    free(f);
+    return (jint)out;
 }

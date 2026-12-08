@@ -2133,3 +2133,175 @@ holds, and never treats an HTTP success as an adoption.
      explorer's memory of about a day, that the map shows when mining is on, the 15/45 timing) stay recorded for D5
      and the legal review before G3.
    - G1 drills and the G2 24-hour Windows and Linux soaks remain required before any release.
+
+### 8.24 The C2 Android integration and its choices (for review)
+
+Stage 4 PR C2 (owner decisions 2026-12-07 C2 A1–A8, `development/decisions/OWNER-DECISIONS-2026-12-07-C2.md`):
+location sharing in the Android wallet (`prototypes/pocol-android`), the Android HTTPS downloader in the node service,
+and one narrow engine change (request ids and priority withdrawal in the Android command loop, `src/mobile.rs`). All
+B6 and C1 decisions hold: the engine is the authority on consent, the gate, configurations and the refresh; the app
+asks, shows what the engine reports, downloads only while the engine's gate holds, and never treats an HTTP success
+as an adoption. Nothing changes for a user before G3: every new screen and the downloader act only while the engine
+reports a presence client (`presence.available`), which no current build runs.
+
+1. **Where it runs (C2 brief §4).** The downloader (`PresenceCore.Downloader`, platform parts in `PresenceAndroid`)
+   lives in `NodeService`, in the `:node` process next to the engine, created when the engine starts and shut down
+   when the service stops, times out or is destroyed (cancelled first, before the engine is told to stop). It never
+   depends on the activity. Its work runs on three background threads: a control thread (every decision and status
+   read), a cancellation thread (aborting a connection) and one download thread (a pass); the `:node` main thread only
+   flags and cancels (no file or network work). No new service, wake lock, alarm, scheduler or permission.
+2. **Request ids (A1).** `pocol_mobile_command` assigns each accepted command a request id from a process-wide counter
+   (unique within the engine run, independent of execution order) and answers `{"queued":true,"id":n,"run":r}`;
+   `run` is a random 128-bit id fixed for the engine process. Each status carries `run`, `statusSeq` (incremented at
+   every publication), and the answers kept by id: `responses` (the last 16 of any kind), `presenceResponses` (the
+   last 16 `set_presence` answers, which no other traffic can push out) and `lastWithdrawal` (the latest withdrawal's,
+   never pushed out), with `accepted` (the highest id accepted) and `queued` (the ids still waiting) taken together.
+   An awaited id at or below `accepted` that is neither queued nor in a history was answered and pushed out: the app
+   says so instead of waiting for ever (never silent). Status-shaped answers are kept compacted (`type`, and a
+   withdrawal's `withdrawal`). `response`/`responseId` stay as before (backward compatible). The app (`Replies`)
+   matches answers by id and run only (a request given up over the cap of 32 is reported as lost, and a reply of
+   another run ends the earlier ones as restarted; the service echoes each command's kind, so no reply is matched by
+   position): a status of another run ends every awaited request as "the engine restarted
+   before it answered" and never matches an old run's answers; the awaited requests survive an activity recreation
+   (process-wide, main thread only) and end when the service process dies.
+3. **Priority withdrawal (A2).** A `set_presence` off is accepted even with the queue full (8), goes to the front,
+   and removes every queued `set_presence` on ahead of it, each answered `{"type":"error","superseded":true,...}`
+   (worded "a newer request turned sharing off"): no earlier On can run after a newer Off. A further Off before it
+   runs joins it (one execution answers up to 16 request ids; every queued consent is cancelled before that cap applies; on
+   the engine's stop a withdrawal still queued is carried out before the loop ends, and from then on (also when the loop ends
+   any other way) every command is refused, a withdrawal with a message to check sharing after the restart: none is acknowledged that nothing would run). Only an On accepted after the Off (queued behind it)
+   can enable sharing again. Nothing else is reordered or cancelled. The service cancels the download before the
+   command reaches the engine (also for mining off and wallet only); `set_presence` is sent at once, never held behind
+   another pending wallet request. The C1 D2 `withdrawal` outcomes are worded from the field.
+4. **Status without polling (A3).** A `FileObserver` (inotify) on the engine home wakes the downloader for the three
+   presence files only (the marker, `presence.json`, `presence-withdrawn`); other files' events cost a name check.
+   At service start, after the C1 random delay of 30–300 s, one check picks up a marker left from before; an inotify
+   overflow or the home itself moving makes a full re-check and renews the watch; a marker present while a wait is
+   due makes one deferred check (at most hourly), cancelled when the gate closes; a pass the engine did not end (the marker stays)
+   schedules the next permitted pass the same way, and the watch is renewed (at most 16 times) only when the home
+   itself went and is back, events of a replaced watch being ignored. When a check finds the marker but cannot read a
+   current status (the engine busy or starting), it checks again after 30 s, then at doubling intervals up to an hour, while the marker stays and no current status
+   can be read (reset by any current status or marker change); a gate the
+   engine itself reports closed needs no check (its next marker write is an event). The start delay is fixed when the
+   downloader is created, so no event before `start` can skip it. Before a pass reserves its time or makes a request,
+   the publisher is asked whether publication can work at all: where it cannot (item 7), the downloader stops with
+   nothing requested. While a pass runs, a watchdog reads
+   the engine's status every 250 ms; at no other time is there a timer. Nothing is read or woken while mining or
+   consent is off (the engine writes no marker then), apart from a single check when a presence file changes.
+   - *Freshness*: the engine publishes its status every 2 s with an advancing `statusSeq`. A status counts as current
+     only after its count is seen to increase between two reads of the same run, for 5 s (`elapsedRealtime`) from the
+     earlier read; a check waits up to 3 s for that. A frozen engine, a status without `run`/`statusSeq`, or a new run
+     not yet seen advancing closes the gate.
+   - *Marker removal*: a fresh status tells an adoption (gate still open, `fetchWanted` false: the pass goes on and
+     fetches every remaining authorized URL, then the failure count is reset) from a closed gate (the pass is
+     cancelled at once).
+   - The C1 gate, files check (exact consent bytes, no withdrawal record, marker URLs equal to the status's, links
+     never followed), schedule (`presence-download.json`, 1/2/4/8/12 h with 10% jitter, persisted before any request,
+     corrupt → one hour, future-dated → clamped, unwritable → suspended) and the stale-reset generation are ported
+     unchanged, with their tests.
+5. **Battery, data and network (A4; `ACCESS_NETWORK_STATE` approved 2026-12-07).** A pass waits, and a running pass is
+   cancelled, while no usable network is available (no default network, no internet capability, or not validated:
+   a captive portal), while Data Saver restricts this app on a metered network (an unmetered one is never held by it),
+   while Battery Saver is on, and while the device idles (Doze, and light Doze from API 33). Only availability,
+   validation and metering are read: no network name, SSID, identifier, address or location, and nothing is kept or
+   sent. A deferral uses no reservation and counts as no failure: it is checked before a pass reserves its time, and a
+   pass interrupted by such a restriction before any server answered gives its reservation back (the schedule as it
+   was) and resumes on the next change; a pass in which a server answered keeps it (a server answered once the response
+   status arrived: a body cut afterwards by the network, the deadline or a cancellation is reported as `body-…` and
+   counts). A change that arrives while a pass is still running is remembered and checked once the pass ends, so a
+   network that returns during a deferred pass is not missed. Changes arrive as events: the power, idle and Data Saver
+   broadcasts (receiver not exported) and the default-network callback, reduced to what the downloader uses (usable or
+   not, metered or not, taken from the callback's own arguments, never by querying from inside it; a change of this
+   app's blocked status always checks), so signal or link updates wake nothing. No polling, wake lock,
+   alarm or battery exemption. The user's own actions latch downloads closed per reason (withdraw, mining off, wallet
+   only, stopping), each lifted only by its own opposite once the engine accepted it.
+6. **HTTPS (A5).** `HttpsURLConnection` over the platform TLS stack (Conscrypt) and its default trust and hostname
+   verification (no trust manager, hostname verifier or certificate exception anywhere; the release manifest has no
+   network security configuration). Every socket has only TLS 1.3 and 1.2 enabled (refused when neither is
+   supported) and a negotiated protocol outside them closes it. No redirect (any 3xx refused), no cache, cookie
+   (refused to run if a process-wide `CookieHandler` exists), credentials or identifier; `User-Agent: PoCol`,
+   `Accept-Encoding: identity` (an encoded body is refused); HTTP 200 only; a declared length over 65,536 refused,
+   and at most 65,537 bytes read; a hard 60 s deadline and the gate abort the connection from the cancellation thread.
+   Each request has its own TLS context (the platform's default trust; the app's network security configuration
+   applies) with an empty session cache, so no session or ticket links one download to the next; its sockets refuse
+   to open once it is cancelled or past its deadline and are closed then. Limits: a DNS lookup in progress cannot be
+   interrupted, and a cancellation landing during it may still let the platform open the TCP connection, but no TLS
+   handshake or request follows. Every thread entry point catches everything thrown: presence never ends `:node`.
+   The whole response a request may read (status line, headers, body, chunk framing) is bounded at 256 KiB at the
+   socket, since the platform's HTTP stack does not bound headers; the wrapper forwards the platform's SNI and
+   session-ticket setters and accepts only TLS 1.2 and 1.3 whoever enables protocols. The deadline runs on a monotonic
+   scheduler. Doze includes light idle (API 33 and later). An overflow is a protocol error the platform never retries
+   on another address, and the request's factory opens no further socket. Limit: with a system proxy (used as on
+   Windows), the proxy's own CONNECT reply is read before TLS, outside that bound.
+7. **Publication (A6; native helper approved 2026-12-07).** Into the engine's `incoming/` in app-private storage
+   (`files/pocol/incoming`, created 0700 by the engine; backups stay excluded). For every publication the directory is
+   opened afresh without following a link and must be a directory of this app's uid, readable, writable and searchable
+   by it, with no group or other access; it is then pinned, and every later operation is relative to that descriptor.
+   The document is written to a new temporary file (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, checked private with one link)
+   and synced. Just before publication the pinned directory is checked again and its path must still name it (device
+   and inode), then the gate is asked. The bridge (`bridge.c`, `Native.publishNoReplace`) then gives the file its final
+   name, never replacing one, descriptor-relative on the pinned directory:
+   - API 30 and later: `renameat2(RENAME_NOREPLACE)`, used only when the C library exports it (looked up with
+     `dlsym`, never by issuing the system call, so no seccomp policy is ever probed; bionic exports it from API 30,
+     where its seccomp policy allows it);
+   - API 26 to 29, and a filesystem without the flag: an exclusive `flock` on the directory, a check that the name is
+     free (`fstatat`, no link followed) and `renameat`. The exclusive-writer invariant: every creator of
+     `observers.<n>.json` and `import.<n>.json` is this publisher (automatic downloads and manual imports; one lock in
+     the process, the directory lock across processes, each publication opening its own descriptor since the lock
+     belongs to the open description); the engine only reads and removes those names. With the lock, eight processes
+     publishing 320 documents at once lose none; without it the same contention loses most of them (host test).
+   A taken name, or a link at it, moves to the next index. The temporary name is removed on failure and the directory
+   synced. A directory swapped before publication is refused and nothing is written into the new one; one swapped in
+   the last instant leaves the file in the pinned, now unnamed directory, reported. No hard link is used (Android's
+   SELinux forbids them to apps). Only this app's own temporary files untouched for 10 minutes are cleaned up. The
+   schedule file is written through a temporary file the same way (0600, no link followed, synced), renamed over its
+   own name, the directory synced.
+8. **Screens and languages (A8, C1 D1, D3, D5).** The Windows flow, ported: the role switch to Wallet and miner asks
+   first when no answer is recorded for the current disclosure version (cancel keeps wallet only; the answer is sent
+   after the engine confirms the role), an existing miner is asked once per start (Decide later writes nothing), a
+   renewal for another version; two equal choices, nothing preselected, closing never means yes. The Settings card
+   keeps the saved choice, effective sharing, the reason, actual check-ins, the configuration (sequence, expiry,
+   hold), the download state (with "paused by Battery Saver, Data Saver or Doze"), withdrawal outcomes; Turn off is
+   always offered; no IP address, endpoint, ticket or key is shown. The answer recorded on disk is read by the
+   downloader's control thread on file events and passed with the status (no file read on the UI thread). The
+   role-switch answer is checked against the status that carries the mode answer, and is dropped whenever set_mode is
+   not sent, refused, lost or ends with a restart; an import's reply and verdict survive an activity recreation. Manual
+   import uses the document picker (no storage permission), reads at most 65,537 bytes on a background thread, shows
+   the SHA-256 of the exact bytes and the file's unverified claims, and submits those bytes to the service, which
+   writes `import.<n>.json` while the gate holds; the engine's verdict (held, refused, adopted) is shown, matched by
+   SHA-256 and time. Texts: `PresenceText.java`, generated from the Windows `PresenceText.cs` (same keys and texts,
+   plus six Android keys), English disclosure equal to the engine's `DISCLOSURE_EN` and Arabic to the Windows one
+   (`deploy/standalone/test_android_presence.py`). RTL: the manifest now declares `supportsRtl`; every existing screen
+   and dialog is pinned left to right, and only the presence card and dialogs follow the chosen language (a switch on
+   them changes it for the run).
+9. **Tests.** Engine: `mobile::tests` (request ids, a withdrawal jumping a full queue and cancelling only earlier
+   consents, accepted/queued, the withdrawal answer surviving full histories). Host JVM
+   (`deploy/standalone/test_android_presence.py`, `hosttest/PresenceHostTest.java`, SIMULATED platform: portable
+   publisher, fake HTTPS): the C1 downloader tests ported (34 closed gates, 15 file cases, all URLs in random order with
+   gaps, the schedule's backoff, restarts, corrupt/future/unwritable/linked files and races, cancellation, no
+   publication after closure, size limits, manual import), plus file events instead of polling, freshness, adoption
+   versus closure, Battery Saver / Data Saver / Doze, request-id matching and the screens' decisions; mutation-checked
+   (the stale-reset generation, freshness, adoption and energy guards). Static rules (no location API or new
+   permission, TLS never weakened, private no-follow files, RTL pinning, downloader in `:node` only, arm64 release).
+   Native publication on the host (`deploy/standalone/test_android_publish.c`): both paths, collisions, a link at the
+   name, invalid names, eight concurrent processes, and the same contention without the lock losing documents.
+   Emulator (`.github/workflows/android-emulator.yml`, API 26 and API 35 x86_64, test-only debug build, a test CA generated per
+   run and trusted for `localhost` only; that configuration and the x86_64 libraries come from `src/emulatorTest`, used only with
+   `-Ppocol.emulatorTest`, so an ordinary debug build has neither): Os publication (permissions,
+   no overwrite, swapped/shared/linked/missing directory), the schedule on device storage, HTTPS against a local TLS
+   server (success, untrusted certificate, wrong host name, redirects, sizes, encoding, deadline, cancellation, the
+   headers and protocol the server saw), FileObserver wake-up and idle cost, Battery Saver / Data Saver / Doze, and
+   the screens in English and Arabic at phone and wide sizes with screenshots. The release APK is unchanged in
+   packaging (arm64-v8a, no test CA, no network security configuration); Gradle refuses a release with the emulator
+   property.
+10. **Residuals (for the owner).**
+    - Emulator results and screenshots come only from the emulator workflow, which runs on a pull request or dispatch
+      (owner's approval); no KVM is available in the development container.
+    - The A6 helper and the A4 permission were approved on 2026-12-07 (items 5 and 7). Their runtime proof is the
+      emulator job on API 26 and API 35 (publication under enforcing SELinux on both paths, collisions, concurrent
+      publishers, cancellation, a swapped directory; network loss and return, Data Saver on a metered network; the
+      engine's hold enforcement run as an Android executable), which runs on a pull request or dispatch.
+    - G1 drills and the G2 physical-device measurements (low-end and mid-range arm64, Android 8 and current, Wi-Fi and
+      LTE, screen-off, Doze, Battery Saver, Data Saver, batterystats and TrafficStats) remain required before G3;
+      emulator and host figures are not device measurements.
+    - The disclosure points recorded for D5 and the legal review stay open.
