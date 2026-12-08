@@ -528,6 +528,65 @@ mod on_chain {
         assert_eq!(pocold::wallet::amount(m["amount"].as_str().unwrap()).unwrap()+pocold::wallet::amount(m["maximumFee"].as_str().unwrap()).unwrap(),bal,"{m}");
     }
 
+    /// Wallet UX-02 review basis on the other Wallet::quote callers: registration and bond top-up keep working on the
+    /// conservative basis (with this account's own transfer pending, and exactly at its boundary); an amount covered
+    /// only by an unconfirmed incoming transfer is refused at Review, as the pool's overdraft rule refuses the same
+    /// signed transaction at Confirm (so no quote that could have been submitted is lost); and while the pool is being
+    /// revalidated they ask to try again a moment later, then work.
+    #[test]
+    fn registration_and_top_up_keep_working_on_the_conservative_review_basis(){
+        let dir=Temp::new();let cfg=node_cfg(|_|{});
+        let mut node=pocold::node::Node::open(node_config(&dir,false),node_spec(&cfg)).unwrap();let alice=devnet::account_key("alice");
+        let home_dir=Temp::new();let home=pocold::launcher::Home::open(&home_dir.0).unwrap();let key=home.key().unwrap();let me=key.address();
+        let mut clock=cfg.g_ts;
+        let mut mine=|node:&mut pocold::node::Node,want:usize|{clock+=4;let p=node.chain.full_entry(&node.chain.head).unwrap();let selection=node.template_selection(&p,clock);
+            assert_eq!(selection.txs.len(),want);let b=solve(node,selection.txs,clock);assert!(node.import(b,None).unwrap());};
+        let fund=priced_tx(&alice,0,me,U256::from(10u128.pow(18)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(fund,false).unwrap();
+        mine(&mut node,1);
+        let mut wallet=pocold::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"set_mode","mode":"miner"}"#)["type"],"mode");
+        let confirm=|w:&mut pocold::wallet::Wallet,n:&mut pocold::node::Node,q:&serde_json::Value|w.handle(n,&serde_json::json!({"method":"confirm","quote_id":q["quoteId"]}).to_string());
+        let wei=|v:&serde_json::Value,k:&str|pocold::wallet::amount(v[k].as_str().unwrap()).unwrap();
+        const WAIT:&str="The node is still checking pending transactions after a new block. Try again in a moment.";
+        // Revalidation still to do: registration waits, then works once settled.
+        node.requeue_unsettled(Vec::new());
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"quote_register","bond":"0.5"}"#)["message"],WAIT);
+        node.requeue_for_revalidation(Vec::new());assert!(!node.pool_pending());
+        // This account's own transfer pending: registration with a bond is quoted, confirmed and included.
+        let t=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":format!("{:#x}",new_address(175)),"amount":"0.1"}).to_string());
+        assert_eq!(confirm(&mut wallet,&mut node,&t)["type"],"submitted");
+        let q=wallet.handle(&mut node,r#"{"method":"quote_register","bond":"0.5"}"#);assert_eq!(q["type"],"quote","{q}");
+        assert_eq!(confirm(&mut wallet,&mut node,&q)["type"],"submitted");
+        mine(&mut node,2);
+        let status=wallet.status(&node);assert_eq!((&status["registryStatus"],&status["bondHeld"]),(&serde_json::json!("probation"),&serde_json::json!("0.5")),"{status}");
+        // Top-up: waits during revalidation, then quoted, confirmed and included.
+        node.requeue_unsettled(Vec::new());
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"quote_top_up","amount":"0.001"}"#)["message"],WAIT);
+        node.requeue_for_revalidation(Vec::new());
+        let q=wallet.handle(&mut node,r#"{"method":"quote_top_up","amount":"0.001"}"#);assert_eq!(q["type"],"quote","{q}");
+        assert_eq!(confirm(&mut wallet,&mut node,&q)["type"],"submitted");
+        mine(&mut node,1);
+        assert_eq!(wallet.status(&node)["bondHeld"],"0.501");
+        // Exactly at the boundary: the whole balance less the maximum fee is quoted; one wei more is not.
+        let probe=wallet.handle(&mut node,r#"{"method":"quote_top_up","amount":"0.001"}"#);let cost=wei(&probe,"maximumFee");
+        let bal=balance(&node,me);
+        let edge=wallet.handle(&mut node,&serde_json::json!({"method":"quote_top_up","amount":pocold::wallet::coins(bal-cost)}).to_string());
+        assert_eq!((edge["type"].as_str(),wei(&edge,"maximumTotal")),(Some("quote"),bal),"{edge}");
+        let over=wallet.handle(&mut node,&serde_json::json!({"method":"quote_top_up","amount":pocold::wallet::coins(bal-cost+U256::from(1))}).to_string());
+        assert_eq!(over["message"],"Insufficient available balance for the amount and maximum fee","{over}");
+        // Covered only by an unconfirmed incoming transfer: refused at Review, and the pool refuses the same signed
+        // top-up at Confirm too (the overdraft rule), so the stricter Review loses nothing that could be submitted.
+        let gift=priced_tx(&alice,1,me,U256::from(10u128.pow(17)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(gift,false).unwrap();
+        let more=bal-cost+U256::from(10u128.pow(16));
+        let r=wallet.handle(&mut node,&serde_json::json!({"method":"quote_top_up","amount":pocold::wallet::coins(more)}).to_string());
+        assert_eq!(r["message"],"Insufficient available balance for the amount and maximum fee","{r}");
+        let fee=cost/U256::from(1_000_000u64);
+        let nonce=node.pool_view().account(&me).map(|a|a.info.nonce).unwrap();
+        let signed=Tx{chain_id:777938,nonce,max_priority:U256::from(1_000_000_000u64),max_fee:fee,gas:1_000_000,to:Some(apply::program_address(0)),value:more,
+            data:Bytes::from(revm::primitives::keccak256("topUp()")[..4].to_vec())}.sign_1559(&key);
+        assert_eq!(node.submit_tx(signed,false).unwrap_err(),pocold::node::POOL_OVERDRAFT,"the pool refuses what Review now refuses");
+    }
+
     /// V3-08 in the wallet engine (G3b' review): the registry takes one maintenance operation per identity per block, so
     /// while a confirmed top-up is still in the node's pool the status hides Top up bond and a second quote_top_up is
     /// refused with the reason (a second would revert and cost its fee); once the top-up is included both return. Another

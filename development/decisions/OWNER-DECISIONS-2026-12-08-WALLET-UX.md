@@ -96,10 +96,32 @@ not send (no engine, a pending request) in the Send window. Refuted and left: a 
 one-request guard while a quote is outstanding (the answer still never fills anything and the engine keeps one quote);
 the baseline step's share of the run step's time (now bounded to about 11 minutes, within the 50-minute step).
 
+## Owner decisions on PR #138 (2026-12-08, at `08cb5e06`)
+
+- **The conservative balance basis for MAX and quote_send is approved.** The owner asked to confirm that it, and the
+  pool-revalidation wait, preserve the other `Wallet::quote` callers: mining registration (earn-in and by replacement)
+  and bond top-up. Confirmed:
+  - In code: the wallet's Confirm submits through `Node::submit_tx`, which admits it as a new submission (`fresh`), so
+    the pool's overdraft rule already requires gas limit × maximum fee + value ≤ the head-state balance less this
+    account's pooled and parked transactions. Review now applies that same rule before signing (and the pending-state
+    balance as before), so it refuses only quotes the pool would have refused at Confirm. The revalidation wait is
+    momentary: `submit_tx` itself settles the backlog first, and the quote works once it is settled.
+  - In a test on a v3 node (`registration_and_top_up_keep_working_on_the_conservative_review_basis`): registration with
+    a bond and a top-up are quoted, confirmed and included with this account's own transfer pending; a top-up of exactly
+    the balance less the maximum fee is quoted and one wei more is refused; an amount covered only by an unconfirmed
+    incoming transfer is refused at Review and the same signed top-up is refused by the pool (`POOL_OVERDRAFT`); during
+    revalidation both ask to try again and then work. The existing registration, top-up, rejoin and earn-in tests pass.
+  - No consensus, fee policy or transaction execution change.
+- **C1 Windows retry-schedule test timing (resolved).** `PresenceDownloaderTests.ScheduleBoundsRetriesAcrossRestarts`
+  advanced its simulated clock 13 h between passes, short of the longest approved wait (12 h + up to 10 % jitter =
+  13.2 h), so it failed about one run in six (it did on PR #138's Windows run). Test-only correction: 14 h, as the
+  Android port steps. Backoff bounds, assertions, security checks and the production downloader are unchanged.
+
 ## Open items for the owner
 
 1. Approval to open the Wallet UX pull request; then the emulator (API 26 and 35), Windows WPF and all applicable CI;
    then approval to merge. After the merge, the Stage 4 plan resumes.
 2. Separate investigations, unchanged by this work: Observer sustained-load performance, the intermittent discovery
-   test, B6's equal-work convergence, isolated mining and network partitioning, the C1 Windows retry-schedule test
-   timing, the Dependabot alerts, the D5 disclosure review, and G1/G2 production-readiness testing.
+   test, B6's equal-work convergence, isolated mining and network partitioning, the Dependabot alerts, the D5
+   disclosure review, and G1/G2 production-readiness testing. (The C1 Windows retry-schedule test timing is resolved
+   above.)
