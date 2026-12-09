@@ -114,7 +114,13 @@ start() {
 
   timeout 60 adb start-server || fail "the adb server did not start"
   note "starting the API $api emulator"
-  nohup emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on > "$LOG" 2>&1 &
+  # Below API 30 the image picks its network topology from the emulator's Wi-Fi feature (init.ranchu-net.sh reads
+  # ro.kernel.qemu.wifi): Wi-Fi and cellular, which the tests turn off with svc, or else an Ethernet default network
+  # on eth0 that no shell command can turn off. The feature is requested explicitly, as the image declares it
+  # (advancedFeatures.ini: Wifi = on); API 30 and later keep the emulator's default.
+  local features=()
+  [ "$api" -ge 30 ] || features=(-feature Wifi)
+  nohup emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on "${features[@]}" > "$LOG" 2>&1 &
   echo $! > "$PIDFILE"
   echo "::group::Emulator startup"
   wait_until "the emulator to register with adb" "$DEVICE_SECONDS" device_up
@@ -126,7 +132,10 @@ start() {
   for k in window_animation_scale transition_animation_scale animator_duration_scale; do
     a shell settings put global "$k" 0 || fail "settings put global $k 0 failed"
   done
-  { echo "sdk $(a shell getprop ro.build.version.sdk | tr -d '\r')"; echo "selinux $(a shell getenforce | tr -d '\r')"; } | tee "$EVIDENCE/device.txt"
+  { echo "sdk $(a shell getprop ro.build.version.sdk | tr -d '\r')"; echo "selinux $(a shell getenforce | tr -d '\r')"
+    echo "wifi ro.kernel.qemu.wifi=$(a shell getprop ro.kernel.qemu.wifi | tr -d '\r') ro.boot.qemu.wifi=$(a shell getprop ro.boot.qemu.wifi | tr -d '\r')"
+    echo "kernel qemu parameters: $(a shell cat /proc/cmdline 2>/dev/null | tr ' ' '\n' | grep -E '^(androidboot\.)?qemu\.(wifi|hw|gles)' | tr '\n' ' ')"
+    echo "interfaces: $(a shell ls /sys/class/net 2>/dev/null | tr -d '\r' | tr '\n' ' ')"; } | tee "$EVIDENCE/device.txt"
   note "emulator ready"
 }
 

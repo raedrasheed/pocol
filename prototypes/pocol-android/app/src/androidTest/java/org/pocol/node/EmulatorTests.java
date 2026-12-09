@@ -318,6 +318,22 @@ public final class EmulatorTests extends Instrumentation {
     private void saver(boolean on) throws IOException {
         if (Build.VERSION.SDK_INT >= 28) shell("cmd power set-mode " + (on ? 1 : 0)); else shell("settings put global low_power " + (on ? 1 : 0));
     }
+    /** Every network the app sees ("*" marks the default): transports and the capabilities DeviceEnergy reads. */
+    private String networks() {
+        android.net.ConnectivityManager cm = ctx().getSystemService(android.net.ConnectivityManager.class);
+        android.net.Network active = cm.getActiveNetwork(); StringBuilder b = new StringBuilder("[");
+        for (android.net.Network n : cm.getAllNetworks()) {
+            android.net.NetworkCapabilities c = cm.getNetworkCapabilities(n);
+            b.append(n.equals(active) ? "*" : "").append(n).append(':');
+            if (c == null) { b.append("gone "); continue; }
+            String[] tn = {"wifi", "cellular", "ethernet", "vpn", "bluetooth"};
+            int[] tv = {android.net.NetworkCapabilities.TRANSPORT_WIFI, android.net.NetworkCapabilities.TRANSPORT_CELLULAR, android.net.NetworkCapabilities.TRANSPORT_ETHERNET, android.net.NetworkCapabilities.TRANSPORT_VPN, android.net.NetworkCapabilities.TRANSPORT_BLUETOOTH};
+            for (int i = 0; i < tn.length; i++) if (c.hasTransport(tv[i])) b.append(tn[i]).append(',');
+            b.append(c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) ? "internet," : "").append(c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? "validated," : "")
+             .append(c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ? "unmetered" : "metered").append(' ');
+        }
+        return b.append(active == null ? "] default none" : "]").toString();
+    }
     private void network(boolean wifi, boolean data) throws IOException { shell("svc wifi " + (wifi ? "enable" : "disable")); shell("svc data " + (data ? "enable" : "disable")); }
     private void energy() throws Exception {
         PresenceAndroid.DeviceEnergy e = new PresenceAndroid.DeviceEnergy(ctx());
@@ -342,8 +358,23 @@ public final class EmulatorTests extends Instrumentation {
             Thread.sleep(5000);
             long idle = dl.wakeups.get() - w0;
             check(idle == 0, "the network callback woke the downloader with nothing changed: " + idle + " wake-ups in 5 s");
-            network(false, false);
-            check(waitFor(() -> "no-network".equals(e.restriction()), 20000), "no network not seen: " + e.restriction());
+            // Evidence (Wallet UX CI, API 26): every network's transports and capabilities and the default network,
+            // before and after, and what the shell commands answered. The emulator image decides the topology: with
+            // its Wi-Fi feature, Wi-Fi and cellular (which svc controls); without it, an Ethernet default network on
+            // eth0 that nothing here can turn off (init.ranchu-net.sh), which DeviceEnergy rightly reports usable.
+            line("measure emulator: networks at rest " + networks() + "; " + shell("getprop ro.kernel.qemu.wifi").trim() + "/" + shell("getprop ro.boot.qemu.wifi").trim() + " (ro.kernel.qemu.wifi/ro.boot.qemu.wifi)");
+            String wifiOff = shell("svc wifi disable").trim(), dataOff = shell("svc data disable").trim();
+            line("measure emulator: 'svc wifi disable' answered '" + wifiOff + "', 'svc data disable' answered '" + dataOff + "'");
+            boolean gone = waitFor(() -> "no-network".equals(e.restriction()), 20000);
+            line("measure emulator: networks after disabling Wi-Fi and data " + networks() + "; DeviceEnergy " + e.restriction());
+            if (!gone) {
+                android.net.ConnectivityManager cmx = ctx().getSystemService(android.net.ConnectivityManager.class);
+                android.net.Network act = cmx.getActiveNetwork(); android.net.NetworkCapabilities caps = act == null ? null : cmx.getNetworkCapabilities(act);
+                boolean usable = caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                check(usable, "DeviceEnergy defect: no usable default network, yet the restriction is " + e.restriction() + ": " + networks());
+                check(!caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET), "emulator connectivity: a usable Ethernet default network remains after Wi-Fi and data were disabled (the image's no-Wi-Fi topology); DeviceEnergy rightly reports it usable: " + networks());
+            }
+            check(gone, "no network not seen: " + e.restriction() + ": " + networks());
             check(waitFor(() -> dl.wakeups.get() > w0, 10000), "the network loss did not wake the downloader");
             network(true, true);
             check(waitFor(() -> e.restriction() == null, 30000), "the network did not come back: " + e.restriction());
