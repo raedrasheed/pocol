@@ -1739,6 +1739,17 @@ fn sustained_load_and_floods_at_the_production_limits() {
         per_group_min: u64,
         hellos: u64,
         status: [u64; 6],
+        /// Diagnostics (reported, never asserted): Hellos offered per second, Hellos per client thread, answers that
+        /// were neither a Challenge nor a Result (read errors, timeouts, closes), and round trips (connect to the
+        /// first answer) in log2-microsecond buckets, for refusals and for grants.
+        hellos_per_sec: Vec<u64>,
+        per_thread: Vec<u64>,
+        other: u64,
+        rtt_refused: [u64; 32],
+        rtt_granted: [u64; 32],
+        /// The client threads' own CPU and run-queue wait over the flood (ms; read by each thread before it ends).
+        client_cpu: f64,
+        client_wait: f64,
     }
     let flood = |port: u16, x: [u8; 18], threads: u8, secs: u64, base_group: u8, keys: std::sync::Arc<Vec<Key>>| -> Flood {
         let t0 = Instant::now();
@@ -1747,6 +1758,10 @@ fn sustained_load_and_floods_at_the_production_limits() {
                 let keys = keys.clone();
                 std::thread::spawn(move || {
                     let mut per_sec = vec![0u64; secs as usize + 1];
+                    let mut hellos_per_sec = vec![0u64; secs as usize + 1];
+                    let (mut other, mut rtt_refused, mut rtt_granted) = (0u64, [0u64; 32], [0u64; 32]);
+                    let bucket = |t: Instant| (64 - (t.elapsed().as_micros() as u64).max(1).leading_zeros() as usize).min(31);
+                    let sched0 = thread_sched();
                     let mut per_group: HashMap<(u8, u64), u64> = HashMap::new();
                     let (mut hellos, mut status) = (0u64, [0u64; 6]);
                     let mut i = 0usize;
@@ -1754,13 +1769,16 @@ fn sustained_load_and_floods_at_the_production_limits() {
                         let g = base_group + k * 4 + (i % 4) as u8;
                         let r = 32 + (k as usize * 7 + i) % 224;
                         i += 1;
+                        let rt = Instant::now();
                         let mut s = dial(port, Some(Ipv4Addr::new(127, g, 0, 1)));
                         let mut c_nonce = [0u8; 32];
                         getrandom::getrandom(&mut c_nonce).unwrap();
                         send(&mut s, &Msg::Hello { c_nonce, x, ticket: vec![] });
                         hellos += 1;
+                        hellos_per_sec[(t0.elapsed().as_secs() as usize).min(secs as usize)] += 1;
                         match recv(&mut s) {
                             Ok(Msg::Challenge(c)) => {
+                                rtt_granted[bucket(rt)] += 1;
                                 let sec = t0.elapsed().as_secs();
                                 per_sec[(sec as usize).min(secs as usize)] += 1;
                                 *per_group.entry((g, sec)).or_default() += 1;
@@ -1769,19 +1787,49 @@ fn sustained_load_and_floods_at_the_production_limits() {
                                     status[st as usize] += 1;
                                 }
                             }
-                            Ok(Msg::Result { status: st, .. }) => status[st as usize] += 1,
-                            _ => {}
+                            Ok(Msg::Result { status: st, .. }) => {
+                                rtt_refused[bucket(rt)] += 1;
+                                status[st as usize] += 1
+                            }
+                            _ => other += 1,
                         }
                     }
-                    (per_sec, per_group, hellos, status)
+                    let sched1 = thread_sched();
+                    (per_sec, per_group, hellos, status, hellos_per_sec, other, rtt_refused, rtt_granted, (sched1.0 - sched0.0, sched1.1 - sched0.1))
                 })
             })
             .collect();
-        let mut f = Flood { per_sec: vec![0; secs as usize + 1], per_group_max: 0, per_group_min: 0, hellos: 0, status: [0; 6] };
+        let mut f = Flood {
+            per_sec: vec![0; secs as usize + 1],
+            per_group_max: 0,
+            per_group_min: 0,
+            hellos: 0,
+            status: [0; 6],
+            hellos_per_sec: vec![0; secs as usize + 1],
+            per_thread: vec![],
+            other: 0,
+            rtt_refused: [0; 32],
+            rtt_granted: [0; 32],
+            client_cpu: 0.0,
+            client_wait: 0.0,
+        };
         let mut groups: HashMap<(u8, u64), u64> = HashMap::new();
         for h in out {
-            let (ps, pg, hl, st) = h.join().unwrap();
+            let (ps, pg, hl, st, hps, ot, rr, rg, sched) = h.join().unwrap();
+            f.client_cpu += sched.0;
+            f.client_wait += sched.1;
             for (a, b) in f.per_sec.iter_mut().zip(ps) {
+                *a += b;
+            }
+            for (a, b) in f.hellos_per_sec.iter_mut().zip(hps) {
+                *a += b;
+            }
+            f.per_thread.push(hl);
+            f.other += ot;
+            for (a, b) in f.rtt_refused.iter_mut().zip(rr) {
+                *a += b;
+            }
+            for (a, b) in f.rtt_granted.iter_mut().zip(rg) {
                 *a += b;
             }
             for (k, v) in pg {
@@ -1802,9 +1850,27 @@ fn sustained_load_and_floods_at_the_production_limits() {
     };
     // Phase 1: sustained overload from 64 groups (16 clients) for 20 s.
     w.tick();
+    let diag0 = (obs_status(&w.n)["counters"].clone(), tcp_ext(), tasks(), cpu_split());
+    let (host0, procs0) = (host_cpu(), processes());
     let (c0, secs) = (cpu(), 20u64);
     let f = flood(w.port, w.x, 16, secs, 10, keys.clone());
     let used = cpu() - c0;
+    // Diagnostics (reported, never asserted; network hardening, 2026-12-10): where a shortfall of the sustained rate
+    // comes from. The server's own counters (Challenges it granted, Hellos it refused and why), the clients' view
+    // (Hellos offered and Challenges received each second, per thread, failed reads, round trips), CPU and scheduling
+    // (process user/system, the listener thread's and the client threads' CPU and run-queue wait from schedstat, load,
+    // CPU pressure) and the kernel's TCP drops and overflows over the phase.
+    let diag1 = (obs_status(&w.n)["counters"].clone(), tcp_ext(), tasks(), cpu_split());
+    let (host1, procs1) = (host_cpu(), processes());
+    eprintln!(
+        "B5 DIAG: {}; flood client threads: CPU {:.0} ms, run-queue wait {:.0} ms; host CPU over the phase (/proc/stat, all CPUs, s): {}; busiest other processes over the phase: {}; kernel settings: {}",
+        b5_diag(&diag0, &diag1, &f.per_sec, &f.hellos_per_sec, &f.per_thread, f.other, &f.rtt_refused, &f.rtt_granted),
+        f.client_cpu,
+        f.client_wait,
+        host_delta(&host0, &host1),
+        busiest(&procs0, &procs1),
+        kernel_settings()
+    );
     let granted: u64 = f.per_sec.iter().sum();
     let sustained: f64 = f.per_sec[3..secs as usize].iter().sum::<u64>() as f64 / (secs - 3) as f64;
     eprintln!(
@@ -2047,3 +2113,153 @@ fn a_revoked_keys_outstanding_batch_does_not_block_new_batches() {
     let p = w.poll(None);
     assert!(p["batchSeq"].as_u64().unwrap() > out1 && p["batchKey"] == hex(&w.d.addr("obs-1-standby")).as_str(), "{p}");
 }
+
+// ---- B5 diagnostics (reported by sustained_load_and_floods_at_the_production_limits, never asserted) --------------------
+/// TcpExt counters from /proc/net/netstat that show listen-queue and TIME_WAIT pressure.
+fn tcp_ext() -> HashMap<String, i64> {
+    let t = std::fs::read_to_string("/proc/net/netstat").unwrap_or_default();
+    let lines: Vec<&str> = t.lines().filter(|l| l.starts_with("TcpExt:")).collect();
+    let mut out = HashMap::new();
+    if lines.len() == 2 {
+        for (k, v) in lines[0].split_whitespace().zip(lines[1].split_whitespace()).skip(1) {
+            if ["ListenOverflows", "ListenDrops", "TCPTimeWaitOverflow", "TCPBacklogDrop", "TCPReqQFullDrop", "TCPReqQFullDoCookies", "SyncookiesSent", "TW", "TCPAbortOnData"].contains(&k) {
+                out.insert(k.to_string(), v.parse().unwrap_or(0));
+            }
+        }
+    }
+    out
+}
+/// Per thread of this process: name, CPU (utime + stime, ms), run-queue wait (ms, schedstat), involuntary switches.
+fn tasks() -> HashMap<u64, (String, f64, f64, u64)> {
+    let mut out = HashMap::new();
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+        let Ok(tid) = e.file_name().to_string_lossy().parse::<u64>() else { continue };
+        let d = e.path();
+        let name = std::fs::read_to_string(d.join("comm")).unwrap_or_default().trim().to_string();
+        let stat = std::fs::read_to_string(d.join("stat")).unwrap_or_default();
+        let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
+        let cpu = if f.len() > 13 { (f[11].parse::<f64>().unwrap_or(0.0) + f[12].parse::<f64>().unwrap_or(0.0)) * 1000.0 / tick } else { 0.0 };
+        let wait = std::fs::read_to_string(d.join("schedstat")).ok().and_then(|x| x.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok())).map_or(-1.0, |ns| ns / 1e6);
+        let nv = std::fs::read_to_string(d.join("status")).unwrap_or_default().lines().find(|l| l.starts_with("nonvoluntary_ctxt_switches")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0);
+        out.insert(tid, (name, cpu, wait, nv));
+    }
+    out
+}
+/// Process user and system CPU (s).
+fn cpu_split() -> (f64, f64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    (ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1e6, ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1e6)
+}
+/// A log2-microsecond histogram's percentile (the bucket's upper bound, us).
+fn hist_pct(h: &[u64; 32], p: f64) -> u64 {
+    let n: u64 = h.iter().sum();
+    if n == 0 {
+        return 0;
+    }
+    let want = ((n as f64) * p).ceil() as u64;
+    let mut acc = 0;
+    for (i, c) in h.iter().enumerate() {
+        acc += c;
+        if acc >= want {
+            return 1u64 << i;
+        }
+    }
+    1 << 31
+}
+type Diag = (Value, HashMap<String, i64>, HashMap<u64, (String, f64, f64, u64)>, (f64, f64));
+#[allow(clippy::too_many_arguments)]
+fn b5_diag(d0: &Diag, d1: &Diag, granted: &[u64], offered: &[u64], per_thread: &[u64], other: u64, rr: &[u64; 32], rg: &[u64; 32]) -> String {
+    let counters: Vec<String> = d1.0.as_object().map_or(vec![], |m| {
+        m.iter().filter_map(|(k, v)| v.as_i64().map(|b| format!("{k} +{}", b - d0.0[k].as_i64().unwrap_or(0)))).collect()
+    });
+    let tcp: Vec<String> = d1.1.iter().map(|(k, v)| format!("{k} +{}", v - d0.1.get(k).copied().unwrap_or(0))).collect();
+    // Threads: the listener ("observer"), the flood clients (named after the test), the rest; CPU and run-queue wait over the phase.
+    let mut by: HashMap<&str, (f64, f64, u64, usize)> = HashMap::new();
+    for (tid, (name, cpu, wait, nv)) in &d1.2 {
+        let (c0, w0, n0) = d0.2.get(tid).map_or((0.0, 0.0, 0), |x| (x.1, x.2.max(0.0), x.3));
+        let kind = if name == "observer" { "listener" } else if name.starts_with("sustained_load") { "clients+test" } else { "other" };
+        let e = by.entry(kind).or_default();
+        e.0 += cpu - c0;
+        e.1 += wait.max(0.0) - w0;
+        e.2 += nv - n0;
+        e.3 += 1;
+    }
+    let threads: Vec<String> = by.iter().map(|(k, (c, w, n, t))| format!("{k} ({t} threads): CPU {:.0} ms, run-queue wait {:.0} ms, involuntary switches {n}", c, w)).collect();
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let pressure = std::fs::read_to_string("/proc/pressure/cpu").unwrap_or_default().lines().next().unwrap_or("n/a").to_string();
+    let sock = std::fs::read_to_string("/proc/net/sockstat").unwrap_or_default().lines().find(|l| l.starts_with("TCP:")).unwrap_or("").to_string();
+    let (mn, mx) = (per_thread.iter().min().copied().unwrap_or(0), per_thread.iter().max().copied().unwrap_or(0));
+    format!(
+        "CPUs {cpus}; process CPU user {:.2} s, system {:.2} s; {}; load {}; cpu pressure {pressure}; {sock}; server counters over the phase: {}; kernel TcpExt: {}; clients: Hellos offered per second {:?}, Challenges received per second {:?}, Hellos per client thread {mn}..{mx}, failed reads {other}; round trip (connect to answer) refused p50/p99/max {}/{}/{} us, granted p50/p99/max {}/{}/{} us",
+        d1.3 .0 - d0.3 .0,
+        d1.3 .1 - d0.3 .1,
+        threads.join("; "),
+        load.trim(),
+        counters.join(", "),
+        tcp.join(", "),
+        offered,
+        granted,
+        hist_pct(rr, 0.5),
+        hist_pct(rr, 0.99),
+        hist_pct(rr, 1.0),
+        hist_pct(rg, 0.5),
+        hist_pct(rg, 0.99),
+        hist_pct(rg, 1.0)
+    )
+}
+/// This thread's CPU (utime + stime) and run-queue wait (schedstat), ms.
+fn thread_sched() -> (f64, f64) {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap_or_default();
+    let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
+    let cpu = if f.len() > 13 { (f[11].parse::<f64>().unwrap_or(0.0) + f[12].parse::<f64>().unwrap_or(0.0)) * 1000.0 / tick } else { 0.0 };
+    let wait = std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|x| x.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok())).map_or(0.0, |ns| ns / 1e6);
+    (cpu, wait)
+}
+/// The host's CPU time by kind (/proc/stat "cpu" line, clock ticks).
+fn host_cpu() -> Vec<u64> {
+    std::fs::read_to_string("/proc/stat").unwrap_or_default().lines().next().unwrap_or("").split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect()
+}
+fn host_delta(a: &[u64], b: &[u64]) -> String {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let names = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"];
+    names.iter().enumerate().filter_map(|(i, n)| Some(format!("{n} {:.1}", (b.get(i)?.saturating_sub(*a.get(i)?)) as f64 / tick))).collect::<Vec<_>>().join(", ")
+}
+/// Every process's name and CPU (utime + stime, clock ticks).
+fn processes() -> HashMap<u32, (String, u64)> {
+    let mut out = HashMap::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let name = stat.split_once('(').and_then(|x| x.1.rsplit_once(')')).map_or(String::new(), |x| x.0.to_string());
+        let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
+        if f.len() > 13 {
+            out.insert(pid, (name, f[11].parse::<u64>().unwrap_or(0) + f[12].parse::<u64>().unwrap_or(0)));
+        }
+    }
+    out
+}
+/// The five processes other than this one that used the most CPU between the two samples.
+fn busiest(a: &HashMap<u32, (String, u64)>, b: &HashMap<u32, (String, u64)>) -> String {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let me = std::process::id();
+    let mut v: Vec<(u64, String, u32)> = b.iter().filter(|(p, _)| **p != me).map(|(p, (n, t))| (t.saturating_sub(a.get(p).map_or(0, |x| x.1)), n.clone(), *p)).filter(|x| x.0 > 0).collect();
+    v.sort_by(|x, y| y.0.cmp(&x.0));
+    let top: Vec<String> = v.iter().take(5).map(|(t, n, p)| format!("{n}[{p}] {:.1} s", *t as f64 / tick)).collect();
+    if top.is_empty() { "none".into() } else { top.join(", ") }
+}
+fn kernel_settings() -> String {
+    let r = |p: &str| std::fs::read_to_string(p).map(|s| s.split_whitespace().collect::<Vec<_>>().join("-")).unwrap_or_else(|_| "n/a".into());
+    format!(
+        "tcp_max_tw_buckets {}, ip_local_port_range {}, tcp_tw_reuse {}, somaxconn {}, tcp_max_syn_backlog {}",
+        r("/proc/sys/net/ipv4/tcp_max_tw_buckets"),
+        r("/proc/sys/net/ipv4/ip_local_port_range"),
+        r("/proc/sys/net/ipv4/tcp_tw_reuse"),
+        r("/proc/sys/net/core/somaxconn"),
+        r("/proc/sys/net/ipv4/tcp_max_syn_backlog")
+    )
+}
+

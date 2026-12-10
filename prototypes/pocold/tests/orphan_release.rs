@@ -51,8 +51,7 @@ fn branch(m:&mut Net,parent:[u8;32],len:usize)->Vec<Block>{
     let mut out=vec![];let mut p=parent;
     for i in 0..len{let b=if i==0{signed(m,p,0)}else{fallback(m,p,0)};import(m,&b);p=b.hash();out.push(b);}out
 }
-fn node(tag:&str)->(pocold::node::Node,std::path::PathBuf){node_on(tag,None,None)}
-/// As `node`, with a P2P listener and an RPC port (the responsiveness measurement runs the node's own event loop).
+/// A node, optionally with a P2P listener and an RPC port (the responsiveness measurement runs its own event loop).
 fn node_on(tag:&str,listen:Option<std::net::SocketAddr>,rpc:Option<std::net::SocketAddr>)->(pocold::node::Node,std::path::PathBuf){
     use pocold::node::{Config,Node};
     let dir=std::env::temp_dir().join(format!("pocold-orphan-{tag}-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);
@@ -346,10 +345,11 @@ fn session_states_kept(tag:&str,with_side:bool){
 /// with a P2P listener and an RPC port. A raw peer sends the lighter branch tip-first over P2P (Hello, then the
 /// blocks), the last frame being the branch's first block, which starts the release; meanwhile another thread asks
 /// the RPC port without pause, alternating `eth_blockNumber` (a light-lane method) and `pocol_status` (a node-thread
-/// one). The node answers both on its single event thread between events, so the latency of an RPC request that
-/// arrives during the release is what a wallet (which reads and submits over RPC) and the mining template (refreshed
-/// by the same thread on a new head; the hashing threads run on) wait. Reported per phase (idle before, the release,
-/// idle after): requests, p50, p99 and the maximum latency, and how many blocks were stored.
+/// one). The node answers both on its single event thread between events. What this measures is that RPC latency;
+/// a wallet (which reads and submits over RPC) and the mining template (refreshed by the same thread on a new head;
+/// the hashing threads run on) are not measured here, and what they would wait is only inferred from the code.
+/// Reported per phase (idle before, the release, idle after): requests, p50, p99 and the maximum latency, and how many
+/// blocks were stored. Branches of 10 and 25 blocks; the 64-parent bound of the orphan pool is not measured.
 #[test] #[ignore] fn b3_release_responsiveness(){
     use std::io::{Read,Write};
     use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU8,Ordering}};

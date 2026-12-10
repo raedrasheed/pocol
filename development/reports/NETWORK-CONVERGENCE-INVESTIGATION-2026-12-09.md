@@ -237,9 +237,12 @@ Properties:
   - The release is synchronous and recursive, as before. Its depth is bounded by the orphan pool: at most 64 parents.
   - Before the correction, a lighter branch's cascade was cut at about 9 levels by the budget, but a heavier branch's was not.
   - After it, a valid lighter branch is validated to the end, like a heavier one. Measured: 25 blocks in 197–218 ms, against 211–236 ms for the original's 9-block cascade, which re-executed 36 blocks.
-  - A full 64-parent cascade of valid blocks is therefore about half a second of the node's single event loop. Building it needs 64 valid blocks (PoW).
+  - A full 64-parent cascade was **not measured**. The branches measured are 10 and 25 blocks. A worst-case figure for 64 parents would be an extrapolation from them, and this report gives none. Building such a cascade needs 64 valid blocks (PoW).
   - Measured with the node's own event loop (`b3_release_responsiveness`). The node runs `start_network` and `run` with a P2P listener and an RPC port, and a raw peer sends the branch tip-first over P2P. Meanwhile a client asks the RPC port without pause, alternating `eth_blockNumber` and `pocol_status`.
-    - Both are answered on the node's single event thread, so their latency during a release is what a wallet waits. It is also the bound on how long a new head's mining template waits; the hashing threads keep running.
+    - What was measured is RPC latency on the node. Wallet latency and mining-template latency were **not measured**. From the code, both are answered on the node's single event thread:
+      - a wallet reads and submits over this RPC;
+      - a new head's mining template is refreshed by the same thread, while the hashing threads keep running.
+      So the RPC figures suggest what each would wait, but that is an inference, not a measurement.
     - Results, three runs each on this host (4 CPUs):
 
 | Branch | Code | Stored | RPC latency, idle (p50 / p99 / max) | RPC latency during the release (p50 / p99 / max) |
@@ -330,6 +333,33 @@ The behaviour is the same:
 
 The B3 correction does not change it.
 
+### 5.3 Proposal: a protocol-correct frozen-tips and convergence check (not yet applied)
+
+CI failed the frozen-tips check again on PR #138 (run 48558253593): three heads at 106 with identical total work, the common prefix ending at 104. Under fork choice (consensus.md §9) that is a valid state. Equal-work siblings stay apart while no block extends them, at any depth, so a fixed depth tolerance is not something the protocol promises. The proposal keeps every existing check and moves the convergence requirement to where the protocol does promise it: once mining resumes.
+
+Frozen phase (miners stopped, a, b and c restarted connected):
+1. **Unchanged:** one total work on every node, within 60 s.
+2. **Unchanged:** independent work validation. Each head's total work equals the W computed by the test from the committed targets of its canonical chain.
+3. **Common-prefix integrity:** identical hash, stateRoot and receiptsRoot at every shared height 1..shared, with no depth tolerance.
+4. **New, an equal-work tie, not a missing branch:** every node stores every other node's head (`eth_getBlockByHash`). A node that lacks another's branch fails here, whatever the depth.
+
+Mining resumed (the same nodes with their miners):
+
+5. **New, replacing the one-block tolerance with a stronger check:**
+   - One target height H is fixed when mining resumes: the highest frozen head plus kSafe, the nodes' own local confirmation depth (consensus.md §12), never finality.
+   - Within a bounded wait (240 s to grow kSafe past H, 120 s to agree), every node must report the same hash, stateRoot and receiptsRoot at every height 1..H. That includes the heights where the frozen heads differed.
+6. **New:** each new head's total work again equals the independently computed W.
+
+Then the miners stop again, and the existing restart and replay checks run unchanged: each node's live head is reproduced by its replay, and two independent replays agree.
+
+Fork choice, consensus and the other checks are unchanged. Every assertion is either kept or replaced by a stronger one. It is prototyped on branch `claude/frozen-tips-proposal` (from `ab28fa4e`, `prototypes/pocold/tests/e2e_devnet.py` only; not in either PR) and validated once end to end (47 checks, PASS):
+
+- **Frozen:** heads 106:0x0b4299 / 106:0xf11fa3 / 106:0xb72253, all at work 0x13bf00 and each equal to the independent W. The chains are identical to 101: an equal-work split five blocks deep, which the old check (shared ≥ 105) would have failed. Every node stored every other head.
+- **Mining resumed:** H = 112. All three nodes agreed at every height 1..112, with heads at 118 and total work equal to the independent W.
+- **Replay:** each node reproduced its live head (119), and two independent replays agreed.
+
+A five-block equal-work split while connected and mining is valid, but it bears on B4. Splits are not only one or two blocks deep, and they end when one side's next block outweighs the other. Applying the proposal is a decision for the owner.
+
 ## 6. CI evidence on failure (B1)
 
 `public-mainnet-e2e.yml` runs the public-genesis and devnet e2e steps with `POCOL_E2E_KEEP` set.
@@ -368,6 +398,34 @@ The native release workflow (`five-device-build.yml`, owner approval 2026-12-10)
 - Inside the full parallel suite here it also gave 128.0/s.
 - Its workload, duration, thresholds and assertions are unchanged.
 - The workflow checks that every non-ignored Observer test ran (21 with the others plus this one) and prints its `B5` lines.
+
+**Isolated, CI still fell short (run 48556538644).** Sustained 57.53/s against the 76.8 floor and the 128 target, with 15,314 Hellos/s offered, 30.99 s of process CPU and a 2,149 µs maximum listener-loop turn. Isolation alone did not fix it. What was examined (2026-12-10):
+
+- **Request processing (code).** A Hello reaches the challenge budget after a connection place (256), a group place (16), the Hello deadline (500 ms) and two observer-state checks (anchor age, attestation queue). The global bucket (128/s, 256 deep, 64 reserved for tickets) is the binding limit once Hellos arrive faster than 128/s. Groups are not the limit: 64 groups × 4/s = 256/s, and each group is refilled while idle up to 16. A Presence refused for the record gap costs its group nothing.
+  - So with 15,314 Hellos/s offered, the code grants 128/s unless Hellos fail before the budget, or groups are charged (late Hellos, unanswered Challenges, bad frames).
+  - The failing log's own server counters would show which. Its summary line does not include them.
+- **CPU availability and scheduling (local, 4-CPU host).** The test alone sustained 128.0/s in every configuration:
+  - three plain runs, at 40.5–46 s of process CPU, 37–44k Hellos/s offered;
+  - pinned to 1 CPU: 19.5 s CPU, 44.5k Hellos/s;
+  - pinned to 2 CPUs;
+  - with four busy loops competing on every CPU: 25.4 s CPU, 37.7k Hellos/s;
+  - inside the full parallel Observer suite.
+- **Socket pressure (local).** TIME_WAIT is not the limit either way:
+  - at the kernel's 65,536 TIME_WAIT limit, with 707,601 discarded (TCPTimeWaitOverflow);
+  - with the limit raised to 1,000,000, so that 509,290 accumulated (no overflow).
+
+  In both cases there were no listen-queue overflows or drops and no client read failures, and 128.0/s held.
+- **Client-side load generation (local).** All 16 client threads offered within 1 % of each other (45.7k–51.4k Hellos each), and round trips were p99 1–2 ms (max 8 ms). The server's `challenges` counter equals the clients' count (2,751).
+
+So the CI shortfall is not reproduced here, and none of the local mechanisms explains it. The test now prints a `B5 DIAG` line so the next CI run shows where it comes from. It reports, over the 20 s phase:
+- the server's own counters (Challenges granted; Hellos refused for budget, for retry, for places, groups and Hello timeouts; unanswered and late);
+- Hellos offered and Challenges received per second, and Hellos per client thread;
+- failed reads and round-trip percentiles;
+- the listener thread's and the client threads' CPU and run-queue wait (schedstat), and involuntary switches;
+- process user and system CPU, host CPU by kind including steal, the busiest other processes, load and CPU pressure;
+- the kernel's TCP drops and overflows, and its TCP settings.
+
+The workload, duration, thresholds, assertions and the Observer code are unchanged. A correction will follow the evidence: whether the server grants fewer, or clients receive fewer than it grants, and whether the runner's CPU is taken elsewhere (steal, other processes) or by this test.
 
 Not covered (pre-existing): on failure, `e2e_public_genesis.py` prints the last 3000 characters of each node log, and its result JSON prints the host address, into the job's own log. That log is outside the artifact. The host is a CI runner's private address.
 
