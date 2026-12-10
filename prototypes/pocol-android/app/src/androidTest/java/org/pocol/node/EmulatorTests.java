@@ -314,9 +314,34 @@ public final class EmulatorTests extends Instrumentation {
     }
 
     // ---- A4: power and data saver -----------------------------------------------------------------------------------
-    /** Battery Saver on or off: `cmd power set-mode` from API 28, the low_power setting before. */
-    private void saver(boolean on) throws IOException {
-        if (Build.VERSION.SDK_INT >= 28) shell("cmd power set-mode " + (on ? 1 : 0)); else shell("settings put global low_power " + (on ? 1 : 0));
+    /** Battery Saver on or off: `cmd power set-mode` from API 28, the low_power setting before. Returns the command
+     *  and its answer, for the evidence. */
+    private String saver(boolean on) throws IOException {
+        String cmd = Build.VERSION.SDK_INT >= 28 ? "cmd power set-mode " + (on ? 1 : 0) : "settings put global low_power " + (on ? 1 : 0);
+        return "'" + cmd + "' answered '" + shell(cmd).trim() + "'";
+    }
+    /** The sticky battery broadcast's plug type (0: on battery), as the app sees it. */
+    private int plugged() {
+        android.content.IntentFilter f = new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        Intent b = Build.VERSION.SDK_INT >= 33 ? ctx().registerReceiver(null, f, Context.RECEIVER_NOT_EXPORTED) : ctx().registerReceiver(null, f);
+        return b == null ? -1 : b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, -1);
+    }
+    /** On battery as every layer reports it: the sticky battery broadcast and BatteryManager (what apps read), and the
+     *  power manager's own state (`dumpsys power`: mIsPowered), which decides whether Battery Saver may be on. The
+     *  unplug reaches them asynchronously, so Battery Saver is asked for only once all three agree. */
+    private boolean onBattery() throws IOException {
+        return plugged() == 0 && !ctx().getSystemService(android.os.BatteryManager.class).isCharging() && shell("dumpsys power").contains("mIsPowered=false");
+    }
+    /** The battery and power state, for a failure's diagnostics (charging fields of `dumpsys battery`, the power
+     *  manager's power and saver fields of `dumpsys power`, and what PowerManager and the app see). */
+    private String powerState() throws IOException {
+        StringBuilder b = new StringBuilder("dumpsys battery {");
+        for (String l : shell("dumpsys battery").split("\n")) { String t = l.trim(); if (t.matches("(?i)(AC|USB|Wireless|Dock) powered:.*|status:.*|level:.*|Charge counter.*")) b.append(t).append("; "); }
+        b.append("} dumpsys power {");
+        for (String l : shell("dumpsys power").split("\n")) { String t = l.trim(); if (t.matches("(?i)(mIsPowered|mPlugType|mBatteryLevel|mBatteryLevelLow|mLowPowerModeEnabled|mLowPowerModeSetting|mBatterySaver\\w*|mSettingBatterySaver\\w*|mIsPluggedIn|mIsBatteryLevelLow|mBatterySaverEnabled)[=:].*|.*[Bb]attery [Ss]aver.*")) b.append(t).append("; "); }
+        android.os.PowerManager pm = ctx().getSystemService(android.os.PowerManager.class);
+        return b.append("} PowerManager.isPowerSaveMode ").append(pm.isPowerSaveMode()).append(", plugged ").append(plugged())
+                .append(", BatteryManager.isCharging ").append(ctx().getSystemService(android.os.BatteryManager.class).isCharging()).toString();
     }
     /** Every network the app sees ("*" marks the default): transports and the capabilities DeviceEnergy reads. */
     private String networks() {
@@ -363,10 +388,18 @@ public final class EmulatorTests extends Instrumentation {
         PresenceCore.Downloader dl = new PresenceCore.Downloader(home.toPath(), (u, c, d, x) -> null, (d, p, o, x) -> null, new PresenceAndroid.DeviceClock(), t, () -> null, e, null);
         android.net.ConnectivityManager.NetworkCallback cb = e.callback(dl); e.register(cb);
         try {
-            // Battery Saver cannot turn on while the emulator reports AC power: run on (simulated) battery.
-            shell("dumpsys battery unplug");
-            saver(true);
-            check(waitFor(() -> "battery-saver".equals(e.restriction()), 5000), "Battery Saver not seen: " + e.restriction());
+            // Battery Saver cannot turn on while the device is powered: run on (simulated) battery. The unplug reaches the
+            // power manager asynchronously (Wallet UX CI, API 35: asked for at once, Battery Saver was not seen), so it is
+            // asked for only after every layer reports battery power; the emulator's controls are checked as such.
+            int plugged0 = plugged();
+            String unplug = shell("dumpsys battery unplug").trim();
+            boolean onBattery = waitFor(this::onBattery, 10000);
+            line("measure emulator: 'dumpsys battery unplug' answered '" + unplug + "' (plugged before: " + plugged0 + "); on battery: " + onBattery + "; " + powerState());
+            check(onBattery, "emulator control: still on external power after 'dumpsys battery unplug': " + powerState());
+            String saverOn = saver(true);
+            boolean saverSeen = waitFor(() -> "battery-saver".equals(e.restriction()), 5000);
+            if (!saverSeen) line("measure emulator: Battery Saver not seen after " + saverOn + ": " + powerState());
+            check(saverSeen, "Battery Saver not seen: " + e.restriction() + "; " + saverOn + "; " + powerState());
             saver(false); check(waitFor(() -> e.restriction() == null, 5000), "Battery Saver did not end");
             // C2 A4: no usable network defers; its return is an event.
             check(dl.drain(5), "control"); Thread.sleep(1000); long w0 = dl.wakeups.get();
@@ -416,6 +449,8 @@ public final class EmulatorTests extends Instrumentation {
             else line("measure emulator: Doze could not be forced on this emulator image; its check is the platform's isDeviceIdleMode");
         } finally {
             saver(false); shell("cmd netpolicy set restrict-background false"); network(true, true); shell("dumpsys battery reset");
+            // The emulator's own battery state is back (the reset ends every simulated value): reported, not asserted here.
+            line("measure emulator: battery restored ('dumpsys battery reset'): " + powerState());
             ctx().unregisterReceiver(r); e.unregister(cb); dl.shutdown();
         }
     }

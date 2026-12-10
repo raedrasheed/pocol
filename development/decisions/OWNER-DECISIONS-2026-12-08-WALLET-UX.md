@@ -128,6 +128,17 @@ the baseline step's share of the run step's time (now bounded to about 11 minute
     From API 29 the shell's `svc wifi` is used, as before.
   - The test now checks that Wi-Fi actually reached the disabled state, a failure of the harness reported as such,
     before it judges DeviceEnergy. The no-network assertion, its 20 s bound and DeviceEnergy are unchanged.
+  - Verified in CI at `ff48347e`: API 26 passed, including the actual disconnection and every Wallet UX test.
+- **API 35 emulator Battery Saver step (test harness only).** On API 35 `Battery Saver not seen: null`: the test asked
+  for Battery Saver (`cmd power set-mode 1`) right after `dumpsys battery unplug`, which reaches the power manager
+  asynchronously; while the device still counts as powered, Battery Saver stays off.
+  - The test now records the plug state, unplugs, and waits until the sticky battery broadcast, `BatteryManager` and
+    the power manager's own state (`dumpsys power`: `mIsPowered=false`) all report battery power. A harness failure
+    is reported as such.
+  - Only then does it ask for Battery Saver, with the command's answer and the full battery and power state in the
+    evidence and in the failure message.
+  - `dumpsys battery reset` restores the emulator's battery, and the restored state is logged.
+  - The Battery Saver assertion, its 5 s bound and DeviceEnergy are unchanged.
 
 ## Open items for the owner
 
