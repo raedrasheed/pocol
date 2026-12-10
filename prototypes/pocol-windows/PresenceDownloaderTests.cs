@@ -148,7 +148,8 @@ internal static class PresenceDownloaderTests {
   // After the wait (the clock moved on): 2 h, 4, 8, 12, 12.
   double[] want={2,4,8,12,12};
   for(int k=0;k<want.Length;k++){
-   w.Clock.WallOffset+=13*3600;w.New();w.Snap(Open(U1));w.Done();now=w.Clock.WallSeconds();
+   // 14 h: past the longest wait (12 h plus up to 10 % jitter, 13.2 h), as the Android port steps (13 h could fall short).
+   w.Clock.WallOffset+=14*3600;w.New();w.Snap(Open(U1));w.Done();now=w.Clock.WallSeconds();
    sc=PresenceSchedule.Load(Path.Combine(w.Home,PresenceFiles.Schedule),now,w.Tune,out m);
    Check(sc.Next>=now+want[k]*3600&&sc.Next<=now+want[k]*3600*1.1+5,"wait "+want[k]+" h: "+w.Schedule());
   }

@@ -1757,6 +1757,10 @@ impl Node{
         if self.pool.bytes+self.pool.backlog_bytes+self.pool.parked_bytes+raw.len()>POOL_MAX_BYTES{return}
         self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Fresh(raw));
     }
+    /// Tests only (Wallet UX-02): `raw` queued for revalidation as a new head leaves it, without settling the backlog,
+    /// so a test can see the wallet while revalidation is still to do.
+    #[doc(hidden)]
+    pub fn requeue_unsettled(&mut self,raw:Vec<u8>){self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Tx(raw,Relay::No));}
     /// Whether a new head left pool revalidation to do (D-7).
     pub fn pool_pending(&self)->bool{!self.pool.backlog.is_empty()}
     /// D-6: a dropped checkpoint's nodes are still owed (store mode).
@@ -2049,6 +2053,10 @@ impl Node{
     /// N4 review, the overdraft rule: whether `sender`'s balance at the head covers `cost` with its pooled and parked
     /// transactions (`committed`, without `skip`).
     fn covers(&self,sender:Address,cost:U256,skip:Option<Slot>)->bool{self.headroom(sender,skip).is_some_and(|h|h>=cost)}
+    /// Wallet UX-02 (`max_send`): what the overdraft rule leaves `sender` for one more transaction, i.e. its head-state
+    /// balance less every pooled and parked transaction of it at gas limit x max fee + value (no pending incoming
+    /// funds); None when those already exceed the balance. Read only.
+    pub fn spendable(&self,sender:Address)->Option<U256>{self.headroom(sender,None)}
     /// What the overdraft rule leaves `sender` for one more transaction: its head-state balance less `committed`.
     fn headroom(&self,sender:Address,skip:Option<Slot>)->Option<U256>{
         use pocol_lp4_execution::view::View;

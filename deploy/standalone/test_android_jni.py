@@ -157,6 +157,55 @@ public final class JniBoundaryTest {
                 break;
             case "nul":rejected("home\0other");break;
             case "surrogate":rejected("home\uD800");break;
+            case "amounts":
+                // Wallet UX-01: grouping keeps every digit (no float, rounding, truncation or exponent).
+                String[][] grouped={{"0","0"},{"999","999"},{"1000","1,000"},{"12500.6987765896","12,500.6987765896"},
+                    {"1000000.123456789012345678","1,000,000.123456789012345678"},{"0.000000000000000001","0.000000000000000001"},
+                    {"1000000000","1,000,000,000"},{"100.100000000000000000","100.100000000000000000"},
+                    {"115792089237316195423570985008687907853269984665640564039457.584007913129639935","115,792,089,237,316,195,423,570,985,008,687,907,853,269,984,665,640,564,039,457.584007913129639935"}};
+                for(String[] g:grouped){equal(WalletText.grouped(g[0]),g[1]);equal(WalletText.typedAmount(g[1]),g[0]);equal(WalletText.typedAmount(g[0]),g[0]);}
+                for(String other:new String[]{"—","","1e5","-1","1.0000000000000000001","١٢٣"})equal(WalletText.grouped(other),other);
+                equal(WalletText.grouped(null),"");
+                // Pasted input: the strict grouped form or plain digits only; anything ambiguous is refused, never guessed.
+                equal(WalletText.typedAmount("  1,000.5 "),"1000.5");equal(WalletText.typedAmount("12,345,678"),"12345678");
+                for(String bad:new String[]{"1,00","1.000,5","0,001","1,0000","10,00,000","1 000","1'000","+1","-1",".5","1.","1,000.","1e3","0x10",
+                    "1,000.1234567890123456789","1.2.3",",100","100,","1,,000","١٢٣",""})if(WalletText.typedAmount(bad)!=null)throw new AssertionError("accepted "+bad);
+                if(WalletText.typedAmount(null)!=null)throw new AssertionError("null accepted");
+                // A device that writes decimals with a comma: no comma at all ("1,500" could mean 1.5 there).
+                equal(WalletText.typedAmount("1000.5",true),"1000.5");
+                for(String bad:new String[]{"1,500","1,000.5","1,5"})if(WalletText.typedAmount(bad,true)!=null)throw new AssertionError("comma accepted in a comma-decimal locale: "+bad);
+                equal(WalletText.typedAmount("1,500",false),"1500");
+                equal(WalletText.maxFilled("0.0000577775625"),"Maximum fee reserved: 0.0000577775625 PCOL. Review checks the amount and fee again before signing.");
+                equal(WalletText.maxFilled("1234.5"),"Maximum fee reserved: 1,234.5 PCOL. Review checks the amount and fee again before signing.");
+                if(!WalletText.fullAddress("0x"+"aB".repeat(20))||WalletText.fullAddress("0x"+"a".repeat(39))||WalletText.fullAddress("0x"+"g".repeat(40))||WalletText.fullAddress(null))throw new AssertionError("address");
+                break;
+            case "send-max":
+                // Wallet UX-02: which MAX answer may fill the Send dialog.
+                SendMax m=new SendMax();String to="0x"+"ab".repeat(20);
+                m.request(to,"",to);m.accepted(7,"A");
+                if(!m.answers(7)||!m.unchanged(to,"",to,to.toUpperCase().replace("0X","0x")))throw new AssertionError("the current answer");
+                if(m.answers(7))throw new AssertionError("an answer is used once");
+                // A newer press: the older answer (whenever it arrives) is stale.
+                m.request(to,"",to);m.request(to,"",to);m.accepted(8,"A");m.accepted(9,"A");
+                if(m.answers(8))throw new AssertionError("an older MAX answer filled the dialog");
+                if(!m.answers(9))throw new AssertionError("the newest MAX answer");
+                // Edited fields, another account, another recipient in the answer.
+                m.request(to,"5",to);m.accepted(10,"A");
+                if(m.unchanged(to,"6",to,to)||m.unchanged("0x"+"cd".repeat(20),"5",to,to)||m.unchanged(to,"5","0x"+"ef".repeat(20),to)||m.unchanged(to,"5",to,"0x"+"cd".repeat(20))||m.unchanged(to,"5",to,null))throw new AssertionError("a changed dialog");
+                // Closed or reopened dialog, an engine refusal, a press never sent.
+                m.request(to,"",to);m.accepted(11,"A");m.invalidate();if(m.answers(11)||m.waiting())throw new AssertionError("a closed dialog");
+                m.request(to,"",to);if(!m.refused()||m.waiting())throw new AssertionError("a refused MAX");
+                m.request(to,"",to);m.notSent();if(m.waiting())throw new AssertionError("a MAX never sent");
+                m.request(to,"",to);m.accepted(12,"A");if(!m.answers(12))throw new AssertionError("ids still map after a refusal");
+                if(m.answers(99))throw new AssertionError("an unknown id");
+                // Bounded.
+                for(int i=0;i<1000;i++){m.request(to,"",to);m.accepted(100+i,"A");}if(!m.answers(1099))throw new AssertionError("bounded but current");
+                // A press the service never accepted (it went away): reset, and the next press maps to its own id.
+                m.request(to,"",to);m.reset();m.request(to,"",to);m.accepted(2000,"A");if(!m.answers(2000))throw new AssertionError("after a reset");
+                // Ids of an earlier engine run are forgotten when the run changes (they can repeat).
+                m.request(to,"",to);m.accepted(3000,"A");m.request(to,"",to);m.accepted(3000,"B");if(!m.answers(3000))throw new AssertionError("the new run's id");
+                m.request(to,"",to);m.accepted(3001,"B");m.invalidate();m.request(to,"",to);m.accepted(1,"C");if(m.answers(3001))throw new AssertionError("an old run's id");
+                break;
             case "null":rejected(null);break;
             case "size-bound":
                 String limit="a".repeat(1024*1024);
@@ -192,7 +241,7 @@ class AndroidJniStrings(unittest.TestCase):
             str(source/'cpp/bridge.c'), str(cls.work/'stub.c'), '-o', str(cls.work/'libpocol_bridge.so')], check=True)
         subprocess.run([str(javac), '-encoding', 'UTF-8', '-d', str(cls.work),
             str(source/'java/org/pocol/node/Native.java'), str(source/'java/org/pocol/node/WalletText.java'),
-            str(source/'java/org/pocol/node/KeyBackup.java'),
+            str(source/'java/org/pocol/node/KeyBackup.java'), str(source/'java/org/pocol/node/SendMax.java'),
             str(cls.work/'JniBoundaryTest.java')], check=True)
 
     def check(self, name):
@@ -214,6 +263,8 @@ class AndroidJniStrings(unittest.TestCase):
     def test_native_arguments_are_bounded_by_utf8_bytes(self): self.check('size-bound')
     def test_peer_diagnostics_and_upgrade_texts_follow_the_status_and_the_dry_run(self): self.check('wallet-text')
     def test_key_backup_bytes_cross_exactly_and_are_bounded(self): self.check('key-backup')
+    def test_amounts_are_grouped_and_parsed_exactly(self): self.check('amounts')
+    def test_only_the_open_dialogs_latest_max_answer_fills_it(self): self.check('send-max')
 
 
 class AndroidBackupRules(unittest.TestCase):
