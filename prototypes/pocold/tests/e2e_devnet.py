@@ -541,15 +541,18 @@ def main():
             ok(f"two independent replays of {l} agree", json.loads(st1)["head"] == json.loads(st2)["head"] and json.loads(st1)["head"]["hash"] == rhead["hash"], json.loads(st1)["head"]["hash"][:14])
         print(json.dumps({"result": "PASS", "checks": len(checks), "elapsed_s": round(time.time() - t_start), "work": work}))
         return 0
-    except Exception as e:
+    except BaseException as e:  # B1: an interrupted run (a CI cancel) keeps its evidence too, and still exits 1
         error = e
+        # B1 (2026-12-09): each node's head, peers and stats (orphans, rebuild counters) while the nodes still run.
+        try: snapshot = dn.status(work)
+        except Exception as s: snapshot = {"error": str(s)[:200]}
     finally:
         dn.stop(work)
         for p in procs.values():
             try: os.killpg(p.pid, signal.SIGTERM); p.wait(30)
             except Exception: pass
     # The nodes have stopped: their logs and journals are whole when they are kept.
-    kept = dn.keep_on_failure("e2e_devnet", work, {"error": str(error), "checks": [{"name": c[0], "pass": c[1], "detail": str(c[2])[:300]} for c in checks]})
+    kept = dn.keep_on_failure("e2e_devnet", work, {"error": str(error), "status": snapshot, "checks": [{"name": c[0], "pass": c[1], "detail": str(c[2])[:300]} for c in checks]})
     print(json.dumps({"result": "FAIL", "error": str(error), "checks": [c[0] for c in checks if c[1]], "elapsed_s": round(time.time() - t_start), "work": work, "kept": kept}))
     return 1
 

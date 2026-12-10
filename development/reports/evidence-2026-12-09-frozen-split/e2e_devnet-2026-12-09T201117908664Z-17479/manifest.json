@@ -1,0 +1,495 @@
+{
+ "suite": "e2e_devnet",
+ "work": "/tmp/pocol-e2e-bw04x4do",
+ "keptAt": "2026-12-09T201117908664Z",
+ "commit": "bc3e47f809f77a1647796b0b22d3d8e49dae8c28",
+ "pocold": {
+  "path": "/home/user/pocol-ux/prototypes/pocold/target/release/pocold",
+  "sha256": "481663117262e20d5183d22db95a654755eb6e30f0a90a2c16e96d913d335e2b"
+ },
+ "env": {
+  "POCOL_E2E_KEEP": "/tmp/claude-0/s/669954231330/scratchpad/conv/kept"
+ },
+ "files": [
+  {
+   "path": "e.log",
+   "bytes": 51821,
+   "sha256": "7e12bbdfad6994a9cd030e90dc26f096fd0ae12d22c253c764b637df6795f498"
+  },
+  {
+   "path": "b.log",
+   "bytes": 162540,
+   "sha256": "9bf3d36ae25c5dd5ba5fdff7cb9403c735700e54c8bf7a0f8c773869fc08fd9e"
+  },
+  {
+   "path": "c.log",
+   "bytes": 188450,
+   "sha256": "e87ac17792d1e64fa834581cac42a4dc8d8c014df16645a9a6c1e590aeed8451"
+  },
+  {
+   "path": "d.log",
+   "bytes": 26514,
+   "sha256": "c11a0fe8423e92d830e46ea77b9b88c7076cd22136a1a358234a6facd2e5641f"
+  },
+  {
+   "path": "a.log",
+   "bytes": 139666,
+   "sha256": "35ec9475162dc968a0ad6e0abed6769d0f36c8736bf05ccf0838d81ca83014e5"
+  },
+  {
+   "path": "pids.json",
+   "bytes": 2,
+   "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  {
+   "path": "f.log",
+   "bytes": 25398,
+   "sha256": "0f38031f7ea77f1cc38897aa84d4771b7d27087b31d7c9347d1638a875827941"
+  },
+  {
+   "path": "net/alloc.json",
+   "bytes": 500,
+   "sha256": "75c162a90e0ddab83fff55d2453d2e2cf477cbc09626e0ef3f0988a54a9c17bb"
+  },
+  {
+   "path": "net/profile.json",
+   "bytes": 987,
+   "sha256": "be2d80327418d49fcda4b6f38b3302b20285f02082010e733130e565cbd74e58"
+  },
+  {
+   "path": "net/devnet.json",
+   "bytes": 5848,
+   "sha256": "66dbf43183ad8f4ccbc9f216475da2be9f59d947db370f6f9bd781b5f26caf34"
+  },
+  {
+   "path": "net/genesis.spec.hex",
+   "bytes": 782,
+   "sha256": "af83ca6cea1208fa0b5abe562b5682c7695d04f2f00628688303bc5d67e1ba57"
+  },
+  {
+   "path": "data/b/blocks.commit",
+   "bytes": 4160,
+   "sha256": "5eb0f32df717a4e5636a4892b3414612f4fab3f16d7338d405448c35412770a8"
+  },
+  {
+   "path": "data/b/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/b/signed-a0",
+   "bytes": 3554,
+   "sha256": "12b4ff8fc865beb92b2ccf3c9b6542f2b9d9f4f172cdf9fe49e6dcaacd4466db"
+  },
+  {
+   "path": "data/b/addrbook",
+   "bytes": 176,
+   "sha256": "f1312d37bcfa757b9a3189ee0b7af8155537158ddb249fc8558617bc91376a38"
+  },
+  {
+   "path": "data/b/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/b/blocks.journal",
+   "bytes": 494521,
+   "sha256": "210bab0df544a58e04bd53da26fa13bf0ab3f65552cf9bdb77d09a29921f8908"
+  },
+  {
+   "path": "data/f/blocks.commit",
+   "bytes": 4160,
+   "sha256": "785d7e5da04a4c2401f4b16bd87be6f94ea73d9ec9880712ce17b0392a89443c"
+  },
+  {
+   "path": "data/f/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/f/signed-a0",
+   "bytes": 2047,
+   "sha256": "f6b106f24a9f5d4ff2478d8f3f549719b857a9dc6b7b5fc98ff52ae736fcb524"
+  },
+  {
+   "path": "data/f/addrbook",
+   "bytes": 176,
+   "sha256": "a7d8531f06389575eea8f003475e7ea98a72ac3cdabf833103fcca5f951fd13a"
+  },
+  {
+   "path": "data/f/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/f/blocks.journal",
+   "bytes": 92125,
+   "sha256": "bb08c7d3b8461ad2c7ea7df49b5278aa438c2bb19f7847825dd2b2aaca854115"
+  },
+  {
+   "path": "data/c/blocks.commit",
+   "bytes": 4160,
+   "sha256": "0d8d15441b53bde82935285012c2df292a36621dd06c3f9ed3d9628f085ab46d"
+  },
+  {
+   "path": "data/c/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/c/signed-a0",
+   "bytes": 4798,
+   "sha256": "efd792d8f287c10d8fbcf1acc61a5199151f4dcd2bcbb8910d997aa141661698"
+  },
+  {
+   "path": "data/c/addrbook",
+   "bytes": 176,
+   "sha256": "cf5199a2a97f4b5bbfb4d6383ade5fbf14b4e60818a435c36799b6e6d631b3f7"
+  },
+  {
+   "path": "data/c/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/c/blocks.journal",
+   "bytes": 476929,
+   "sha256": "c62bc09ce692426f7f1fc3afc238deddd95776fad0d4065dbfcf408b7ecc58b2"
+  },
+  {
+   "path": "data/e/blocks.commit",
+   "bytes": 4160,
+   "sha256": "c9b9145a7313e42cd1c25511b0c60244f82dfc80057afad767791e0e9666fe6b"
+  },
+  {
+   "path": "data/e/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/e/signed-a0",
+   "bytes": 685,
+   "sha256": "65842c15008c513457f47b595c47c5e7f7da9cef10410a3c39aff88401d36f0b"
+  },
+  {
+   "path": "data/e/addrbook",
+   "bytes": 176,
+   "sha256": "9a0d481b9a7608a45335f8e7f360d164e3a63d508c17567761a81fb50889efc0"
+  },
+  {
+   "path": "data/e/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/e/blocks.journal",
+   "bytes": 109628,
+   "sha256": "880f802a98ac3b3a4d10582875f97564195ede906678b37664876e837234844f"
+  },
+  {
+   "path": "data/a/blocks.commit",
+   "bytes": 4160,
+   "sha256": "aa95d3c3519af571a58e9717588b6a4d454364736488a944d1af80d9d01b55e0"
+  },
+  {
+   "path": "data/a/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/a/signed-a0",
+   "bytes": 6992,
+   "sha256": "29adfe06a62d59f7b9226657868c394f0f0bbbc9ca9f92c337ba663ea90f5022"
+  },
+  {
+   "path": "data/a/addrbook",
+   "bytes": 176,
+   "sha256": "d8acf770028214722daca499f1945751c03e5f045a3b7e48c530bf87ba0e5ad6"
+  },
+  {
+   "path": "data/a/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/a/blocks.journal",
+   "bytes": 494521,
+   "sha256": "e29e47cafc0980fc91982d85b6ec3e5086abe9dcac29450c4322d0fd929b0cda"
+  },
+  {
+   "path": "data/d/blocks.commit",
+   "bytes": 4160,
+   "sha256": "43d86d5a22d32c32c451de943796a75e22965f920a59aced5283ae1668262291"
+  },
+  {
+   "path": "data/d/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/d/signed-a0",
+   "bytes": 685,
+   "sha256": "65842c15008c513457f47b595c47c5e7f7da9cef10410a3c39aff88401d36f0b"
+  },
+  {
+   "path": "data/d/addrbook",
+   "bytes": 176,
+   "sha256": "5057f1e39b510030b86905b91a85832c8e7d16ad38b862ab03e47f9e9a431282"
+  },
+  {
+   "path": "data/d/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/d/blocks.journal",
+   "bytes": 74533,
+   "sha256": "af52ddc8134a00bdb57879de27ca42c4d3afaf77a8c454febda5f143b5e99e6b"
+  }
+ ],
+ "notCopied": [
+  {
+   "path": "data/b/canon.redb",
+   "bytes": 6123520
+  },
+  {
+   "path": "data/b/history.redb",
+   "bytes": 4497408
+  },
+  {
+   "path": "data/f/canon.redb",
+   "bytes": 4341760
+  },
+  {
+   "path": "data/f/history.redb",
+   "bytes": 4739072
+  },
+  {
+   "path": "data/c/canon.redb",
+   "bytes": 7581696
+  },
+  {
+   "path": "data/c/history.redb",
+   "bytes": 5541888
+  },
+  {
+   "path": "data/e/canon.redb",
+   "bytes": 4427776
+  },
+  {
+   "path": "data/e/history.redb",
+   "bytes": 5795840
+  },
+  {
+   "path": "data/a/canon.redb",
+   "bytes": 7516160
+  },
+  {
+   "path": "data/a/history.redb",
+   "bytes": 4489216
+  },
+  {
+   "path": "data/d/canon.redb",
+   "bytes": 4423680
+  },
+  {
+   "path": "data/d/history.redb",
+   "bytes": 5795840
+  }
+ ],
+ "extra": {
+  "error": "frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..104, at most one block below the lowest head",
+  "checks": [
+   {
+    "name": "two nodes produce blocks from fresh genesis",
+    "pass": true,
+    "detail": "a=15 b=15"
+   },
+   {
+    "name": "late-joining node c syncs to the head",
+    "pass": true,
+    "detail": "c=17"
+   },
+   {
+    "name": "every node runs in the requested state mode",
+    "pass": true,
+    "detail": "stateStore=[False, False, False]"
+   },
+   {
+    "name": "each node's R14/R19 timing covers the state mode it runs",
+    "pass": true,
+    "detail": "store timing=[False, False, False]"
+   },
+   {
+    "name": "user transactions included; receipts identical on all nodes",
+    "pass": true,
+    "detail": "0x12"
+   },
+   {
+    "name": "transfer value applied",
+    "pass": true,
+    "detail": "1000000000000000000005000"
+   },
+   {
+    "name": "malicious peer: a garbage frame and a wrong-network Hello close the connection; a well-formed Hello does not",
+    "pass": true,
+    "detail": "garbage closed=True wrong-network closed=True valid kept=True"
+   },
+   {
+    "name": "malicious peer: a corrupted block after a valid Hello is rejected and a keeps producing",
+    "pass": true,
+    "detail": "new rejects=[{'hash': '0x79cc256090fb8fb44098de921e7af7f6ba63841999c3c3b9ab129d215ec3ee7b', 'reason': '3 template signature'}] a 20->21"
+   },
+   {
+    "name": "partition: a and b lead isolated c by more than 4 c tip blocks of work",
+    "pass": true,
+    "detail": "a/b=['25:0x7d07febb0f:w=0x113ad6', '25:0x7d07febb0f:w=0x113ad6'] c=21:0xf821e230c9:w=0xdc6c6 in 12s"
+   },
+   {
+    "name": "work: on a's and c's branches every block's difficulty and totalDifficulty equal W computed here from its committed target",
+    "pass": true,
+    "detail": "first mismatch a: None, c: None"
+   },
+   {
+    "name": "partition: a/b's tip is strictly heavier than c's tip (by the W computed here) and at least 2 blocks lower, both >= 2 blocks past the fork",
+    "pass": true,
+    "detail": "a/b=27:0x48c3b37e4c:w=0x12bf1e c=29:0xa96a5e1c40:w=0xfbdcd fork=20; work above c0 in c tip blocks: a/b 6.12, late c 2.42; 8 late blocks, attempts [0, 1, 1, 0, 0, 0, 0, 0] in 8s"
+   },
+   {
+    "name": "heal: every node's head is a/b's tip (heavier, and lower than c's tip)",
+    "pass": true,
+    "detail": "heads a/b/c=['27:0x48c3b37e4c:w=0x12bf1e', '27:0x48c3b37e4c:w=0x12bf1e', '27:0x48c3b37e4c:w=0x12bf1e'] a/b tip=27:0x48c3b37e4c:w=0x12bf1e in 0s"
+   },
+   {
+    "name": "heal: on every node the canonical block at a/b's tip height is a/b's tip",
+    "pass": true,
+    "detail": ""
+   },
+   {
+    "name": "heal: c's tip is not canonical on any node",
+    "pass": true,
+    "detail": "c tip=29:0xa96a5e1c40:w=0xfbdcd"
+   },
+   {
+    "name": "heal: c reorganized exactly once (one head switch, nothing mined)",
+    "pass": true,
+    "detail": "c reorgs 0 -> 1"
+   },
+   {
+    "name": "heal: a and b neither reorganized nor started a sync session",
+    "pass": true,
+    "detail": "a/b counters [{'reorgs': 0, 'syncSessions': 0}, {'reorgs': 0, 'syncSessions': 0}] -> [{'reorgs': 0, 'syncSessions': 0}, {'reorgs': 0, 'syncSessions': 0}]"
+   },
+   {
+    "name": "heal without a session: d (c's pre-heal store), sent a/b's branch tip first by a peer claiming genesis, adopts a/b's tip through the orphan pool, reorganizing once",
+    "pass": true,
+    "detail": "7 blocks h=21..27 sent tip first; d head 29->27 reorgs 0->1 sessions 0"
+   },
+   {
+    "name": "heal without a session: every Status d sent the test peer names c's tip or a head with at least its work, the first c's tip, the last a/b's tip",
+    "pass": true,
+    "detail": "5 Status (head, work above c's tip in c tip blocks) [('0xa96a5e1c40', 0.0), ('0xdfe9652da2', 0.8), ('0x7d07febb0f', 1.83), ('0x25c53c96e1', 2.8), ('0x48c3b37e4c', 3.7)]"
+   },
+   {
+    "name": "heal without a session, lighter branch: f (b's store: head a/b's tip, none of c's late blocks), sent c's branch tip first by a peer claiming genesis, stores c's tip through the orphan pool and keeps a/b's tip, c's tip not canonical, no reorganization, no session",
+    "pass": true,
+    "detail": "9 blocks h=21..29 sent tip first; f held 0/8 late blocks; stored=True f head 27:0x48c3b37e4c:w=0x12bf1e reorgs 0->0 sessions 0->0"
+   },
+   {
+    "name": "heal without a session, lighter branch: every Status f sent the test peer names a/b's tip",
+    "pass": true,
+    "detail": "1 Status heads ['0x48c3b37e4c']"
+   },
+   {
+    "name": "relay: a holds none of c's late blocks",
+    "pass": true,
+    "detail": "8 blocks h=22..29"
+   },
+   {
+    "name": "relay: a forwards every block it imported from the relay peer to its other peers (a listening test peer receives each one)",
+    "pass": true,
+    "detail": "7/7 blocks new to a received by the listening peer"
+   },
+   {
+    "name": "relay: a stores c's lighter branch below c's tip (higher than a's head), keeps its head, the branch is not canonical (head = maximum of \u227b, consensus.md:215), no reorganization and no session",
+    "pass": true,
+    "detail": "stored=True up to h=28 a head=27:0x48c3b37e4c:w=0x12bf1e a counters {'reorgs': 0, 'syncSessions': 0} -> {'reorgs': 0, 'syncSessions': 0}"
+   },
+   {
+    "name": "relay: every Status a sent the relay peer names a/b's tip (no head change, not even one reverted later)",
+    "pass": true,
+    "detail": "1 Status heads ['0x48c3b37e4c'] a/b tip=0x48c3b37e4c"
+   },
+   {
+    "name": "relay: a Status refresh (a second Hello on the same connection) claiming more work starts a session: a asks with GetFrom",
+    "pass": true,
+    "detail": "GetFrom after 0.0s"
+   },
+   {
+    "name": "relay: a syncs c's tip in one session from a peer claiming more work, keeps its head, c's tip is not canonical, no reorganization",
+    "pass": true,
+    "detail": "GetFrom=True stored=True a counters {'reorgs': 0, 'syncSessions': 0} -> {'reorgs': 0, 'syncSessions': 1} a head=27:0x48c3b37e4c:w=0x12bf1e"
+   },
+   {
+    "name": "relay: every Status a sent the session peer on that connection (the connect Status of step 5 and any later one) names a/b's tip",
+    "pass": true,
+    "detail": "1 Status heads ['0x48c3b37e4c']"
+   },
+   {
+    "name": "replay after the relay: a's head is a/b's tip; c's tip is stored and not canonical",
+    "pass": true,
+    "detail": "a head=27:0x48c3b37e4c:w=0x12bf1e"
+   },
+   {
+    "name": "heal while mining: e (c's pre-heal store) joins the mining nodes and follows their chain: its block CONFIRM below its head is a's, c's tip is not canonical, e reorganized",
+    "pass": true,
+    "detail": "e head 29:0xa96a5e1c40:w=0xfbdcd -> 36:0xc1e76b7b19:w=0x146045 in 6s, reorgs 1 sessions 2 imported 50; a/b/c at [36, 36, 36]"
+   },
+   {
+    "name": "SIGKILL crash: b replays its journal alone to at least its pre-kill height less one, holds the pre-kill head's parent, and keeps its canonical block CONFIRM below the pre-kill head",
+    "pass": true,
+    "detail": "pre-kill head 36:0x2620459be1:w=0x146045, replayed head 36:0x2620459be1:w=0x146045; pre-kill parent canonical after replay: True"
+   },
+   {
+    "name": "SIGKILL crash: b rejoins",
+    "pass": true,
+    "detail": "b=37"
+   },
+   {
+    "name": "identical canonical hash/stateRoot/receiptsRoot at heights 1..100 on 3 nodes",
+    "pass": true,
+    "detail": "[]"
+   },
+   {
+    "name": "every miner produced blocks",
+    "pass": true,
+    "detail": "{\"a\": 83, \"b\": 56, \"c\": 60}"
+   },
+   {
+    "name": "every miner won blocks: a and b canonical ones, c every block of its isolated late branch",
+    "pass": true,
+    "detail": "{\"canonical\": {\"a\": 60, \"b\": 15, \"c\": 25}, \"c late\": \"8/8\"}"
+   },
+   {
+    "name": "signed and fallback templates both occur",
+    "pass": true,
+    "detail": "signed=84/100"
+   },
+   {
+    "name": "frozen tips: a, b and c reach the same totalWork",
+    "pass": true,
+    "detail": "heads a/b/c=['106:0xfefefaafc7:w=0x166bd0', '106:0xfefefaafc7:w=0x166bd0', '106:0x3d16e3daf7:w=0x166bd0']"
+   },
+   {
+    "name": "frozen tips: each head's totalWork is the W computed here from the committed targets of its canonical chain",
+    "pass": true,
+    "detail": "first mismatch a/b/c: [None, None, None]"
+   },
+   {
+    "name": "frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..104, at most one block below the lowest head",
+    "pass": false,
+    "detail": "lowest head h=106; heads equal-work siblings; []"
+   }
+  ]
+ }
+}

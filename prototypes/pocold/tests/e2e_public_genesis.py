@@ -20,7 +20,10 @@ Checks, each a bounded wait that names what it waited for:
     probation and its bond grows from its own rewards; a founder's reward account grows from block rewards; every node
     agrees on these balances at one block;
   * a founder node restarts and replays to the same chain;
-  * convergence: one canonical hash, stateRoot and receiptsRoot at a confirmed height on every node.
+  * convergence: one canonical hash, stateRoot and receiptsRoot on every node at ONE fixed height kSafe blocks below the
+    lowest head (the nodes' own `retention.kSafe`, 6 by default), within a bounded wait (`agree_at`).
+`--self-test` runs only the agreement check's own test (no binaries, no network): a persistent disagreement at the fixed
+height fails it, a transient one (an equal-work sibling race the next block settles) passes, and the height never moves.
 The readiness after the release pin (approved and ready, PoCol Mainnet) needs a build that pins the genesis: it is
 proved in tests/fn4_profiles.rs (`a_booted_mainnet_genesis_pinned_with_its_approval_...`, a test-only pin of a
 throwaway mainnet-chain genesis); no flag or variable of these binaries can pin one, so it is not repeated here.
@@ -29,6 +32,7 @@ This is a single-host test: it is not a multi-host soak, an Internet ingress tes
 the binaries (default prototypes/pocold/target/release); POCOL_E2E_HOST overrides the address the nodes listen on.
 Exit status 0 only if every check passes; the result is printed as one JSON line.
 """
+import http.client
 import json
 import os
 from pathlib import Path
@@ -54,6 +58,14 @@ UNPINNED = ['network-not-release-pinned', 'launch-not-approved']
 REGISTER = '0x4420e486'
 REGISTRY = '0x0000000000000000000000000000000000c0c001'
 CONFIRMATIONS = 3
+# The convergence check's bound (network convergence hardening B2, 2026-12-09). Its height is fixed once, kSafe below the
+# lowest head; only the wait for agreement AT that height is bounded by this. Two founders that solve the same signed
+# template make siblings with identical stateRoot and receiptsRoot and different hashes, and the equal-work race lasts
+# until a later block extends one of them (consensus.md §9 chain selection; local tie-break). In 18 local runs (about 2 s per
+# block) every node agreed on the first sample even 3 blocks below the head (the old check), while single-node
+# reorganizations reached depth 8; 120 s is about 60 block intervals, far beyond any race seen, and the check still
+# fails on a disagreement that persists.
+AGREE_TIMEOUT = 120
 # A throwaway calibration for this test genesis: a block is found in a few hundred hashes, as the test flag's synthetic
 # value (testnet::TestPlaceholders). It is not a measurement; the ceremony measures the founders' hash rate (R25d).
 TEST_HASHES_PER_SECOND = 16
@@ -107,6 +119,101 @@ def ids(v):
     return [b['id'] for b in v['launchBlockers']]
 
 
+def agree_at(h, nodes, read, describe, timeout=AGREE_TIMEOUT, check=lambda: None, sleep=time.sleep, clock=time.monotonic):
+    """Waits, at most `timeout` seconds, for every node to report one canonical (hash, stateRoot, receiptsRoot) at the
+    FIXED height `h` (never moved: a disagreement that persists there fails). `read(node, h)` reads one node's triple;
+    `describe()` gives every node's height, cumulative work and head hash for the failure report; `check()` raises when
+    a node process has exited. Returns (triple, seconds waited). `safe` (kSafe) is a local, probabilistic confirmation
+    depth (consensus.md §12), not irreversible finality: agreement there is what this test checks, not finality."""
+    start, last = clock(), None
+    while True:
+        check()
+        try:
+            last = {n: read(n, h) for n in nodes}
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RuntimeError) as e:  # a transient read: ask again
+            last = {'readError': repr(e)}
+        else:
+            values = set(last.values())
+            if len(values) == 1 and None not in values:
+                return values.pop(), clock() - start
+        if clock() - start >= timeout:
+            raise AssertionError('nodes disagree at the fixed height ' + json.dumps({'height': h, 'boundSeconds': timeout, 'canonical': last, 'nodes': describe()}, default=str))
+        sleep(1)
+
+
+def keep_evidence(work, processes, api, error):
+    """B1 (2026-12-09): a failed run's evidence for CI, before the work directory is removed: into POCOL_E2E_KEEP (only
+    when set) each running node's status and finality snapshot (status-<node>.json: head, cumulative work, retention,
+    stats; not its peer addresses) and every log. Keys, journals and data stores are never copied here; the CI step
+    then passes this through scripts/e2e_evidence.py, which applies its own allowlist, bounds and redaction."""
+    keep = os.environ.get('POCOL_E2E_KEEP')
+    if not keep:
+        return
+    dest = Path(keep) / f'e2e_public_genesis-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{os.getpid()}'
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        # The logs and the error first (instant: a cancelled job is killed seconds after its interrupt), then the node
+        # snapshots, each one short request with no retry.
+        for path in sorted(work.glob('*.log')):
+            shutil.copyfile(path, dest / path.name)
+        (dest / 'evidence.json').write_text(json.dumps({'suite': 'e2e_public_genesis', 'error': str(error)[:4000]}, indent=1), encoding='utf-8')
+        for label in sorted(api):
+            if label not in processes or processes[label].poll() is not None:
+                continue
+            snap = {}
+            for method in ('pocol_status', 'pocol_finality'):
+                try:
+                    req = urllib.request.Request(f'http://127.0.0.1:{api[label]}', data=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': []}).encode(),
+                                                 headers={'Content-Type': 'application/json'})
+                    with urllib.request.urlopen(req, timeout=2) as r:
+                        v = json.load(r).get('result') or {}
+                    snap[method] = {k: v[k] for k in ('head', 'retention', 'stats', 'production', 'safe', 'finalized', 'kSafe', 'maxReorgDepth', 'reorgs') if k in v}
+                except Exception as e:
+                    snap[method] = {'error': repr(e)}
+            (dest / f'status-{label}.json').write_text(json.dumps(snap, indent=1, default=str), encoding='utf-8')
+        print(f'kept the failed run\'s logs and node snapshots in {dest}', file=sys.stderr, flush=True)
+    except Exception as e:  # keeping evidence must never hide the failure itself
+        print(f'evidence not kept: {e!r}', file=sys.stderr, flush=True)
+
+
+def self_test():
+    """The agreement check fails on a persistent disagreement, passes on a transient one, and reads only the fixed height."""
+    class Clock:
+        t = 0.0
+    def tick(seconds):
+        Clock.t += seconds
+    read_heights = set()
+    a, b = ('0xa', '0xs', '0xr'), ('0xb', '0xs', '0xr')  # same-template siblings: identical roots, different hashes
+    def persistent(n, h):
+        read_heights.add(h)
+        return a if n == 'f1' else b
+    try:
+        agree_at(37, ('f1', 'f2'), persistent, lambda: {'f1': {'height': 43}, 'f2': {'height': 43}}, timeout=10, sleep=tick, clock=lambda: Clock.t)
+    except AssertionError as e:
+        report = json.loads(str(e)[len('nodes disagree at the fixed height '):])
+        assert report['height'] == 37 and set(report['canonical']) == {'f1', 'f2'} and report['nodes']['f1']['height'] == 43, report
+    else:
+        raise AssertionError('a persistent disagreement at the fixed height passed')
+    assert read_heights == {37}, read_heights
+    Clock.t = 0.0
+    def transient(n, h):
+        read_heights.add(h)
+        return a if n == 'f1' or Clock.t >= 3 else b
+    triple, waited = agree_at(37, ('f1', 'f2'), transient, lambda: {}, timeout=10, sleep=tick, clock=lambda: Clock.t)
+    assert triple == a and waited == 3, (triple, waited)
+    assert read_heights == {37}, read_heights
+    Clock.t = 0.0
+    def missing(n, h):
+        return None
+    try:
+        agree_at(37, ('f1', 'f2'), missing, lambda: {}, timeout=2, sleep=tick, clock=lambda: Clock.t)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('nodes without a block at the height passed')
+    print(json.dumps({'result': 'PASS', 'scope': 'agree_at self-test: persistent disagreement fails, transient passes, height fixed'}))
+
+
 def main():
     host = host_address()
     checks = []
@@ -117,7 +224,7 @@ def main():
 
     work = Path(tempfile.mkdtemp(prefix='pocol-e2e-public-'))
     os.chmod(work, 0o700)
-    processes, logs = {}, []
+    processes, logs, api = {}, [], {}
     try:
         # Throwaway keys: four founders (a node identity each) with their own reward keys, and one newcomer.
         homes = {f'f{i}': work / f'f{i}' for i in range(1, 5)}
@@ -288,22 +395,62 @@ def main():
 
         nodes = live + ('n1',)
         wait(lambda: min(height(n) for n in nodes) >= h + 2 * CONFIRMATIONS, 'every node advances after the restart', 300)
-        h = min(height(n) for n in nodes) - CONFIRMATIONS
+        # B2: one height, fixed here and never moved, kSafe (the nodes' own local confirmation depth) below the lowest
+        # head; then a bounded wait for one canonical hash, stateRoot and receiptsRoot there on every node.
+        k_safe = {status(n)['retention']['kSafe'] for n in nodes}
+        assert len(k_safe) == 1, k_safe
+        k_safe = k_safe.pop()
+        # kSafe's documented semantics (consensus.md §12; OPERATIONS.md: 1 <= k_safe <= k_alarm, below K_hist = 32,
+        # default 6): the configured value is in range, the default unless POCOL_K_SAFE overrides it, and every node's
+        # own `safe` height is max(head - kSafe, finalized).
+        assert 1 <= k_safe < 32, f'kSafe {k_safe} out of its documented range'
+        assert 'POCOL_K_SAFE' in os.environ or k_safe == 6, f'kSafe {k_safe} is not the documented default 6'
+        for n in nodes:
+            fin = rpc(api[n], 'pocol_finality')
+            assert fin['kSafe'] == k_safe and fin['safe'] == max(fin['head'] - k_safe, fin['finalized']), (n, fin)
+        if os.environ.get('POCOL_E2E_DIAG'):
+            # The 2026-12-09 diagnostic (report §2.1): the old single sample 3 blocks below the lowest head, and each
+            # node's reorganization counters since its start.
+            old = min(height(n) for n in nodes) - CONFIRMATIONS
+            fins = {n: rpc(api[n], 'pocol_finality') for n in nodes}
+            print('DIAG ' + json.dumps({'h': old, 'heights': {n: height(n) for n in nodes}, 'agree_at_first_sample': len({canonical(n, old) for n in nodes}) == 1,
+                                        'reorgs': {n: f['reorgs'] for n, f in fins.items()}, 'maxReorgDepth': {n: f['maxReorgDepth'] for n, f in fins.items()},
+                                        'kSafe': {n: f['kSafe'] for n, f in fins.items()}}), flush=True)
+        h = min(height(n) for n in nodes) - k_safe
+
+        def describe():
+            out = {}
+            for n in nodes:
+                try:
+                    s = status(n)
+                    out[n] = {'height': s['head']['height'], 'totalWork': s['head']['totalWork'], 'headHash': s['head']['hash'],
+                              'maxReorgDepth': s['retention']['maxReorgDepth'], 'canonicalAtHeight': canonical(n, h)}
+                except Exception as e:  # a report of the failure must not hide it
+                    out[n] = {'error': repr(e)}
+            return out
+
+        def alive():
+            for label, p in processes.items():
+                if p.poll() is not None:
+                    raise AssertionError(f'{label} exited while waiting for agreement at height {h}')
+        triple, waited = agree_at(h, nodes, canonical, describe, check=alive)
+        print(f'WAIT agreement at fixed height {h} (kSafe {k_safe}): met after {waited:.1f}s (bound {AGREE_TIMEOUT}s)', flush=True)
         roots = {canonical(n, h) for n in nodes}
-        assert len(roots) == 1, roots
+        assert roots == {triple}, roots
         final = {n: status(n) for n in nodes}
         for n, s in final.items():
             assert (s['publicLaunchApproved'], s['publicLaunchReady'], ids(s), s['networkEnvironment'], s['networkScope']) == (False, False, UNPINNED, 'mainnet', 'public-network'), n
-        ok(f'four nodes agree on hash, stateRoot and receiptsRoot at height {h}; every node still reports the unpinned network\'s two blockers')
+        ok(f'four nodes agree on hash, stateRoot and receiptsRoot at height {h}, kSafe {k_safe} below the lowest head; every node still reports the unpinned network\'s two blockers')
         print(json.dumps({'result': 'PASS', 'scope': 'single-host public-network genesis e2e (chain 2656089850, throwaway keys, temp dir)',
                           'checks': checks, 'chainId': MAINNET_CHAIN_ID, 'genesisHash': summary['genesisHash'],
                           'consensusIdentity': described['consensusIdentity'], 'compatibilitySha256': build['pocold']['compatibilitySha256'],
                           'host': host, 'nonLoopbackPeering': not host.startswith('127.'), 'commonHeight': h, 'commonHash': roots.pop()[0],
                           'transactions': {'transfer': gift, 'registration': registration},
                           'multiHostProven': False, 'internetIngressProven': False, 'releasePinProven': 'tests/fn4_profiles.rs (test-only pin)'}))
-    except BaseException:
+    except BaseException as error:
         for log in logs:
             log.flush()
+        keep_evidence(work, processes, api, error)
         for path in sorted(work.glob('*.log')):
             print(f'--- {path.name}\n' + path.read_text(encoding='utf-8', errors='replace')[-3000:], file=sys.stderr)
         raise
@@ -319,4 +466,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    self_test() if sys.argv[1:] == ['--self-test'] else main()

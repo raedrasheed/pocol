@@ -51,7 +51,14 @@ jobs:
         run: cargo +1.99.1 test --locked --release --lib --manifest-path prototypes/pocold/Cargo.toml -- 'mobile::'
       - name: Public-chain genesis end to end (founders peer over the host address, late join, transfer, earn-in registration, rewards, restart)
         shell: bash
-        run: python3 -B prototypes/pocold/tests/e2e_public_genesis.py
+        env:
+          # A failed run keeps its logs and node snapshots here (never uploaded as is: see the evidence step below).
+          POCOL_E2E_KEEP: ${{ runner.temp }}/e2e-keep
+        run: |
+          set -euo pipefail
+          python3 -B prototypes/pocold/tests/e2e_public_genesis.py --self-test
+          python3 -B -I prototypes/pocold/scripts/e2e_evidence.py --self-test
+          python3 -B prototypes/pocold/tests/e2e_public_genesis.py
       - name: The old admission and the new one agree on one chain (no consensus validity or compatibility change)
         shell: bash
         run: |
@@ -61,6 +68,8 @@ jobs:
           POCOL_OLD_BIN_DIR="$RUNNER_TEMP/old-target/release" python3 -B prototypes/pocold/tests/e2e_admission_interop.py
       - name: Three-node sync, late join, partition and heal, crash and replay, malicious peer, convergence
         shell: bash
+        env:
+          POCOL_E2E_KEEP: ${{ runner.temp }}/e2e-keep
         run: python3 -B prototypes/pocold/tests/e2e_devnet.py
       - name: Earn-in through the real wallet (fee faucet, zero-bond registration, probation mining, top-up)
         shell: bash
@@ -79,3 +88,19 @@ jobs:
           python3 -B -m unittest discover -s deploy/studio -v
           python3 -B -m unittest discover -s deploy/rewards -v
           python3 -B -m unittest discover -s deploy/faucet -v
+      # Network convergence hardening B1 (2026-12-09): a failed network e2e run's evidence, bounded and sanitized. The kept
+      # runs hold keys, journals and data stores; only logs, the kept manifest, node snapshots and the throwaway genesis
+      # description pass the collector's allowlist, each at most 1 MiB (its tail, from a line start) with key values,
+      # secret pairs and every non-loopback IP address redacted, at most 40 MiB in all (scripts/e2e_evidence.py;
+      # INDEX.json lists what was left out and why). Also when the job is cancelled (timeout-minutes): a hang's evidence.
+      - name: Collect sanitized failure evidence
+        if: failure() || cancelled()
+        shell: bash
+        run: python3 -B -I prototypes/pocold/scripts/e2e_evidence.py --out "$RUNNER_TEMP/e2e-evidence" "$RUNNER_TEMP/e2e-keep"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() || cancelled()
+        with:
+          name: public-mainnet-e2e-evidence-${{ env.EXPECTED_COMMIT }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-evidence
+          if-no-files-found: warn
+          retention-days: 14
