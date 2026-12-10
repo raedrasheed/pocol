@@ -49,6 +49,19 @@ jobs:
       - name: The Android engine's mining path, natively on the host (no device or emulator run exists)
         shell: bash
         run: cargo +1.99.1 test --locked --release --lib --manifest-path prototypes/pocold/Cargo.toml -- 'mobile::'
+      - name: Orphan release (network hardening B3) - each of the eight regression tests, then its measurements
+        shell: bash
+        run: |
+          set -euo pipefail
+          orphan() { cargo +1.99.1 test --locked --release --test orphan_release --manifest-path prototypes/pocold/Cargo.toml "$@"; }
+          # One line per test (`test <name> ... ok`), then the totals: exactly the eight, all passed.
+          orphan -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/orphan-release.txt"
+          test "$(grep -cE '^test b3_[a-z0-9_]+ \.\.\. ok$' "$RUNNER_TEMP/orphan-release.txt")" = 8
+          grep -qE '^test result: ok\. 8 passed; 0 failed; 2 ignored' "$RUNNER_TEMP/orphan-release.txt"
+          # The measurements (printed, single-threaded): stored blocks, re-executions, tokens, time and peak RSS per
+          # branch; and RPC latency while the node's own event loop releases a branch sent tip-first over P2P.
+          orphan b3_measure -- --ignored --exact --nocapture --test-threads=1
+          orphan b3_release_responsiveness -- --ignored --exact --nocapture --test-threads=1
       - name: Public-chain genesis end to end (founders peer over the host address, late join, transfer, earn-in registration, rewards, restart)
         shell: bash
         env:

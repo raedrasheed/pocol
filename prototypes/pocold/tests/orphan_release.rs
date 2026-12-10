@@ -51,10 +51,12 @@ fn branch(m:&mut Net,parent:[u8;32],len:usize)->Vec<Block>{
     let mut out=vec![];let mut p=parent;
     for i in 0..len{let b=if i==0{signed(m,p,0)}else{fallback(m,p,0)};import(m,&b);p=b.hash();out.push(b);}out
 }
-fn node(tag:&str)->(pocold::node::Node,std::path::PathBuf){
+fn node(tag:&str)->(pocold::node::Node,std::path::PathBuf){node_on(tag,None,None)}
+/// As `node`, with a P2P listener and an RPC port (the responsiveness measurement runs the node's own event loop).
+fn node_on(tag:&str,listen:Option<std::net::SocketAddr>,rpc:Option<std::net::SocketAddr>)->(pocold::node::Node,std::path::PathBuf){
     use pocold::node::{Config,Node};
     let dir=std::env::temp_dir().join(format!("pocold-orphan-{tag}-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);
-    let mut n=Node::open(Config{dir:dir.clone(),name:tag.into(),miner:None,listen:None,peers:vec![],rpc:None,stop_at:None,log:false,limits:Default::default()},admitted()).unwrap();
+    let mut n=Node::open(Config{dir:dir.clone(),name:tag.into(),miner:None,listen,peers:vec![],rpc,stop_at:None,log:false,limits:Default::default()},admitted()).unwrap();
     n.import_clock=Some(1_700_000_000_000);(n,dir)
 }
 
@@ -96,8 +98,9 @@ fn loaded(tag:&str,f:&Fixture)->(pocold::node::Node,std::path::PathBuf){
 }
 /// As `loaded`, with `protect` (blocks of the low branch or a side branch) protected before they are imported, as a
 /// sync session protects the blocks it fetches: they keep their states from their import on.
-fn load_protected(tag:&str,f:&Fixture,protect:&[[u8;32]])->(pocold::node::Node,std::path::PathBuf){
-    let (mut n,dir)=node(tag);n.rebuild_clock=Some(pocold::node::now_ms());
+fn load_protected(tag:&str,f:&Fixture,protect:&[[u8;32]])->(pocold::node::Node,std::path::PathBuf){load_on(tag,f,protect,None,None)}
+fn load_on(tag:&str,f:&Fixture,protect:&[[u8;32]],listen:Option<std::net::SocketAddr>,rpc:Option<std::net::SocketAddr>)->(pocold::node::Node,std::path::PathBuf){
+    let (mut n,dir)=node_on(tag,listen,rpc);n.rebuild_clock=Some(pocold::node::now_ms());
     // Each protected block is protected just before its own import (retain keeps only stored blocks protected), so it
     // is protected at its import's settle, as a session's block is.
     for b in f.canon.iter().chain(f.low.iter()).chain(f.sides.iter().flatten()){
@@ -337,3 +340,68 @@ fn session_states_kept(tag:&str,with_side:bool){
         drop(n);let _=std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Responsiveness during a release (run explicitly, single-threaded, on the original and the corrected code; printed,
+/// not asserted beyond the branch's storage). The node runs its own event loop (`start_network` and `run` in a thread)
+/// with a P2P listener and an RPC port. A raw peer sends the lighter branch tip-first over P2P (Hello, then the
+/// blocks), the last frame being the branch's first block, which starts the release; meanwhile another thread asks
+/// the RPC port without pause, alternating `eth_blockNumber` (a light-lane method) and `pocol_status` (a node-thread
+/// one). The node answers both on its single event thread between events, so the latency of an RPC request that
+/// arrives during the release is what a wallet (which reads and submits over RPC) and the mining template (refreshed
+/// by the same thread on a new head; the hashing threads run on) wait. Reported per phase (idle before, the release,
+/// idle after): requests, p50, p99 and the maximum latency, and how many blocks were stored.
+#[test] #[ignore] fn b3_release_responsiveness(){
+    use std::io::{Read,Write};
+    use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU8,Ordering}};
+    fn free()->std::net::SocketAddr{std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()}
+    fn rpc(port:u16,method:&str)->Option<serde_json::Value>{
+        let mut s=std::net::TcpStream::connect(("127.0.0.1",port)).ok()?;s.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
+        let body=format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+        write!(s,"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).ok()?;
+        let mut o=String::new();s.read_to_string(&mut o).ok()?;serde_json::from_str::<serde_json::Value>(o.split("\r\n\r\n").nth(1)?).ok()
+    }
+    fn stats(mut v:Vec<f64>)->String{if v.is_empty(){return "no requests".into()}v.sort_by(|a,b|a.partial_cmp(b).unwrap());
+        let q=|p:f64|v[((v.len() as f64-1.0)*p).round() as usize];format!("{} requests, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",v.len(),q(0.5),q(0.99),v[v.len()-1])}
+    for (fork,len) in [(20usize,10usize),(10,25)]{
+        let f=fixture(fork,len);
+        let (listen,rpc_at)=(free(),free());
+        let (mut n,dir)=load_on(&format!("b3-resp-{len}"),&f,&[],Some(listen),Some(rpc_at));
+        let (chain_id,genesis,compat)=(n.chain.spec.chain_id(),n.chain.spec.genesis_hash(),n.consensus.id);
+        n.start_network().unwrap();
+        let stop=Arc::new(AtomicBool::new(false));
+        let node_thread={let stop=stop.clone();std::thread::spawn(move||{n.run_controlled(|_|stop.load(Ordering::SeqCst));drop(n);})};
+        let port=rpc_at.port();
+        while rpc(port,"eth_blockNumber").is_none(){std::thread::sleep(std::time::Duration::from_millis(20));}
+        // The RPC poller: phase 0 idle before, 1 the release, 2 idle after.
+        let phase=Arc::new(AtomicU8::new(0));let lat:Arc<Mutex<[Vec<f64>;3]>>=Arc::new(Mutex::new([vec![],vec![],vec![]]));let done=Arc::new(AtomicBool::new(false));
+        let poller={let (phase,lat,done)=(phase.clone(),lat.clone(),done.clone());std::thread::spawn(move||{let mut i=0u64;while !done.load(Ordering::SeqCst){
+            let p=phase.load(Ordering::SeqCst) as usize;let t=std::time::Instant::now();let ok=rpc(port,if i%2==0{"eth_blockNumber"}else{"pocol_status"}).is_some();i+=1;
+            if ok{lat.lock().unwrap()[p].push(t.elapsed().as_secs_f64()*1000.0);}}})};
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // The raw peer: Hello (genesis head, no work: the node starts no session with it), then the blocks.
+        let mut s=std::net::TcpStream::connect(listen).unwrap();
+        let frame=|s:&mut std::net::TcpStream,m:pocold::net::Msg|{let b=m.encode();s.write_all(&(b.len() as u32).to_be_bytes()).unwrap();s.write_all(&b).unwrap();};
+        frame(&mut s,pocold::net::Msg::Hello{chain_id,genesis,head:genesis,height:0,work:[0;32],node:"b3-peer".into(),protocol:pocold::identity::PROTOCOL_VERSION,compatibility:compat,listen_port:0,nonce:0});
+        {let mut r=s.try_clone().unwrap();std::thread::spawn(move||{let _=std::io::copy(&mut r,&mut std::io::sink());});}
+        let block=|b:&Block|pocold::net::Msg::Block{header:b.header.encoded.clone(),body:b.body.encode()};
+        for b in f.light.iter().skip(1).rev(){frame(&mut s,block(b));}
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        phase.store(1,Ordering::SeqCst);let t0=std::time::Instant::now();
+        frame(&mut s,block(&f.light[0]));
+        // The release is over once the node answers RPC again after taking the first block; wait for the branch (or 10 s).
+        let has=|b:&Block|{let h=format!("0x{}",b.hash().iter().map(|x|format!("{x:02x}")).collect::<String>());
+            let mut st=std::net::TcpStream::connect(("127.0.0.1",port)).unwrap();let body=format!(r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByHash","params":["{h}",false]}}"#);
+            write!(st,"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();let mut o=String::new();st.read_to_string(&mut o).unwrap();!o.contains("\"result\":null")};
+        while t0.elapsed()<std::time::Duration::from_secs(10)&&!has(&f.light[0]){std::thread::sleep(std::time::Duration::from_millis(1));}
+        let first_seen=t0.elapsed().as_secs_f64()*1000.0;
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let stored=f.light.iter().filter(|b|has(b)).count();
+        phase.store(2,Ordering::SeqCst);std::thread::sleep(std::time::Duration::from_secs(2));
+        done.store(true,Ordering::SeqCst);poller.join().unwrap();stop.store(true,Ordering::SeqCst);drop(s);
+        let l=lat.lock().unwrap();
+        println!("RESPONSIVENESS len={len} fork={fork}: stored {stored}/{len}; the branch's first block answered over RPC {first_seen:.0} ms after its frame; RPC latency idle before: {}; from the first block's frame for 1.5 s after: {}; idle after: {}",
+            stats(l[0].clone()),stats(l[1].clone()),stats(l[2].clone()));
+        node_thread.join().unwrap();let _=std::fs::remove_dir_all(&dir);
+    }
+}
+

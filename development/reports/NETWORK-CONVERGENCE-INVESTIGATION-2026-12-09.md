@@ -238,7 +238,19 @@ Properties:
   - Before the correction, a lighter branch's cascade was cut at about 9 levels by the budget, but a heavier branch's was not.
   - After it, a valid lighter branch is validated to the end, like a heavier one. Measured: 25 blocks in 197–218 ms, against 211–236 ms for the original's 9-block cascade, which re-executed 36 blocks.
   - A full 64-parent cascade of valid blocks is therefore about half a second of the node's single event loop. Building it needs 64 valid blocks (PoW).
-  - Mining, RPC and wallet latency during a release were not measured separately.
+  - Measured with the node's own event loop (`b3_release_responsiveness`). The node runs `start_network` and `run` with a P2P listener and an RPC port, and a raw peer sends the branch tip-first over P2P. Meanwhile a client asks the RPC port without pause, alternating `eth_blockNumber` and `pocol_status`.
+    - Both are answered on the node's single event thread, so their latency during a release is what a wallet waits. It is also the bound on how long a new head's mining template waits; the hashing threads keep running.
+    - Results, three runs each on this host (4 CPUs):
+
+| Branch | Code | Stored | RPC latency, idle (p50 / p99 / max) | RPC latency during the release (p50 / p99 / max) |
+|---|---|---|---|---|
+| 10 blocks, fork 20 | original | 9/10 | 1.5 / 5.9–7.2 / 7.9–16 ms | 1.5–1.6 / 4.7–6.7 / **218–329 ms** |
+| 10 blocks, fork 20 | final | 10/10 | 1.4–1.6 / 4.6–7.2 / 7.9–23 ms | 1.5–1.7 / 4.9–7.0 / **56–63 ms** |
+| 25 blocks, fork 30 | original | 9/25 | 1.5–1.6 / 6.6–7.3 / 11–13 ms | 1.5 / 5.4–6.9 / **297–441 ms** |
+| 25 blocks, fork 30 | final | 25/25 | 1.5 / 5.5–6.9 / 8.8–13 ms | 1.5–1.6 / 6.5–7.6 / **157–242 ms** |
+
+    - The release holds the event loop for one stretch (the maximum). p50 and p99 stay at their idle values, and after the release they return to idle.
+    - The corrected release holds the loop for less time than the original's while storing the whole branch: the original re-executed the branch at each rebuild.
 - **Residual effect (review round 2, accepted).**
   - An attacker can queue a free junk orphan under a valid lighter block it relays (an honest stale block will do), so that block is pinned for its import.
   - Its settle then prunes one heavier unprotected side state that the original code would have kept.
@@ -349,6 +361,14 @@ Bounds:
 
 `e2e_evidence.py --self-test`, run in CI, checks each of these cases with 11 assertions.
 
+The same workflow runs the eight `orphan_release` tests with one result line each, and checks the totals: 8 passed, 0 failed, the two measurements ignored. It then prints both measurements (`b3_measure`, `b3_release_responsiveness`).
+
+The native release workflow (`five-device-build.yml`, owner approval 2026-12-10) runs the Observer's `sustained_load_and_floods_at_the_production_limits` alone, after the other Observer tests. In PR #139's run, sharing the runner with them, it measured 52 challenges/s against the 76.8 floor (60 % of 128).
+- On this host, alone, three runs each gave 128.0/s sustained, at 40.5–42.0 s of process CPU for its whole run (15.3–16.4 s user, 60–63 s system for the test binary, about 80 s wall).
+- Inside the full parallel suite here it also gave 128.0/s.
+- Its workload, duration, thresholds and assertions are unchanged.
+- The workflow checks that every non-ignored Observer test ran (21 with the others plus this one) and prints its `B5` lines.
+
 Not covered (pre-existing): on failure, `e2e_public_genesis.py` prints the last 3000 characters of each node log, and its result JSON prints the host address, into the job's own log. That log is outside the artifact. The host is a CI runner's private address.
 
 ## 7. Reproduction
@@ -363,6 +383,7 @@ cargo test --locked --release --test orphan_release b3_measure -- --ignored --ex
 python3 -B tests/e2e_public_genesis.py --self-test
 python3 -B tests/e2e_public_genesis.py
 POCOL_E2E_DIAG=1 python3 -B tests/e2e_public_genesis.py   # §2.1's diagnostic line (repeat for more runs)
+cargo test --locked --release --test orphan_release b3_release_responsiveness -- --ignored --exact --nocapture --test-threads=1
 # S1/S3 end to end (a failed run is kept, with its journals and keys, in POCOL_E2E_KEEP: never commit it)
 POCOL_E2E_KEEP=/tmp/pocol-keep python3 -B tests/e2e_devnet.py
 python3 -B -I scripts/e2e_evidence.py --self-test
