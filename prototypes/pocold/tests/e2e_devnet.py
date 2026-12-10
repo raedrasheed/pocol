@@ -497,9 +497,12 @@ def main():
         signed = sum(1 for b in blocks if b["pocol"]["signed"])
         ok("signed and fallback templates both occur", 0 < signed < top, f"signed={signed}/{top}")
         # Frozen tips: the miners stop and a, b and c restart connected without miners, so no tip can
-        # move. They must reach one totalWork (each holds a most-work tip, consensus.md:209), and their
-        # canonical chains must agree up to the last height all share, at most one block below the
-        # lowest head: two equal-work siblings may stay apart (D133's tie-break is local).
+        # move. They must reach one totalWork (each holds a most-work tip, consensus.md:209), each head's work
+        # must be the W computed here, and their canonical chains must be identical at every height all share.
+        # Two equal-work siblings may stay apart while no block extends them, at any depth (D133's tie-break is
+        # local, consensus.md §9; run 3 of 2026-12-09 and CI 2026-12-10 froze two blocks apart): what the frozen
+        # state must show is a TIE, every node storing every other node's head, not a missing branch. Convergence
+        # is then checked where the protocol promises it, once mining resumes (below).
         stop_nodes(L)
         for l in L: run_node(l, miner=False)
         same = waited(lambda: len({tip(i)["work"] for i in range(3)}) == 1, 60, "one totalWork on the frozen tips")
@@ -514,8 +517,37 @@ def main():
         for n in range(1, shared + 1):
             bs = [dn.rpc(8540 + i, "eth_getBlockByNumber", [hex(n), False]) for i in range(3)]
             if not all((b["hash"], b["stateRoot"], b["receiptsRoot"]) == (bs[0]["hash"], bs[0]["stateRoot"], bs[0]["receiptsRoot"]) for b in bs): mism.append(n)
-        ok(f"frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..{shared}, at most one block below the lowest head",
-           not mism and shared >= low - 1, f"lowest head h={low}; heads {'identical' if len({t['hash'] for t in heads}) == 1 else 'equal-work siblings'}; {str(mism[:5])}")
+        ok(f"frozen tips: identical canonical hash/stateRoot/receiptsRoot at every shared height 1..{shared}", not mism,
+           f"lowest head h={low}; heads {'identical' if len({t['hash'] for t in heads}) == 1 else 'equal-work siblings'}; {str(mism[:5])}")
+        missing = [f"{L[i]} lacks {L[j]}'s {short(heads[j])}" for i in range(3) for j in range(3)
+                   if heads[j]["hash"] != heads[i]["hash"] and dn.rpc(8540 + i, "eth_getBlockByHash", [heads[j]["hash"], False]) is None]
+        ok("frozen tips: every node stores every other node's head (an equal-work tie, not a missing branch)", not missing,
+           f"split below h={shared + 1}" if shared < low else "no split", )
+        # Convergence after mining resumes (replaces the old one-block tolerance with a stronger check): the miners
+        # restart; ONE target height is fixed now, kSafe above the highest frozen head (the nodes' own local
+        # confirmation depth, consensus.md §12; never finality), and within a bounded wait every node must report the
+        # same hash, stateRoot and receiptsRoot at EVERY height 1..H, the frozen split's heights included, with each
+        # head's totalWork again the W computed here.
+        k_safe = st(0)["retention"]["kSafe"]
+        top = max(t["number"] for t in heads); H = top + k_safe
+        stop_nodes(L)
+        for l in L: run_node(l)
+        grown = waited(lambda: min(h(i) for i in range(3)) >= H + k_safe, 240, f"every node {k_safe} blocks above the fixed height {H}")
+        def agree_to(n_max):
+            for n in range(1, n_max + 1):
+                bs = [dn.rpc(8540 + i, "eth_getBlockByNumber", [hex(n), False]) for i in range(3)]
+                if not all(b and (b["hash"], b["stateRoot"], b["receiptsRoot"]) == (bs[0]["hash"], bs[0]["stateRoot"], bs[0]["receiptsRoot"]) for b in bs): return n
+            return None
+        converged = grown and waited(lambda: agree_to(H) is None, 120, f"one canonical chain to the fixed height {H}")
+        first = agree_to(H)
+        ok(f"mining resumed: one canonical hash/stateRoot/receiptsRoot at every height 1..{H} on a, b and c (frozen heads {[short(t) for t in heads]})",
+           grown and converged and first is None, f"first disagreement at h={first}; heads {[short(tip(i)) for i in range(3)]}")
+        now = [tip(i) for i in range(3)]; pw = [pywork(i, now[i]["number"]) for i in range(3)]
+        ok("mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain",
+           all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw)), f"first mismatch a/b/c: {[bad for _, bad in pw]}")
+        # The miners stop again for the restart and replay checks below (each node's live head, then its replay).
+        stop_nodes(L)
+        for l in L: run_node(l, miner=False)
         # Full restart: deterministic replay. Each journal is replayed by a fresh process with no
         # peers and no miner; the replayed canonical chain must contain the live head observed
         # before the stop (a block imported between that read and SIGTERM may extend it), with the
