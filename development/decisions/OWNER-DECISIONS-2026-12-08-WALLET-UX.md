@@ -116,6 +116,18 @@ the baseline step's share of the run step's time (now bounded to about 11 minute
   advanced its simulated clock 13 h between passes, short of the longest approved wait (12 h + up to 10 % jitter =
   13.2 h), so it failed about one run in six (it did on PR #138's Windows run). Test-only correction: 14 h, as the
   Android port steps. Backoff bounds, assertions, security checks and the production downloader are unchanged.
+- **API 26 emulator network control (resolved, test harness only).** The energy test's no-network check failed on API 26
+  because Wi-Fi never turned off, not because of DeviceEnergy.
+  - First cause: without the emulator's Wi-Fi feature, the image's default network is an Ethernet one that nothing can
+    turn off. CI now starts API levels below 30 with `-feature Wifi`.
+  - Second cause, with Wi-Fi present: on Android 8.0 the shell (uid 2000) does not hold `CHANGE_WIFI_STATE`. The image's
+    Shell package declares 86 permissions without it, and `WifiServiceImpl.setWifiEnabled` enforces it first, so
+    `svc wifi disable` is refused and validated Wi-Fi stays connected.
+  - Correction: below API 29 the test switches Wi-Fi through `WifiManager.setWifiEnabled` in its own process. The
+    emulator test build (`src/emulatorTest`, never a release) declares `CHANGE_WIFI_STATE` and `ACCESS_WIFI_STATE`.
+    From API 29 the shell's `svc wifi` is used, as before.
+  - The test now checks that Wi-Fi actually reached the disabled state, a failure of the harness reported as such,
+    before it judges DeviceEnergy. The no-network assertion, its 20 s bound and DeviceEnergy are unchanged.
 
 ## Open items for the owner
 

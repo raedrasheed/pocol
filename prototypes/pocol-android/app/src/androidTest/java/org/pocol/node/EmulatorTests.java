@@ -334,7 +334,22 @@ public final class EmulatorTests extends Instrumentation {
         }
         return b.append(active == null ? "] default none" : "]").toString();
     }
-    private void network(boolean wifi, boolean data) throws IOException { shell("svc wifi " + (wifi ? "enable" : "disable")); shell("svc data " + (data ? "enable" : "disable")); }
+    private void network(boolean wifi, boolean data) throws IOException { wifi(wifi); shell("svc data " + (data ? "enable" : "disable")); }
+    /** Turns Wi-Fi on or off and says how. Below API 29 the shell lacks CHANGE_WIFI_STATE (the API 26 image's Shell
+     *  package does not declare it), so WifiServiceImpl refuses `svc wifi` and Wi-Fi stays connected: there the test's
+     *  own process switches it through WifiManager (the emulator test build holds CHANGE_WIFI_STATE; apps may toggle
+     *  Wi-Fi below API 29). From API 29 apps no longer may, and the shell's `svc wifi` does it. */
+    private String wifi(boolean on) throws IOException {
+        if (Build.VERSION.SDK_INT >= 29) return "'svc wifi " + (on ? "enable" : "disable") + "' answered '" + shell("svc wifi " + (on ? "enable" : "disable")).trim() + "'";
+        @SuppressWarnings("deprecation") boolean done = wifiManager().setWifiEnabled(on);
+        return "WifiManager.setWifiEnabled(" + on + ") returned " + done;
+    }
+    private android.net.wifi.WifiManager wifiManager() { return ctx().getApplicationContext().getSystemService(android.net.wifi.WifiManager.class); }
+    /** Whether Wi-Fi reached the state asked (enabled or disabled) within `ms`, as WifiManager reports it. */
+    private boolean wifiReached(boolean on, long ms) throws Exception {
+        int want = on ? android.net.wifi.WifiManager.WIFI_STATE_ENABLED : android.net.wifi.WifiManager.WIFI_STATE_DISABLED;
+        return waitFor(() -> wifiManager().getWifiState() == want, ms);
+    }
     private void energy() throws Exception {
         PresenceAndroid.DeviceEnergy e = new PresenceAndroid.DeviceEnergy(ctx());
         saver(false); shell("cmd netpolicy set restrict-background false"); network(true, true);
@@ -363,8 +378,11 @@ public final class EmulatorTests extends Instrumentation {
             // its Wi-Fi feature, Wi-Fi and cellular (which svc controls); without it, an Ethernet default network on
             // eth0 that nothing here can turn off (init.ranchu-net.sh), which DeviceEnergy rightly reports usable.
             line("measure emulator: networks at rest " + networks() + "; " + shell("getprop ro.kernel.qemu.wifi").trim() + "/" + shell("getprop ro.boot.qemu.wifi").trim() + " (ro.kernel.qemu.wifi/ro.boot.qemu.wifi)");
-            String wifiOff = shell("svc wifi disable").trim(), dataOff = shell("svc data disable").trim();
-            line("measure emulator: 'svc wifi disable' answered '" + wifiOff + "', 'svc data disable' answered '" + dataOff + "'");
+            String wifiOff = wifi(false), dataOff = shell("svc data disable").trim();
+            boolean wifiDisabled = wifiReached(false, 20000);
+            line("measure emulator: Wi-Fi off: " + wifiOff + ", WifiManager state " + wifiManager().getWifiState() + " (1 = disabled); 'svc data disable' answered '" + dataOff + "'");
+            // The emulator's controls first: a Wi-Fi radio that did not turn off is the harness's failure, not DeviceEnergy's.
+            check(wifiDisabled, "emulator control: Wi-Fi was not turned off (" + wifiOff + ", WifiManager state " + wifiManager().getWifiState() + "): " + networks());
             boolean gone = waitFor(() -> "no-network".equals(e.restriction()), 20000);
             line("measure emulator: networks after disabling Wi-Fi and data " + networks() + "; DeviceEnergy " + e.restriction());
             if (!gone) {
@@ -384,11 +402,11 @@ public final class EmulatorTests extends Instrumentation {
             android.net.ConnectivityManager cm = ctx().getSystemService(android.net.ConnectivityManager.class);
             shell("cmd netpolicy set restrict-background true");
             check(waitFor(() -> { boolean metered = cm.isActiveNetworkMetered(); String why = e.restriction(); return metered ? "data-saver".equals(why) : why == null; }, 5000), "Data Saver on the default network: " + e.restriction());
-            shell("svc wifi disable");
+            wifi(false); check(wifiReached(false, 20000), "emulator control: Wi-Fi was not turned off for the Data Saver check");
             boolean cellular = waitFor(() -> cm.getActiveNetwork() != null && cm.isActiveNetworkMetered(), 20000);
             if (cellular) check(waitFor(() -> "data-saver".equals(e.restriction()), 10000), "Data Saver on a metered network not seen: " + e.restriction());
             line("measure emulator: Data Saver " + (cellular ? "holds downloads on the metered cellular network" : "not tested on a metered network (this image has no cellular data)") + " and never on an unmetered one");
-            shell("svc wifi enable"); shell("cmd netpolicy set restrict-background false");
+            wifi(true); shell("cmd netpolicy set restrict-background false");
             check(waitFor(() -> e.restriction() == null, 30000), "Data Saver did not end: " + e.restriction());
             check(waitFor(() -> { synchronized (got) { return got.contains(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) && got.contains(android.net.ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED); } }, 5000), "change broadcasts not received: " + got);
             shell("dumpsys deviceidle enable"); shell("dumpsys deviceidle force-idle");
