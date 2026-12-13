@@ -20,18 +20,26 @@ Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no P
 - **Pure verdict functions.** The frozen-state verdicts (`frozen_verdicts`) and the convergence check (`first_disagreement`) are now pure functions of the nodes' answers. The live test calls them, so what runs on the devnet is what the self-test checks.
 - **The divergence depth is measured and kept.** It is printed as a `FROZEN SPLIT` line (lowest head, highest head, last shared height, depth, siblings or not) and included in the result line (`frozenSplit`).
 - **`e2e_devnet.py --self-test`, deterministic on synthetic chains, run in CI before the e2e.**
-  - Positive controls:
+  - **10 checks: 3 positive and 7 negative controls.** Each negative control must fail exactly its own verdict while every other verdict passes, so it cannot pass for another reason.
+  - Positive:
     - a legitimate equal-work tie 5 blocks deep passes every frozen verdict;
     - the replaced one-block tolerance rejected that tie;
     - a converged chain passes.
-  - Negative controls, each of which must fail:
-    - a node missing another's head (a missing branch, not a tie);
-    - a head whose work is not the W computed here;
-    - a block whose difficulty differs from its committed target;
-    - unequal frozen work;
-    - a shared height with a different stateRoot;
-    - a disagreement that persists after mining resumes;
-    - a node that does not reach H.
+  - Negative controls:
+    1. a node missing another's head fails the tie verdict;
+    2. a head whose work is not the W computed here fails the work verdict;
+    3. a block whose difficulty differs from its committed target fails the work verdict;
+    4. unequal frozen work fails the same-work verdict;
+    5. a shared height with another stateRoot fails the prefix verdict;
+    6. a disagreement that persists after mining resumes fails convergence;
+    7. a node that does not reach H fails convergence.
+  - **Count correction.** An earlier progress note said "nine" negative controls. Seven is correct; the other three checks are positive.
+  - **Every control is executed and sensitive (mutation check).** Each verdict was disabled in turn in a copy of the script, and the self-test then failed on exactly the expected controls:
+    - tie disabled → 1;
+    - work disabled → 2 and 3;
+    - same-work disabled → 4;
+    - prefix disabled → 5;
+    - convergence disabled → 6 and 7.
 
 **Unchanged by either commit.**
 - `node.rs`, `chain.rs` and fork choice (`Chain::better` / `Chain::key`).
@@ -114,7 +122,7 @@ Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no P
 
 ## 8. Validation so far
 
-- **Self-test:** PASS, all 10 checks.
+- **Self-test:** PASS, all 10 checks (7 negative controls), and every control caught its mutant.
 - **Earlier round:** run against a kept run whose frozen tips split five blocks deep (shared prefix to height 101, heads at 106). All 47 checks of `e2e_devnet.py` passed, convergence after mining included.
 - **This branch, full live run:** PASS, all 47 checks, in 311 s, on PR #139's node build.
   - The run froze a real equal-work split: `FROZEN SPLIT {"lowestHead": 106, "highestHead": 106, "shared": 105, "depth": 1, "siblings": true}`. Heads `0x481d…` (a, c) and `0xd4a3…` (b) had equal work.

@@ -212,10 +212,11 @@ def first_disagreement(n_max, triple_at, nodes):
     return None
 
 def self_test():
-    """The frozen-tips verdicts and the convergence check on synthetic chains (no binaries, no network): a legitimate
-    equal-work tie five blocks deep passes (the replaced one-block tolerance rejected it); a missing branch, a wrong
-    work and a prefix mismatch each fail; after mining resumes, a disagreement that persists fails and a converged
-    chain passes."""
+    """The frozen-tips verdicts and the convergence check on synthetic chains (no binaries, no network): 3 positive
+    checks (a legitimate equal-work tie five blocks deep passes; the replaced one-block tolerance rejected it; a chain
+    converged after mining resumes passes) and 7 negative controls, each of which must fail exactly its own verdict:
+    a missing head, a head's wrong work, a block off its committed target, unequal frozen work, a shared height with
+    another stateRoot, a disagreement that persists after mining resumes, a node short of H."""
     W = 1000
     def chains(c_branch, top=106, fork=101, c_top=None):
         # a and b on branch A from fork+1, c on `c_branch` (A or B); the prefix 1..fork shared.
@@ -228,23 +229,27 @@ def self_test():
     every = lambda i, hsh: True
     honest = lambda i, top: (top * W, None)
     checks = {}
+    # Each negative control must fail its own verdict and only that one (so it cannot pass for another reason).
+    def only(v, failing):
+        return all(ok is (name != failing) for name, (ok, _) in v.items())
     v, split = frozen_verdicts(heads, chains("B"), every, honest)
     checks["a legitimate equal-work tie 5 blocks deep passes every frozen verdict"] = all(ok for ok, _ in v.values()) and split["depth"] == 5 and split["shared"] == 101
     checks["the replaced one-block tolerance rejected that legitimate tie"] = not (split["shared"] >= split["lowestHead"] - 1)
     v, _ = frozen_verdicts(heads, chains("B"), lambda i, hsh: not (i == 2 and hsh == "0xA106"), honest)
-    checks["negative control: a node missing another's head fails the tie verdict"] = v["tie"] == (False, [(2, 0), (2, 1)])
+    checks["negative control 1: a node missing another's head fails the tie verdict (only)"] = only(v, "tie") and v["tie"][1] == [(2, 0), (2, 1)]
     v, _ = frozen_verdicts(heads, chains("B"), every, lambda i, top: (top * W + (1 if i == 1 else 0), None))
-    checks["negative control: a head whose work is not the W computed here fails"] = v["work"][0] is False
+    checks["negative control 2: a head whose work is not the W computed here fails the work verdict (only)"] = only(v, "work")
     v, _ = frozen_verdicts(heads, chains("B"), every, lambda i, top: (top * W, 50 if i == 0 else None))
-    checks["negative control: a block whose difficulty differs from its committed target fails"] = v["work"] == (False, [50, None, None])
-    v, _ = frozen_verdicts([dict(heads[0]), dict(heads[1]), dict(heads[2], work=106 * W + 1)], chains("B"), every, honest)
-    checks["negative control: unequal frozen work fails"] = v["same_work"][0] is False
+    checks["negative control 3: a block whose difficulty differs from its committed target fails the work verdict (only)"] = only(v, "work") and v["work"][1] == [50, None, None]
+    unequal = [dict(heads[0]), dict(heads[1]), dict(heads[2], work=106 * W + 1)]
+    v, _ = frozen_verdicts(unequal, chains("B"), every, lambda i, top: (unequal[i]["work"], None))
+    checks["negative control 4: unequal frozen work fails the same-work verdict (only)"] = only(v, "same_work")
     bad = chains("B")
     v, _ = frozen_verdicts(heads, lambda i, k: (bad(i, k)[0], "s-other", bad(i, k)[2]) if (i == 2 and k == 50) else bad(i, k), every, honest)
-    checks["negative control: a shared height with another stateRoot fails"] = v["prefix"] == (False, [50])
+    checks["negative control 5: a shared height with another stateRoot fails the prefix verdict (only)"] = only(v, "prefix") and v["prefix"][1] == [50]
     H = 106 + 6
-    checks["negative control: a disagreement that persists after mining resumes fails"] = first_disagreement(H, chains("B", top=H), 3) == 102
-    checks["negative control: a node that does not reach H fails"] = first_disagreement(H, chains("A", top=H, c_top=H - 2), 3) == H - 1
+    checks["negative control 6: a disagreement that persists after mining resumes fails convergence"] = first_disagreement(H, chains("B", top=H), 3) == 102
+    checks["negative control 7: a node that does not reach H fails convergence"] = first_disagreement(H, chains("A", top=H, c_top=H - 2), 3) == H - 1
     checks["a chain converged after mining resumes passes"] = first_disagreement(H, chains("A", top=H), 3) is None
     ok = all(checks.values())
     print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains", "checks": checks}))
