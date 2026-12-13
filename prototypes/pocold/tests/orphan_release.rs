@@ -9,6 +9,7 @@
 //! TrieRebuild charged to the unsolicited bucket (REBUILD_BURST tokens). A branch longer than the burst loses
 //! its tip as `Reject::Evicted`, and every rebuild re-executes the branch from its fork point.
 #[path="support/members.rs"] mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 use std::collections::HashMap;
 use pocold::{chain::{Chain,Reject,Spec},types::*,hashes};
 use pocol_lp4_execution::{devnet::{self,DevnetConfig},txsign::Key};
@@ -353,7 +354,7 @@ fn session_states_kept(tag:&str,with_side:bool){
 #[test] #[ignore] fn b3_release_responsiveness(){
     use std::io::{Read,Write};
     use std::sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU8,Ordering}};
-    fn free()->std::net::SocketAddr{std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()}
+    fn free()->std::net::SocketAddr{ports::reserve_addr()}
     fn rpc(port:u16,method:&str)->Option<serde_json::Value>{
         let mut s=std::net::TcpStream::connect(("127.0.0.1",port)).ok()?;s.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
         let body=format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);

@@ -2,6 +2,7 @@
 //! with status 2 and the usage on stderr, so a script cannot take a command that never ran for
 //! success (for example `cutover`, which this build no longer has). `help`, `--help` and `-h` print
 //! the usage on stdout with status 0. Every command the usage lists runs; its own errors exit 1.
+#[path="support/ports.rs"] mod ports;
 use std::path::PathBuf;
 use std::process::{Command,Output};
 
@@ -195,7 +196,7 @@ const EXIT_LINE:&str="Exit status: 0 done; 1 the command failed; 2 no command, o
     let path=|p:PathBuf|p.to_str().unwrap().to_string();
     for (i,(flags,env,want)) in [(&[][..],None,32u64),(&[],Some(" 5 "),5),(&["--peers-max","7"],Some("5"),7),(&[],Some(" "),32),(&["--peers-max","128"],None,128)].into_iter().enumerate(){
         let data=path(d.join(format!("data{i}")));
-        let rpc={let l=std::net::TcpListener::bind("127.0.0.1:0").unwrap();l.local_addr().unwrap()};
+        let rpc=ports::reserve_addr();
         let mut c=cmd(&[&["run","--network",&path(net.clone()),"--data",&data,"--rpc",&rpc.to_string()][..],flags].concat(),env).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let t=std::time::Instant::now();let mut seen=None;
         while seen.is_none()&&t.elapsed()<std::time::Duration::from_secs(60){
@@ -242,7 +243,7 @@ const EXIT_LINE:&str="Exit status: 0 done; 1 the command failed; 2 no command, o
         assert_eq!(st.status.code(),Some(0),"{}",text(&st.stderr));
         let flags_only=(!flags.contains(&"--no-discovery"),flags.contains(&"--discover-local"));
         assert_eq!(took(&serde_json::from_slice(&st.stdout).unwrap()),(Some(flags_only.0),Some(flags_only.1)),"status {flags:?} reads its flags, never the environment");
-        let rpc={let l=std::net::TcpListener::bind("127.0.0.1:0").unwrap();l.local_addr().unwrap()};
+        let rpc=ports::reserve_addr();
         let mut c=cmd(&[&["run","--network",&path(net.clone()),"--data",&data,"--rpc",&rpc.to_string()][..],flags].concat(),env).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let t=std::time::Instant::now();let mut seen=None;
         while seen.is_none()&&t.elapsed()<std::time::Duration::from_secs(60){
@@ -336,7 +337,7 @@ fn rpc_status(rpc:std::net::SocketAddr)->Option<serde_json::Value>{rpc_call(rpc,
     let o=pocold(&["init-devnet","--out",net.to_str().unwrap(),"--miners","a,b,c"]);assert!(o.status.success(),"{}",text(&o.stderr));
     let path=|p:&PathBuf|p.to_str().unwrap().to_string();
     // The node's ports stay held until right before it starts (tests/discovery.rs).
-    let hold=||{let held=[std::net::TcpListener::bind("127.0.0.1:0").unwrap(),std::net::TcpListener::bind("127.0.0.1:0").unwrap()];let a=held.each_ref().map(|l|l.local_addr().unwrap());(held,a)};
+    let hold=||{let held=[ports::listener(),ports::listener()];let a=held.each_ref().map(|l|l.local_addr().unwrap());(held,a)};
     let start=|data:&PathBuf,extra:&[String]|->(Child,std::net::SocketAddr,std::net::SocketAddr){
         let (held,[p2p,rpc])=hold();
         let mut args=vec!["run".to_string(),"--network".into(),path(&net),"--data".into(),path(data),"--listen".into(),p2p.to_string(),"--rpc".into(),rpc.to_string()];args.extend(extra.iter().cloned());
@@ -512,7 +513,7 @@ fn rpc_status(rpc:std::net::SocketAddr)->Option<serde_json::Value>{rpc_call(rpc,
     let pending=ids(&summary,"technicalReadiness");has(&pending,&gates);has(&pending,&admission);
     assert!(!got.iter().chain(&pending).any(|g|g=="no-network"||g=="v3-inactive"),"{got:?}");
     // A running node answers pocol_status with the same computed fields; `pocold status` prints the same.
-    let rpc={let l=std::net::TcpListener::bind("127.0.0.1:0").unwrap();l.local_addr().unwrap()};
+    let rpc=ports::reserve_addr();
     let data=d.join("data");
     let mut c=Command::new(env!("CARGO_BIN_EXE_pocold")).args(["run","--network",out.to_str().unwrap(),"--data",data.to_str().unwrap(),"--rpc",&rpc.to_string(),"--no-discovery"])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();

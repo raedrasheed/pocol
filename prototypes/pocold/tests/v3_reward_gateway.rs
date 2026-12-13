@@ -17,6 +17,7 @@
 //! block's settlement) and the final block (finalize burns the tips and carries, settleFinal settles its last pots).
 //! Test-only: no consensus source is touched. Needs python3.
 #[path="support/members.rs"] mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 mod on_chain {
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -207,7 +208,7 @@ mod on_chain {
         crate::members_sweep::oracle();
         let spec = Spec::new(admitted);
         assert_eq!(spec.programs(), apply::ProgramSet::V3);
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::ports::reserve();
         let dir = Temp(std::env::temp_dir().join(format!("pocol-v3-reward-gateway-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let mut limits = Limits::default();

@@ -1,6 +1,7 @@
 //! A05 resource bounds (P2P and RPC, separately) and A10 ORIGIN_DENY per batch member,
 //! on a real node over loopback sockets. Limits are shrunk so every case stays small.
 #[path="support/members.rs"] mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 use std::io::{Read,Write};
 use std::net::{TcpListener,TcpStream};
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
@@ -12,7 +13,7 @@ use revm::primitives::U256;
 /// Thread counts are process-wide: these tests run one at a time.
 static SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
 fn serial()->std::sync::MutexGuard<'static,()>{SERIAL.lock().unwrap_or_else(|e|e.into_inner())}
-fn free_port()->u16{TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()}
+fn free_port()->u16{ports::reserve()}
 /// One devnet per test binary: its genesis is now (with a genesis in the past every node's
 /// production attempts are overdue, and each tick builds a fallback template, so the nodes the
 /// earlier tests leave running would saturate the CPU), and its timing is measured once
@@ -461,7 +462,7 @@ fn newcomer(r:&Running,tag:&str)->Option<TcpStream>{
 /// Two configured peers at 127.0.0.1: of six established loopback connections the first two are exempt and never
 /// evicted; the newcomers are not exempt, so they evict ordinary connections and never exceed the cap.
 #[test] fn configured_addresses_exempt_only_as_many_connections_as_configured_peers(){let _g=serial();
-    let held=[TcpListener::bind("127.0.0.1:0").unwrap(),TcpListener::bind("127.0.0.1:0").unwrap()];
+    let held=[ports::listener(),ports::listener()];
     let mut l=small();l.net.evict.key_interval=Duration::ZERO;
     let r=start_with("exempt",l,held.iter().map(|t|t.local_addr().unwrap()).collect());
     let mut a=established(&r,6,"a");
@@ -1559,7 +1560,7 @@ fn blake_then(rounds:u32,tail:&str)->String{
     // The raw peer closes without a Hello: the reader ends and reports Closed.
     let (server,_)=raw.accept().unwrap();drop(raw);drop(server);
     assert!(matches!(next(),net::NetEvent::Closed(x) if x==id),"its Closed");
-    let dead={let l=TcpListener::bind("127.0.0.1:0").unwrap();l.local_addr().unwrap()};
+    let dead=ports::reserve_addr();
     assign.send(dead).unwrap();
     assert!(matches!(next(),net::NetEvent::DialFailed(0,x,net::DialError::Refused) if x==dead),"a closed port is refused");
     assert_eq!(net.counters.outbound.load(Ordering::SeqCst),0,"the first connection's place was given back before the next dial");

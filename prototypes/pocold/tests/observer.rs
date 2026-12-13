@@ -8,6 +8,7 @@
 #![cfg(unix)]
 #[path = "support/members.rs"]
 mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 #[path = "support/ten_thousand.rs"]
 mod ten_thousand;
 
@@ -333,7 +334,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    ports::reserve()
 }
 
 struct World {
