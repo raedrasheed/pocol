@@ -560,6 +560,81 @@ fn dial(port: u16, from: Option<Ipv4Addr>) -> TcpStream {
     s
 }
 
+/// The flood clients' dial (2026-12-13, CI job 151044959269): as `dial` from `from`, but the connect gives up at
+/// `deadline` (None) instead of blocking through the kernel's whole SYN retry schedule. On that runner netfilter's
+/// connection-tracking table (262,144 entries, each closed connection held 120 s) filled after about 300,000 of the
+/// flood's connections and dropped every further SYN below TCP (no ListenDrops): each client's blocking connect then
+/// took 67-134 s, after the 20 s phase, so the flood offered nothing from its 8th second and the rate assertion
+/// measured the missing demand, not the server. With a deadline at the phase's end no client outlives its phase, and
+/// a connect that reaches it is counted (`Flood::stalled`).
+fn dial_by(port: u16, from: Ipv4Addr, deadline: Instant) -> Option<TcpStream> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: a fresh socket owned by `s` (closed on drop); `a` is a valid sockaddr_in for both calls.
+    let s = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        TcpStream::from_raw_fd(fd)
+    };
+    let fd = s.as_raw_fd();
+    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    a.sin_family = libc::AF_INET as libc::sa_family_t;
+    a.sin_addr.s_addr = u32::from_ne_bytes(from.octets());
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    assert_eq!(unsafe { libc::bind(fd, &a as *const _ as *const libc::sockaddr, len) }, 0, "bind {from}");
+    s.set_nonblocking(true).unwrap();
+    a.sin_port = port.to_be();
+    a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    if unsafe { libc::connect(fd, &a as *const _ as *const libc::sockaddr, len) } != 0 {
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.raw_os_error(), Some(libc::EINPROGRESS), "connect: {e}");
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let n = unsafe { libc::poll(&mut p, 1, left.as_millis().clamp(1, 60_000) as libc::c_int) };
+            if n > 0 {
+                break;
+            }
+            assert!(n == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted, "poll: {}", std::io::Error::last_os_error());
+        }
+        assert_eq!(s.take_error().unwrap().map(|e| e.to_string()), None, "connect");
+    }
+    s.set_nonblocking(false).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.set_nodelay(true).unwrap();
+    Some(s)
+}
+
+/// The first second in `from..to` in which the flood offered no Hello (None: demand in every second). The sustained
+/// rate is a measurement of the server only while the clients offer Hellos every second.
+fn first_silent_second(offered: &[u64], from: usize, to: usize) -> Option<usize> {
+    (from..to.min(offered.len())).find(|&i| offered[i] == 0)
+}
+
+/// Netfilter connection tracking (Linux; None without it): entries, the table's limit, and drops, early drops and
+/// failed inserts summed over CPUs (/proc/net/stat/nf_conntrack, hexadecimal columns).
+fn conntrack() -> Option<(u64, u64, u64, u64, u64)> {
+    let read = |f: &str| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok();
+    let (count, max) = (read("/proc/sys/net/netfilter/nf_conntrack_count")?, read("/proc/sys/net/netfilter/nf_conntrack_max")?);
+    let (mut drop, mut early, mut failed) = (0, 0, 0);
+    if let Ok(t) = std::fs::read_to_string("/proc/net/stat/nf_conntrack") {
+        let mut lines = t.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
+        let col = |name: &str| head.iter().position(|h| *h == name);
+        for l in lines {
+            let v: Vec<u64> = l.split_whitespace().map(|x| u64::from_str_radix(x, 16).unwrap_or(0)).collect();
+            let at = |c: Option<usize>| c.and_then(|i| v.get(i)).copied().unwrap_or(0);
+            drop += at(col("drop"));
+            early += at(col("early_drop"));
+            failed += at(col("insert_failed"));
+        }
+    }
+    Some((count, max, drop, early, failed))
+}
+
 fn send(s: &mut TcpStream, m: &Msg) {
     s.write_all(&wire::encode(m)).unwrap();
 }
@@ -1747,6 +1822,8 @@ fn sustained_load_and_floods_at_the_production_limits() {
         other: u64,
         rtt_refused: [u64; 32],
         rtt_granted: [u64; 32],
+        /// Connects that reached the phase's end without connecting (`dial_by`), by the second they started in.
+        stalled: Vec<u64>,
         /// The client threads' own CPU and run-queue wait over the flood (ms; read by each thread before it ends).
         client_cpu: f64,
         client_wait: f64,
@@ -1759,6 +1836,7 @@ fn sustained_load_and_floods_at_the_production_limits() {
                 std::thread::spawn(move || {
                     let mut per_sec = vec![0u64; secs as usize + 1];
                     let mut hellos_per_sec = vec![0u64; secs as usize + 1];
+                    let mut stalled = vec![0u64; secs as usize + 1];
                     let (mut other, mut rtt_refused, mut rtt_granted) = (0u64, [0u64; 32], [0u64; 32]);
                     let bucket = |t: Instant| (64 - (t.elapsed().as_micros() as u64).max(1).leading_zeros() as usize).min(31);
                     let sched0 = thread_sched();
@@ -1770,7 +1848,11 @@ fn sustained_load_and_floods_at_the_production_limits() {
                         let r = 32 + (k as usize * 7 + i) % 224;
                         i += 1;
                         let rt = Instant::now();
-                        let mut s = dial(port, Some(Ipv4Addr::new(127, g, 0, 1)));
+                        let started = (t0.elapsed().as_secs() as usize).min(secs as usize);
+                        let Some(mut s) = dial_by(port, Ipv4Addr::new(127, g, 0, 1), t0 + Duration::from_secs(secs)) else {
+                            stalled[started] += 1;
+                            continue;
+                        };
                         let mut c_nonce = [0u8; 32];
                         getrandom::getrandom(&mut c_nonce).unwrap();
                         send(&mut s, &Msg::Hello { c_nonce, x, ticket: vec![] });
@@ -1795,7 +1877,7 @@ fn sustained_load_and_floods_at_the_production_limits() {
                         }
                     }
                     let sched1 = thread_sched();
-                    (per_sec, per_group, hellos, status, hellos_per_sec, other, rtt_refused, rtt_granted, (sched1.0 - sched0.0, sched1.1 - sched0.1))
+                    (per_sec, per_group, hellos, status, hellos_per_sec, other, rtt_refused, rtt_granted, (sched1.0 - sched0.0, sched1.1 - sched0.1), stalled)
                 })
             })
             .collect();
@@ -1810,12 +1892,16 @@ fn sustained_load_and_floods_at_the_production_limits() {
             other: 0,
             rtt_refused: [0; 32],
             rtt_granted: [0; 32],
+            stalled: vec![0; secs as usize + 1],
             client_cpu: 0.0,
             client_wait: 0.0,
         };
         let mut groups: HashMap<(u8, u64), u64> = HashMap::new();
         for h in out {
-            let (ps, pg, hl, st, hps, ot, rr, rg, sched) = h.join().unwrap();
+            let (ps, pg, hl, st, hps, ot, rr, rg, sched, sl) = h.join().unwrap();
+            for (a, b) in f.stalled.iter_mut().zip(sl) {
+                *a += b;
+            }
             f.client_cpu += sched.0;
             f.client_wait += sched.1;
             for (a, b) in f.per_sec.iter_mut().zip(ps) {
@@ -1851,7 +1937,7 @@ fn sustained_load_and_floods_at_the_production_limits() {
     // Phase 1: sustained overload from 64 groups (16 clients) for 20 s.
     w.tick();
     let diag0 = (obs_status(&w.n)["counters"].clone(), tcp_ext(), tasks(), cpu_split());
-    let (host0, procs0) = (host_cpu(), processes());
+    let (host0, procs0, ct0) = (host_cpu(), processes(), conntrack());
     let (c0, secs) = (cpu(), 20u64);
     let f = flood(w.port, w.x, 16, secs, 10, keys.clone());
     let used = cpu() - c0;
@@ -1861,7 +1947,12 @@ fn sustained_load_and_floods_at_the_production_limits() {
     // (process user/system, the listener thread's and the client threads' CPU and run-queue wait from schedstat, load,
     // CPU pressure) and the kernel's TCP drops and overflows over the phase.
     let diag1 = (obs_status(&w.n)["counters"].clone(), tcp_ext(), tasks(), cpu_split());
-    let (host1, procs1) = (host_cpu(), processes());
+    let (host1, procs1, ct1) = (host_cpu(), processes(), conntrack());
+    let ct = match (ct0, ct1) {
+        (Some(a), Some(b)) => format!("entries {} -> {} of max {}, drops +{}, early drops +{}, failed inserts +{}", a.0, b.0, b.1, b.2 - a.2, b.3 - a.3, b.4 - a.4),
+        _ => "not present".to_string(),
+    };
+    eprintln!("B5 CONNECT: client connects that reached the phase's end unconnected: {} (by second started {:?}); netfilter conntrack: {ct}", f.stalled.iter().sum::<u64>(), f.stalled);
     eprintln!(
         "B5 DIAG: {}; flood client threads: CPU {:.0} ms, run-queue wait {:.0} ms; host CPU over the phase (/proc/stat, all CPUs, s): {}; busiest other processes over the phase: {}; kernel settings: {}",
         b5_diag(&diag0, &diag1, &f.per_sec, &f.hellos_per_sec, &f.per_thread, f.other, &f.rtt_refused, &f.rtt_granted),
@@ -1891,6 +1982,13 @@ fn sustained_load_and_floods_at_the_production_limits() {
         used * 1000.0 / f.hellos as f64,
         obs_status(&w.n)["counters"]["loopMicrosMax"]
     );
+    // The measurement's own precondition (2026-12-13): the sustained rate measures the server only while the clients
+    // offer Hellos in every second of its window. A silent second means every client was stuck in connect, its SYNs
+    // unanswered below TCP (CI job 151044959269: a full netfilter conntrack table; B5 CONNECT reports it), so the
+    // failure names that instead of a rate the server was never asked for. The rate assertions below are unchanged.
+    if let Some(sec) = first_silent_second(&f.hellos_per_sec, 3, secs as usize) {
+        panic!("the flood offered no Hello in second {sec} (offered per second {:?}; connects that reached the phase's end unconnected: {}; netfilter conntrack: {ct}): the clients' SYNs went unanswered, so the sustained rate was not measured", f.hellos_per_sec, f.stalled.iter().sum::<u64>());
+    }
     // The bucket's bound: never more than its depth plus the rate.
     assert!(granted <= observer::CHALLENGE_BURST + observer::CHALLENGE_RATE * (secs + 1), "{granted}");
     assert!(sustained <= observer::CHALLENGE_RATE as f64 * 1.05, "{sustained}");
@@ -2263,3 +2361,63 @@ fn kernel_settings() -> String {
     )
 }
 
+
+/// 2026-12-13 (CI job 151044959269): a flood client's connect whose SYNs go unanswered gives up at the phase's end
+/// (`dial_by`) instead of blocking through the kernel's SYN retry schedule (67-134 s on that runner, where a full
+/// netfilter conntrack table dropped them). Here SYNs are dropped deterministically, with no firewall: a listener with a
+/// backlog of 0 that never accepts drops every SYN once its accept queue is full (Linux).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flood_connect_never_outlives_its_phase() {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: a fresh socket owned by `l`; `a` is a valid sockaddr_in.
+    let (l, port) = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(libc::bind(fd, &a as *const _ as *const libc::sockaddr, len), 0);
+        assert_eq!(libc::listen(fd, 0), 0);
+        let l = std::net::TcpListener::from_raw_fd(fd);
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    };
+    let (bound, mut held, mut stalled) = (Duration::from_millis(300), vec![], 0);
+    for i in 0..8u8 {
+        let t = Instant::now();
+        match dial_by(port, Ipv4Addr::new(127, 77, 0, 1 + i), t + bound) {
+            Some(s) => held.push(s),
+            None => stalled += 1,
+        }
+        // Each attempt ends by its deadline (plus scheduling slack), connected or not: never the SYN retry schedule.
+        assert!(t.elapsed() < bound + Duration::from_millis(700), "attempt {i} took {:?}", t.elapsed());
+    }
+    // Positive control: the full accept queue did drop SYNs (some attempts reached the deadline), and the first
+    // connection, which the queue held, was made.
+    assert!(stalled > 0 && !held.is_empty(), "connected {}, stalled {stalled}", held.len());
+    drop(l);
+}
+
+/// 2026-12-13: the sustained-load test's precondition on the three CI runs' offered Hellos per second. The failing run
+/// (c644988e, job 151044959269) and the earlier passing one (44d8a960, job 149297917428) both lost their demand inside
+/// the measured window (seconds 3..20): from second 8 and from second 14, after which every client's connect was stuck
+/// (each counted its one late Hello at index 20). The latest run (fc25fdfc, job 151085166627) offered Hellos every
+/// second. The precondition names the first two before any rate is asserted.
+#[test]
+fn the_sustained_rate_is_measured_only_with_demand_in_every_second() {
+    let failing: [u64; 21] = [38550, 39366, 39283, 39202, 39275, 39059, 35108, 31086, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
+    let earlier: [u64; 21] = [21593, 21906, 22273, 21964, 22146, 21945, 21958, 22158, 21969, 22185, 21996, 21343, 21898, 20635, 0, 0, 0, 0, 0, 0, 16];
+    let mut latest = [61_000u64; 21];
+    latest[20] = 0;
+    assert_eq!(first_silent_second(&failing, 3, 20), Some(8));
+    assert_eq!(first_silent_second(&earlier, 3, 20), Some(14));
+    assert_eq!(first_silent_second(&latest, 3, 20), None);
+    // The window only: seconds 0..3 (the bucket's burst) and the clamped index 20 are not part of it.
+    let mut early_gap = latest;
+    early_gap[1] = 0;
+    assert_eq!(first_silent_second(&early_gap, 3, 20), None);
+    early_gap[19] = 0;
+    assert_eq!(first_silent_second(&early_gap, 3, 20), Some(19));
+}
