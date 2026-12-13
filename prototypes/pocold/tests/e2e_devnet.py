@@ -543,6 +543,11 @@ def main():
         return 0
     except BaseException as e:  # B1: an interrupted run (a CI cancel) keeps its evidence too, and still exits 1
         error = e
+        if isinstance(e, KeyboardInterrupt):
+            # A CI cancel (or timeout-minutes): the runner's SIGTERM follows its SIGINT within seconds, too soon for the
+            # status requests and node stops below, so the logs and inputs are kept first, as they are now (PR #139 review).
+            try: dn.keep_on_failure("e2e_devnet-interrupted", work, {"error": repr(e), "checks": [{"name": c[0], "pass": c[1]} for c in checks]})
+            except Exception as k: print(f"evidence not kept: {k!r}", flush=True)
         # B1 (2026-12-09): each node's head, peers and stats (orphans, rebuild counters) while the nodes still run.
         try: snapshot = dn.status(work)
         except Exception as s: snapshot = {"error": str(s)[:200]}

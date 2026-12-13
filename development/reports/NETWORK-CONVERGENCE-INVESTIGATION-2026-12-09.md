@@ -137,6 +137,7 @@ What would confirm it:
   - every node's own `safe` height is max(head − kSafe, finalized).
 - It fixes **one** height h = lowest head − kSafe and never moves it.
 - It waits at most `AGREE_TIMEOUT` = 120 s (about 60 block intervals at the measured ~2 s) for every node to report one (hash, stateRoot, receiptsRoot) at h.
+- PR #139 final review (F1): the kSafe-deep height alone missed a persistent split whose fork point lies less than kSafe below the head; the check it replaced sampled 3 below. So the lowest head's height at that point (the tip) is fixed too (`agree_at_tip`). Once every node has built kSafe blocks above it (bounded, 300 s), every node must report one triple there within the same 120 s bound. A transient tie settles; a persistent split fails. The self-test shows a split forked 2 below the tip passing the kSafe check and failing the tip check.
 
 On a timeout it fails and reports every node's:
 - height;
@@ -179,10 +180,10 @@ Measured (`b3_measure`, 3 isolated runs each, identical counts). Peak RSS is VmH
 
 | Branch | Code | Stored | Tip | Blocks re-executed | Tokens spent | Release time | Peak RSS over baseline |
 |---|---|---|---|---|---|---|---|
-| 10 blocks, fork 20 | original | **9/10** (30 `Evicted`) | no | **36** (1+2+…+8) | **8/8** | 216–229 ms | 0 KiB |
-| 10 blocks, fork 20 | corrected | 10/10 | yes | 0 | 0 | 57–63 ms | 0 KiB |
-| 25 blocks, fork 30 | original | **9/25** (20 `Evicted`, 21..35 stranded) | no | 36 | 8/8 | 211–236 ms | 0 KiB |
-| 25 blocks, fork 30 | corrected | 25/25 | yes | 0 | 0 | 197–218 ms | 72 KiB |
+| 10 blocks, fork at 20 (20 deep) | original | **9/10** (30 `Evicted`) | no | **36** (1+2+…+8) | **8/8** | 216–229 ms | 0 KiB |
+| 10 blocks, fork at 20 (20 deep) | corrected | 10/10 | yes | 0 | 0 | 57–63 ms | 0 KiB |
+| 25 blocks, fork at 10 (30 deep) | original | **9/25** (20 `Evicted`, 21..35 stranded) | no | 36 | 8/8 | 211–236 ms | 0 KiB |
+| 25 blocks, fork at 10 (30 deep) | corrected | 25/25 | yes | 0 | 0 | 197–218 ms | 72 KiB |
 
 (The first fixture, without the low branch, gave 8/10 and 28 re-executions on the original code: the fork point's own rebuild took one token there.)
 
@@ -239,18 +240,15 @@ Properties:
   - After it, a valid lighter branch is validated to the end, like a heavier one. Measured: 25 blocks in 197–218 ms, against 211–236 ms for the original's 9-block cascade, which re-executed 36 blocks.
   - A full 64-parent cascade was **not measured**. The branches measured are 10 and 25 blocks. A worst-case figure for 64 parents would be an extrapolation from them, and this report gives none. Building such a cascade needs 64 valid blocks (PoW).
   - Measured with the node's own event loop (`b3_release_responsiveness`). The node runs `start_network` and `run` with a P2P listener and an RPC port, and a raw peer sends the branch tip-first over P2P. Meanwhile a client asks the RPC port without pause, alternating `eth_blockNumber` and `pocol_status`.
-    - What was measured is RPC latency on the node. Wallet latency and mining-template latency were **not measured**. From the code, both are answered on the node's single event thread:
-      - a wallet reads and submits over this RPC;
-      - a new head's mining template is refreshed by the same thread, while the hashing threads keep running.
-      So the RPC figures suggest what each would wait, but that is an inference, not a measurement.
+    - What was measured here is RPC latency on the node. Wallet command latency and the miner's share forwarding were measured separately, on a real `pocol wallet` process, in the PR #139 final review (`PR-139-MERGE-READINESS-2026-12-13.md` §4, `tests/cascade_wallet_mining.rs`); the RPC figures below are not a stand-in for them.
     - Results, three runs each on this host (4 CPUs):
 
 | Branch | Code | Stored | RPC latency, idle (p50 / p99 / max) | RPC latency during the release (p50 / p99 / max) |
 |---|---|---|---|---|
-| 10 blocks, fork 20 | original | 9/10 | 1.5 / 5.9–7.2 / 7.9–16 ms | 1.5–1.6 / 4.7–6.7 / **218–329 ms** |
-| 10 blocks, fork 20 | final | 10/10 | 1.4–1.6 / 4.6–7.2 / 7.9–23 ms | 1.5–1.7 / 4.9–7.0 / **56–63 ms** |
-| 25 blocks, fork 30 | original | 9/25 | 1.5–1.6 / 6.6–7.3 / 11–13 ms | 1.5 / 5.4–6.9 / **297–441 ms** |
-| 25 blocks, fork 30 | final | 25/25 | 1.5 / 5.5–6.9 / 8.8–13 ms | 1.5–1.6 / 6.5–7.6 / **157–242 ms** |
+| 10 blocks, fork at 20 (20 deep) | original | 9/10 | 1.5 / 5.9–7.2 / 7.9–16 ms | 1.5–1.6 / 4.7–6.7 / **218–329 ms** |
+| 10 blocks, fork at 20 (20 deep) | final | 10/10 | 1.4–1.6 / 4.6–7.2 / 7.9–23 ms | 1.5–1.7 / 4.9–7.0 / **56–63 ms** |
+| 25 blocks, fork at 10 (30 deep) | original | 9/25 | 1.5–1.6 / 6.6–7.3 / 11–13 ms | 1.5 / 5.4–6.9 / **297–441 ms** |
+| 25 blocks, fork at 10 (30 deep) | final | 25/25 | 1.5 / 5.5–6.9 / 8.8–13 ms | 1.5–1.6 / 6.5–7.6 / **157–242 ms** |
 
     - The release holds the event loop for one stretch (the maximum). p50 and p99 stay at their idle values, and after the release they return to idle.
     - The corrected release holds the loop for less time than the original's while storing the whole branch: the original re-executed the branch at each rebuild.
@@ -476,3 +474,7 @@ Two rounds of read-only review lenses: the pin, the pin under attack, the tests,
   - the S1 and S2 certainty, and what would confirm S1;
   - why no session starts in §5 (each node stores the other tips), with the trials re-run on the final build;
   - the counts, units and citations.
+
+## Appendix: PR #139 final review (2026-12-13)
+
+The final independent review (the pin invariant and session protection, bounds, the evidence collector and job log, consensus and test strength), its confirmed findings F1–F4 and their fixes, the wallet and mining measurement on a real `pocol wallet` process, and the merge-readiness assessment: `PR-139-MERGE-READINESS-2026-12-13.md`.

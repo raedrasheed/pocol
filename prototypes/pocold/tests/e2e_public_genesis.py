@@ -21,7 +21,9 @@ Checks, each a bounded wait that names what it waited for:
     agrees on these balances at one block;
   * a founder node restarts and replays to the same chain;
   * convergence: one canonical hash, stateRoot and receiptsRoot on every node at ONE fixed height kSafe blocks below the
-    lowest head (the nodes' own `retention.kSafe`, 6 by default), within a bounded wait (`agree_at`).
+    lowest head (the nodes' own `retention.kSafe`, 6 by default), within a bounded wait (`agree_at`); then at the
+    lowest head's height (the tip) once every node has built kSafe blocks above it (`agree_at_tip`), so a split less
+    than kSafe deep that persists fails too.
 `--self-test` runs only the agreement check's own test (no binaries, no network): a persistent disagreement at the fixed
 height fails it, a transient one (an equal-work sibling race the next block settles) passes, and the height never moves.
 The readiness after the release pin (approved and ready, PoCol Mainnet) needs a build that pins the genesis: it is
@@ -141,6 +143,23 @@ def agree_at(h, nodes, read, describe, timeout=AGREE_TIMEOUT, check=lambda: None
         sleep(1)
 
 
+# PR #139 review (2026-12-13): building kSafe blocks above the tip height may take this long (about 2 s per block here).
+TIP_BUILD_TIMEOUT = 300
+
+
+def agree_at_tip(nodes, height, read, describe, k_safe, wait, check=lambda: None, **kw):
+    """The tip check that follows the kSafe-deep one. `agree_at` at lowest head - kSafe alone misses a split whose fork
+    point lies less than kSafe below the head (the check it replaced sampled 3 below). So the lowest head at this
+    point (the tip height) is fixed too, and never moved; once every node has built kSafe blocks above it
+    (`wait(predicate, what, timeout)`, bounded by TIP_BUILD_TIMEOUT), every node must report one triple there within
+    `agree_at`'s bound. An equal-work tie at the tip is settled by the blocks built on it (consensus.md §9); a split
+    that persists there fails. `describe(h)` gives the failure report for height h. Returns (tip, triple, seconds)."""
+    tip = min(height(n) for n in nodes)
+    wait(lambda: min(height(n) for n in nodes) >= tip + k_safe, f'every node builds kSafe ({k_safe}) blocks above the tip height {tip}', TIP_BUILD_TIMEOUT)
+    triple, waited = agree_at(tip, nodes, read, lambda: describe(tip), check=check, **kw)
+    return tip, triple, waited
+
+
 def keep_evidence(work, processes, api, error):
     """B1 (2026-12-09): a failed run's evidence for CI, before the work directory is removed: into POCOL_E2E_KEEP (only
     when set) each running node's status and finality snapshot (status-<node>.json: head, cumulative work, retention,
@@ -211,7 +230,39 @@ def self_test():
         pass
     else:
         raise AssertionError('nodes without a block at the height passed')
-    print(json.dumps({'result': 'PASS', 'scope': 'agree_at self-test: persistent disagreement fails, transient passes, height fixed'}))
+    # The tip check (agree_at_tip). A persistent split forked 2 blocks below the tip, at kSafe 6: the kSafe-deep check
+    # passes on it (the gap the tip check closes), the tip check fails on it, and it reads only the fixed tip height.
+    Clock.t = 0.0
+    heights = {'f1': 43, 'f2': 43}
+    def grow(predicate, what, timeout):
+        while not predicate():
+            for n in heights:
+                heights[n] += 1
+    def split(n, h):
+        read_heights.add(h)
+        return a if h <= 41 else (('0x%s%d' % (n, h), '0xs', '0xr'))
+    read_heights.clear()
+    triple, _ = agree_at(43 - 6, ('f1', 'f2'), split, lambda: {}, timeout=10, sleep=tick, clock=lambda: Clock.t)
+    assert triple == a, 'the kSafe-deep check agrees below the fork point'
+    read_heights.clear()
+    try:
+        agree_at_tip(('f1', 'f2'), heights.get, split, lambda h: {'tip': h}, 6, grow, timeout=10, sleep=tick, clock=lambda: Clock.t)
+    except AssertionError as e:
+        report = json.loads(str(e)[len('nodes disagree at the fixed height '):])
+        assert report['height'] == 43 and report['nodes'] == {'tip': 43}, report
+    else:
+        raise AssertionError('a persistent split above the kSafe-deep height passed the tip check')
+    assert read_heights == {43} and min(heights.values()) >= 43 + 6, (read_heights, heights)
+    # A transient tie at the tip (settled 3 s into the wait) passes, at the tip height.
+    Clock.t = 0.0
+    heights.update(f1=50, f2=51)
+    read_heights.clear()
+    def tie(n, h):
+        read_heights.add(h)
+        return a if n == 'f1' or Clock.t >= 3 else b
+    tip, triple, waited = agree_at_tip(('f1', 'f2'), heights.get, tie, lambda h: {}, 6, grow, timeout=10, sleep=tick, clock=lambda: Clock.t)
+    assert (tip, triple, waited) == (50, a, 3) and read_heights == {50}, (tip, triple, waited, read_heights)
+    print(json.dumps({'result': 'PASS', 'scope': 'agree_at self-test: persistent disagreement fails, transient passes, height fixed; tip check: a split above the kSafe-deep height fails, a transient tie passes'}))
 
 
 def main():
@@ -418,13 +469,13 @@ def main():
                                         'kSafe': {n: f['kSafe'] for n, f in fins.items()}}), flush=True)
         h = min(height(n) for n in nodes) - k_safe
 
-        def describe():
+        def describe_at(at):
             out = {}
             for n in nodes:
                 try:
                     s = status(n)
                     out[n] = {'height': s['head']['height'], 'totalWork': s['head']['totalWork'], 'headHash': s['head']['hash'],
-                              'maxReorgDepth': s['retention']['maxReorgDepth'], 'canonicalAtHeight': canonical(n, h)}
+                              'maxReorgDepth': s['retention']['maxReorgDepth'], 'canonicalAtHeight': canonical(n, at)}
                 except Exception as e:  # a report of the failure must not hide it
                     out[n] = {'error': repr(e)}
             return out
@@ -432,15 +483,19 @@ def main():
         def alive():
             for label, p in processes.items():
                 if p.poll() is not None:
-                    raise AssertionError(f'{label} exited while waiting for agreement at height {h}')
-        triple, waited = agree_at(h, nodes, canonical, describe, check=alive)
+                    raise AssertionError(f'{label} exited while waiting for agreement')
+        triple, waited = agree_at(h, nodes, canonical, lambda: describe_at(h), check=alive)
         print(f'WAIT agreement at fixed height {h} (kSafe {k_safe}): met after {waited:.1f}s (bound {AGREE_TIMEOUT}s)', flush=True)
         roots = {canonical(n, h) for n in nodes}
         assert roots == {triple}, roots
+        # PR #139 review: the tip height too (agree_at_tip), so a persistent split less than kSafe deep fails.
+        tip, tip_triple, tip_waited = agree_at_tip(nodes, height, canonical, describe_at, k_safe, wait, check=alive)
+        print(f'WAIT agreement at the fixed tip height {tip} after kSafe more blocks: met after {tip_waited:.1f}s (bound {AGREE_TIMEOUT}s)', flush=True)
+        assert {canonical(n, tip) for n in nodes} == {tip_triple}
         final = {n: status(n) for n in nodes}
         for n, s in final.items():
             assert (s['publicLaunchApproved'], s['publicLaunchReady'], ids(s), s['networkEnvironment'], s['networkScope']) == (False, False, UNPINNED, 'mainnet', 'public-network'), n
-        ok(f'four nodes agree on hash, stateRoot and receiptsRoot at height {h}, kSafe {k_safe} below the lowest head; every node still reports the unpinned network\'s two blockers')
+        ok(f'four nodes agree on hash, stateRoot and receiptsRoot at height {h}, kSafe {k_safe} below the lowest head, and at the tip height {tip} once kSafe blocks are built on it; every node still reports the unpinned network\'s two blockers')
         print(json.dumps({'result': 'PASS', 'scope': 'single-host public-network genesis e2e (chain 2656089850, throwaway keys, temp dir)',
                           'checks': checks, 'chainId': MAINNET_CHAIN_ID, 'genesisHash': summary['genesisHash'],
                           'consensusIdentity': described['consensusIdentity'], 'compatibilitySha256': build['pocold']['compatibilitySha256'],

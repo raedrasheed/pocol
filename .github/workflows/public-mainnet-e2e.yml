@@ -71,7 +71,9 @@ jobs:
           set -euo pipefail
           python3 -B prototypes/pocold/tests/e2e_public_genesis.py --self-test
           python3 -B -I prototypes/pocold/scripts/e2e_evidence.py --self-test
-          python3 -B prototypes/pocold/tests/e2e_public_genesis.py
+          # exec: the runner signals the step's process only (a cancel's SIGINT, then SIGTERM), so the test is that
+          # process and keeps its evidence on the interrupt (PR #139 review).
+          exec python3 -B prototypes/pocold/tests/e2e_public_genesis.py
       - name: The old admission and the new one agree on one chain (no consensus validity or compatibility change)
         shell: bash
         run: |
@@ -83,7 +85,8 @@ jobs:
         shell: bash
         env:
           POCOL_E2E_KEEP: ${{ runner.temp }}/e2e-keep
-        run: python3 -B prototypes/pocold/tests/e2e_devnet.py
+        # exec: as above, the cancel's SIGINT reaches the test itself.
+        run: exec python3 -B prototypes/pocold/tests/e2e_devnet.py
       - name: Earn-in through the real wallet (fee faucet, zero-bond registration, probation mining, top-up)
         shell: bash
         run: python3 -B deploy/standalone/test_wallet_earnin.py
@@ -105,7 +108,9 @@ jobs:
       # runs hold keys, journals and data stores; only logs, the kept manifest, node snapshots and the throwaway genesis
       # description pass the collector's allowlist, each at most 1 MiB (its tail, from a line start) with key values,
       # secret pairs and every non-loopback IP address redacted, at most 40 MiB in all (scripts/e2e_evidence.py;
-      # INDEX.json lists what was left out and why). Also when the job is cancelled (timeout-minutes): a hang's evidence.
+      # INDEX.json lists what was left out and why). Also when the job is cancelled (timeout-minutes): a hang's evidence,
+      # which the two network e2e steps keep on the cancel's SIGINT (they exec the test, so it receives the signal; each
+      # copies its logs first, before the SIGTERM that follows within seconds).
       - name: Collect sanitized failure evidence
         if: failure() || cancelled()
         shell: bash
