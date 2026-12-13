@@ -245,17 +245,20 @@ What remains, tracked here and in the investigation report §5:
    - Job-log tails are not redacted (pre-existing, §3.2).
    - Cancel-time evidence depends on the runner's SIGINT-then-SIGTERM interval (about 7.5 s). The logs are copied first, but node snapshots after them may be cut off.
 6. **Measurement scope.** The wallet and mining figures are from one host and 6 runs per case. The mined-block delay during a release is inferred, not observed (§4.2).
-7. **The Observer sustained-load test failed in CI at `c644988e` (36.6/s, threshold 76.8/s), and its cause is not established (§9).** The production code is identical to the passing head and to main, but until the failing job's diagnostics are read, neither a server defect under that runner's conditions nor a harness or environment cause is ruled out.
+7. **The Observer sustained-load failure is explained (§10).**
+   - The cause is the runner's netfilter conntrack table, combined with a harness that had no connect deadline. It was reproduced exactly; it is not a server defect.
+   - Fixed in `519a20d3`; not yet confirmed in CI.
+   - **Operational note.** A real Observer behind a firewall that tracks connections inherits the same limit under a check-in flood: about 2,200 new connections a second with 262,144 entries held 120 s each. Its check-in port should be untracked (NOTRACK) or the table sized for it. This is deployment guidance, not a code change.
 8. **Unredacted job-log output (§9.5).** It exposes no keys, tokens or credentials, only infrastructure facts: the runner's private address and kernel settings. A self-hosted runner with a public `POCOL_E2E_HOST` would expose that address.
 
 ## 8. Merge readiness
 
-**Not ready: CI at `c644988e` is red (§9).**
+**Not ready yet. The CI failures at `c644988e` and `fc25fdfc` are explained (§10–§12), and two are fixed in separate commits (`519a20d3` Observer, `ec5d8150` Sites); the frozen-tips assertion still fails on legitimate equal-work splits (§12).**
 
-The Linux native workflow failed on the Observer sustained-load test. The cross-platform consensus identity comparison was skipped as a consequence. Its cause is not yet established (§9.3), so the PR is not merge-ready until:
-- the cause is identified from the failing job's own diagnostics (§9.4) and, if it is a defect, fixed;
-- the Linux native workflow and the identity comparison pass on the head;
-- the owner accepts the open risks in §7, above all that equal-work convergence is **not** resolved by this PR (§6).
+Required before merge:
+- **A green CI round on the new head.** In particular the Linux native workflow (the Observer load test with the conntrack exemption), the cross-platform consensus identity comparison it gates, and Sites E2E.
+- **A decision on the frozen-tips assertion in `e2e_devnet.py`.** It fails on a legitimate equal-work split, independent of this PR (§12). The replacement is a separate draft PR (`claude/frozen-tips-convergence`); this PR does not change it.
+- **The owner's acceptance of the open risks in §7**, above all that equal-work convergence is **not** resolved by this PR (§6).
 
 As of `44d8a960`, before CI at `c644988e`:
 
@@ -272,6 +275,8 @@ Not done, as instructed:
 - No consensus rule changed, C3 not started, PR #138 untouched.
 
 ## 9. CI at `c644988e` (owner-verified, 2026-12-13) and the Observer sustained-load failure
+
+> **Superseded by §10.** The owner's CI diagnostics established the cause: the runner's connection-tracking table filled and a harness connect had no deadline. The cause was reproduced exactly and fixed in `519a20d3`. Kept below as the record of the earlier analysis.
 
 ### 9.1 Results
 
@@ -359,3 +364,114 @@ The frozen-tips proposal is explained separately, on its own branch: `claude/fro
 - Fork choice, consensus, binaries and Mainnet compatibility are untouched.
 - It removes the frozen state's one-block tolerance and adds the tie check, convergence to a fixed height after mining resumes, and the work re-check.
 - It is not implemented in PR #139, as instructed.
+
+## 10. The Observer sustained-load failure: root cause and fix (`519a20d3`)
+
+### 10.1 What happened
+
+**The owner's diagnostics from the three CI runs.**
+
+| Job (head) | Result | Pattern |
+|---|---|---|
+| 149297917428 (`44d8a960`) | passed at 82.4/s | Hellos stop at second 14 |
+| 151044959269 (`c644988e`) | failed at 36.6/s | Hellos stop at second 8 |
+| 151085166627 (`fc25fdfc`) | 128.0/s | demand all 20 s |
+
+- In both of the first two runs, every one of the 16 client threads then sent exactly one Hello and received one grant **after** the 20 s phase (the 16 at index 20, where counts are clamped).
+- The failing run's figures:
+  - Hellos per thread 18,761..18,867, i.e. no thread was slower than the others;
+  - granted round-trip p99 and max 134,217,728 µs;
+  - zero failed reads, group refusals, Hello timeouts, frame errors, listen drops and steal.
+
+**The 134,217,728 µs value.** `hist_pct` prints `1 << i` for the bucket whose values have bit length `i`. So 2^27 is the bucket's upper bound: a real delay of 67.1 s to 134.2 s, not a saturated histogram (which tops out at 2^31 µs). The round trip is measured from before `dial`. Each thread's last `connect` therefore blocked 67–134 s, and its Hello went out after the phase.
+
+### 10.2 Root cause: the runner's connection-tracking table, and a connect without a deadline
+
+**Netfilter connection tracking.**
+- GitHub's Ubuntu runners carry Docker's rules, so netfilter tracks connections, loopback included. Its table holds `nf_conntrack_max` 262,144 entries.
+- Each closed connection keeps its entry 120 s (`nf_conntrack_tcp_timeout_time_wait`).
+- The flood opens 15,000–60,000 connections a second, so the table fills after about 300,000 connections. Both stalled runs stopped at 305,985 and 300,945 Hellos.
+- From then on netfilter drops every new SYN, below TCP. That is why TCP's ListenDrops shows nothing.
+- Each client's blocking `connect` retransmits SYNs until entries expire. That takes the measured 67–134 s.
+- The server granted 128/s for as long as demand reached it.
+
+**Exact reproduction here, with connection tracking switched on** (one rule that uses conntrack; this container has it loaded but idle):
+- The table reached 262,144 within 10 s.
+- Sustained 43.3/s.
+- Hellos ended at second 9; 16 Hellos and 16 grants at index 20.
+- Granted round trip in the 2^27 bucket.
+- ListenDrops 0, Hello timeouts 0, failed reads 0.
+
+**With the same tracking on, but loopback exempted** (raw-table `NOTRACK` on `lo`): the table stayed at 27 entries and the test sustained **128.0/s**.
+
+**Why `fc25fdfc` passed.** It offered 1,230,341 Hellos and never stalled, which points to a runner without active connection tracking. Its kernel figures can confirm this; the new `B5 CONNECT` line reports conntrack directly.
+
+**Classification.**
+- A **CI-environment limitation**, which the **harness design** turned into a misleading failure: a blocking connect with no deadline let demand stop silently, and the test then blamed the server's rate.
+- **Not** a production regression: the code is identical to main and to the passing heads.
+- **Not** TCP resource exhaustion: TIME_WAIT overflow plays no part, as the reproduction shows.
+- **Not** flaky: it is deterministic once the table is full.
+
+### 10.3 Fix (thresholds, workload, duration and assertions unchanged)
+
+`tests/observer.rs`:
+- **`dial_by`.** The flood's connect gives up at the phase's end instead of blocking through the SYN retry schedule, and is counted. No client outlives its phase, so nothing spills into index 20.
+- **A precondition, checked before the rate assertions (which are unchanged).** If any second of the measured window has no Hello, the test fails and names the cause: stalled connects, conntrack entries and drops. It no longer reports a rate it never asked the server for.
+- **`B5 CONNECT`.** Stalled connects by the second they started, plus conntrack entries, limit, drops, early drops and failed inserts.
+- **Regression tests (deterministic).**
+  - `a_flood_connect_never_outlives_its_phase`: a listener with backlog 0 that never accepts drops SYNs once its queue is full, with no firewall involved. `dial_by` ends at its 300 ms deadline. Control: a plain blocking connect was still stuck at 12 s.
+  - `the_sustained_rate_is_measured_only_with_demand_in_every_second`: the precondition on the three CI runs' arrays. The two stalled runs are flagged at seconds 8 and 14; the latest passes.
+
+`five-device-build.yml`:
+- For the load test only, the runner's loopback traffic is not tracked (raw `NOTRACK` on `lo`, inserted and removed around it), and conntrack is printed.
+- This removes a bottleneck of the runner's firewall, which is not part of the code under test. No Observer limit, rate or budget changes.
+
+**Verified here.**
+- The Observer suite as CI runs it: the other 23 pass, then the load test alone at 128.0/s. The CI step's own count check holds (23 + 1 = 25 listed − 1 ignored).
+- With conntrack active and no exemption, the test now ends in 25 s and names the cause: "no Hello in second 8 … conntrack 262144 of 262144, drops +128". Before the fix it overran by minutes and reported 43.3/s.
+
+## 11. Sites E2E at `fc25fdfc`: "Chain changed. Retry the membership read." (fixed in `ec5d8150`)
+
+**What fails.** Job 151085165969: `FAIL explorer/IDE smoke completed — Error: {"code":-32022,…}`.
+
+**The gateway is correct.**
+- It reads `pocol_getMembers`, `pocol_getMember` and `pocol_getMemberCounts` at one head.
+- It answers only if that head is still the head when it finishes (`deploy/rewards/gateway.py`, `ChainMoved`). The answer is a whole snapshot (`height`, `blockHash`) or -32022, never a mix.
+- On a devnet that mines continuously, a read can straddle a block.
+
+**The products handle it.**
+- The explorer bundle's refresh shows "Data delayed" and retries at its next automatic refresh.
+- The IDE makes no membership read.
+
+**The defect was the smoke test's.** Three membership reads (lines 157, 159, 188) and the summary batch went through a helper that throws on any error. That turned this documented, retryable refusal into a fatal one.
+
+**Fix (`ec5d8150`).**
+- `deploy/websites/tests/membership_read.mjs` retries only -32022:
+  - at most 4 attempts;
+  - pausing 600 ms, or 2.5 s for `pocol_getMember` (20 of the client's 40 read tokens at 10 a second), so the gateway's per-client budget refills;
+  - logging each retry.
+- Each attempt is a complete new read, so whatever is returned is one consistent single-block snapshot. Every other error is thrown at once.
+- Deterministic unit tests (`membership_read.test.mjs`, run in `websites.yml`) cover four cases: success after two refusals, the bound, no retry of any other code, and no pause on a first answer.
+- The full smoke passed locally twice (Node front, Caddy not installed here): 48 of 48 checks. The second run needed no retry.
+
+## 12. Mainnet E2E at `fc25fdfc`: frozen tips (not this PR's change)
+
+**The failure.** Job 151085166484: `FAIL frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..104, at most one block below the lowest head — lowest head h=106; heads equal-work siblings`.
+
+**Why it is not this PR's.**
+- `fc25fdfc` changed only this report.
+- The assertion is unchanged from main.
+- PR #138's Mainnet E2E failed the same way.
+
+**What the failure is.** A frozen equal-work split two blocks deep. The protocol permits it (consensus.md §9: an equal-work tie is broken locally), and the assertion's one-block tolerance is not a protocol guarantee (§6). It is the open equal-work convergence issue, which this PR does not resolve.
+
+**Where the replacement is.** `claude/frozen-tips-convergence`, based on main, with no PR #139 commit. Its explanation is `development/reports/FROZEN-TIPS-PROPOSAL-2026-12-13.md` on that branch. It replaces the tolerance with:
+- a tie check (every node stores every other head);
+- convergence at every height to a fixed H after mining resumes;
+- a work re-check.
+
+It also:
+- keeps the divergence depth (printed and in the result line);
+- adds deterministic negative controls: a missing branch, a wrong work and a persistent disagreement after mining resumes each fail.
+
+**Until the owner decides,** PR #139's Mainnet E2E can fail on this assertion whenever a run freezes an equal-work split deeper than one block.
