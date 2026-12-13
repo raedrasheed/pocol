@@ -253,11 +253,21 @@ What remains, tracked here and in the investigation report §5:
 
 ## 8. Merge readiness
 
-**Not ready yet. The CI failures at `c644988e` and `fc25fdfc` are explained (§10–§12), and two are fixed in separate commits (`519a20d3` Observer, `ec5d8150` Sites); the frozen-tips assertion still fails on legitimate equal-work splits (§12).**
+**Not ready yet: one workflow is red at `775ae711` (§13), fixed in `d82a49a7`; it needs a green CI round.**
+
+The owner's CI at `775ae711`: 12 of 13 workflows passed. Among them:
+- Mainnet E2E;
+- Native Release Packages;
+- Sites E2E (the `ec5d8150` fix);
+- Websites;
+- Consensus Rules;
+- the Linux native workflow (the `519a20d3` Observer fix).
+
+The only failure was Public Testnet Compatibility and Operations, on an RPC port collision in a consensus test. Its cause is the test harness's port reservation (§13), fixed in its own commit.
 
 Required before merge:
-- **A green CI round on the new head.** In particular the Linux native workflow (the Observer load test with the conntrack exemption), the cross-platform consensus identity comparison it gates, and Sites E2E.
-- **A decision on the frozen-tips assertion in `e2e_devnet.py`.** It fails on a legitimate equal-work split, independent of this PR (§12). The replacement is a separate draft PR (`claude/frozen-tips-convergence`); this PR does not change it.
+- **A green CI round on the new head**, Public Testnet Compatibility and Operations in particular.
+- **A decision on the frozen-tips assertion.** It passed at `775ae711`, but it can still fail on a legitimate equal-work split deeper than one block (§12). The replacement is a separate draft PR, `claude/frozen-tips-convergence` (§15); PR #139 does not change the assertion.
 - **The owner's acceptance of the open risks in §7**, above all that equal-work convergence is **not** resolved by this PR (§6).
 
 As of `44d8a960`, before CI at `c644988e`:
@@ -475,3 +485,116 @@ It also:
 - adds deterministic negative controls: a missing branch, a wrong work and a persistent disagreement after mining resumes each fail.
 
 **Until the owner decides,** PR #139's Mainnet E2E can fail on this assertion whenever a run freezes an equal-work split deeper than one block.
+
+## 13. Public Testnet Compatibility and Operations at `775ae711`: an RPC port collision (fixed in `d82a49a7`)
+
+**The failure.** Job 151124850831: `a_sync_session_refetches_an_evicted_branch_and_serves_it`, `tests/consensus.rs:3347:24`, `called Result::unwrap() on an Err value: "rpc bind 127.0.0.1:39413: Address already in use (os error 98)"`. Consensus suite: 169 passed, 1 failed, 10 ignored.
+
+### 13.1 Root cause: a check-then-use race on ports from the ephemeral range
+
+**The reservation pattern.**
+- The test reserved its six ports with `TcpListener::bind("127.0.0.1:0")`, read the number and dropped the listener.
+- It passed the number to `Node::open`, which binds it at `start_network` (`src/rpc.rs:638` for RPC). Line 3347 is `na.start_network()`.
+- A port the kernel hands out for `bind 0` comes from its ephemeral range (32768–60999 on Linux), which is also where every outbound connection's source port comes from. Between the drop and the node's bind, any outbound connection in the process could take that port.
+- Rust's listener sets SO_REUSEADDR, so a TIME_WAIT on that port does not block the bind; a live socket does.
+
+**Where the connections come from.**
+- The suite runs with `--test-threads=1` in this workflow, so concurrent tests are not the source.
+- The suite's tests start nodes with `std::thread::spawn(move||n.run())` and never stop them. Those nodes run for the rest of the process and keep dialling their peers, and so do the test's own nodes. Each dial takes an ephemeral source port.
+- **Measured here** on a serial run of the suite, as the workflow runs it: the process grew from 2 to about 280 threads, and held up to 113 sockets including about 30 established TCP connections, all belonging to nodes of tests that had already finished. Each outbound end holds an ephemeral source port. (Sampled from `/proc`; `ss` is not installed here.)
+- So: a check-then-use race on ephemeral ports, made likely by nodes left running by earlier tests. This is the incomplete cleanup, but its effect is the port reuse, not a leftover process.
+
+**Reproduced on the unchanged code** (the test alone, under a load of 6,000 live outbound loopback connections continuously replaced):
+- **5 of 30 runs failed**, with the CI's error and its variant on the node's other port:
+  - `rpc bind 127.0.0.1:39551: Address already in use`;
+  - four times `listen 127.0.0.1:…: Address already in use`, at lines 3346, 3347 and 3358.
+- **After the fix, under the same load: 0 of 20.**
+
+### 13.2 Fix (test harness only; no production code)
+
+`tests/support/ports.rs`:
+- `reserve()`, `reserve_addr()` and `listener()` hand out ports from the 8,192 ports right below the ephemeral range: [24576, 32768) on Linux defaults, read from `ip_local_port_range`. The kernel never gives an outbound connection a source port there.
+- Each port is handed out once per process: an atomic index, from a per-process offset.
+- Each candidate is checked with a bind probe, so a port some other server holds is skipped.
+- The search is bounded to one pass over the window. If the host's ephemeral range starts too low to leave a window, `reserve()` panics with the reason.
+
+**Sites converted.** Every site that probed a port and released it to a server started later, and every one that held a listener only until just before the bind (same race, narrower window):
+- `consensus.rs`: 11 sites, including the failing test;
+- `net.rs`: `free_port`, a held pair, a "dead" address;
+- `discovery.rs`: 3 held pairs, a dead address;
+- `relay.rs`: 2 held sets;
+- `cli.rs`: 3 `--rpc` probes and a held pair;
+- `fn1_caps.rs`, `fn4_profiles.rs`, `observer.rs` (`free_port`), `presence_client.rs`, `v3_reward_gateway.rs`, `orphan_release.rs`.
+
+**Left as they are:** sites whose listener is actually served on (no race), e.g. the fake peers in `discovery.rs` and `outbound_threads.rs`, and the harness peer in `cascade_wallet_mining.rs`.
+
+**Regression tests** (`tests/ports.rs`, added to the workflow that failed):
+- `reserved_ports_are_distinct_free_and_below_the_ephemeral_range`: 512 reservations from 16 threads at once are distinct, inside the window and bindable.
+- `no_outbound_connection_takes_a_reserved_port`: with 1,500 live outbound loopback connections, every source port is in the ephemeral range (positive control), none is a reserved port, and every reserved port can still be bound.
+
+**Repeated runs, all under the same connection load.**
+- The consensus suite, 3 times with its default parallelism: **170 passed, 0 failed, 10 ignored** each time.
+- The other converted suites once each:
+  - `ports` 2, `net` 67, `discovery` 9, `relay` 9, `cli` 19, `fn1_caps` 7, `fn4_profiles` 15, `v3_reward_gateway` 1, `orphan_release` 8 (2 ignored), `observer` (the rest) 23: **all passed**.
+  - `presence_client`: 37 passed, 1 failed. See §13.3.
+- `cargo test --release --no-run` builds every target without a warning.
+
+No assertion was weakened, no test skipped, and no retry added (the reservation itself is bounded). Production RPC is unchanged.
+
+### 13.3 A separate, pre-existing load sensitivity: `presence_client`
+
+**The failure.** Under the same connection load, `a_newer_configuration_and_its_notices_are_adopted_over_a_check_in` failed twice in four whole-suite runs with this change: "one fetch per advertised sequence", 4 against 3.
+
+**It is not caused by the port change.**
+- The test is unchanged. It uses its own fake observer on a listener it serves, so it has no port race.
+- The one site changed in that file is a different test.
+- Against the unchanged test binary:
+  - the same assertion failed (4 against 3) once in 16 runs of the two tests together, under load;
+  - the whole suite passed 3 of 3 under load.
+- Without load, the whole suite passed 38 of 38, and the test alone passed 10 of 10.
+
+**What the counts do and don't show.** The rates (2 of 4 with the change, 0 of 3 whole-suite without) are too small to compare, and the difference is not explained. The same assertion fails without the change.
+
+**Mechanism.**
+- The client keeps a fetch opportunity after a transport failure, by design: "the opportunity is consumed only by a judged configuration or a clean close" (`src/node/presence/checkin.rs`).
+- Under heavy load a fetch can fail in transit and be repeated, and the test's "exactly one fetch within 2 s" then counts one more.
+- It has not been seen in CI.
+
+**Status.** Reported for review, not changed here (outside this fix).
+
+## 14. The Observer CI exemption: strictly scoped and always removed
+
+The exemption now lives in `prototypes/pocold/scripts/untracked_loopback.sh`, sourced by the load-test step. It is committed separately from the RPC fix, as `c879c217`.
+- **What it adds.** Exactly two raw-table rules, `NOTRACK` on `lo` (OUTPUT and PREROUTING), inserted immediately before the one load test, on Linux runners with connection tracking only.
+- **When they are removed.** The step runs the test in the background and `wait`s for it, so a trap is not deferred behind a foreground command.
+  - On success: the step calls `restore_loopback`.
+  - On failure: `set -e` exits and the EXIT trap restores.
+  - On cancellation: the runner's SIGINT, then SIGTERM, to the step's process interrupts the `wait`, and the INT/TERM trap restores and ends the step.
+- **Checked here**, with the step launched as the runner launches one:
+
+| Case | Rules while running | Rules after | Exit | Notes |
+|---|---|---|---|---|
+| success | 2 | 0 | 0 | the rest of the step ran |
+| failure | 2 | 0 | 1 | |
+| SIGINT | 2 | **0 within 0.5 s** | 130 | step ended in 0.5 s |
+| SIGTERM | 2 | **0 within 0.5 s** | 130 | step ended in 0.5 s |
+
+- **Never on production hosts.** NOTRACK is not applied to any server, and this is test infrastructure only. A production Observer's firewall and connection-tracking design is a **separate security design task**: the operational note in §7.7 records the limit, not a remedy.
+
+## 15. The frozen-tips proposal (separate, `claude/frozen-tips-convergence`, now `7a67c779`)
+
+**Still separate from PR #139:** based on main and holding none of its commits.
+
+**Negative controls reconciled.**
+- The self-test has 10 checks: **3 positive and 7 negative controls.**
+- The "nine" in an earlier progress note was wrong; the report's seven was right.
+- Each negative control now has to fail exactly its own verdict while every other verdict passes.
+
+**Every control is executed (mutation check).** Each verdict was disabled in turn, and the self-test failed on exactly the expected controls:
+- tie → 1;
+- work → 2 and 3;
+- same-work → 4;
+- prefix → 5;
+- convergence → 6 and 7.
+
+**Unchanged.** The divergence-depth measurement (`FROZEN SPLIT`, `frozenSplit`) and the explicitly open equal-work convergence risk.
