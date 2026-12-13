@@ -245,15 +245,19 @@ What remains, tracked here and in the investigation report §5:
    - Job-log tails are not redacted (pre-existing, §3.2).
    - Cancel-time evidence depends on the runner's SIGINT-then-SIGTERM interval (about 7.5 s). The logs are copied first, but node snapshots after them may be cut off.
 6. **Measurement scope.** The wallet and mining figures are from one host and 6 runs per case. The mined-block delay during a release is inferred, not observed (§4.2).
-7. **This review's own changes (§3.1) have not yet run in GitHub CI.** They are test, script, workflow and report changes; no production source changed. They need one CI round on the new head before merge.
+7. **The Observer sustained-load test failed in CI at `c644988e` (36.6/s, threshold 76.8/s), and its cause is not established (§9).** The production code is identical to the passing head and to main, but until the failing job's diagnostics are read, neither a server defect under that runner's conditions nor a harness or environment cause is ruled out.
+8. **Unredacted job-log output (§9.5).** It exposes no keys, tokens or credentials, only infrastructure facts: the runner's private address and kernel settings. A self-hosted runner with a public `POCOL_E2E_HOST` would expose that address.
 
 ## 8. Merge readiness
 
-**Ready for merge review, conditionally.**
+**Not ready: CI at `c644988e` is red (§9).**
 
-Conditions:
-- One CI round on the new head (this review's test, script and workflow changes; §7.7). Its result decides; nothing here substitutes for it.
-- The owner accepts the open risks in §7, above all that equal-work convergence is **not** resolved by this PR (§6).
+The Linux native workflow failed on the Observer sustained-load test. The cross-platform consensus identity comparison was skipped as a consequence. Its cause is not yet established (§9.3), so the PR is not merge-ready until:
+- the cause is identified from the failing job's own diagnostics (§9.4) and, if it is a defect, fixed;
+- the Linux native workflow and the identity comparison pass on the head;
+- the owner accepts the open risks in §7, above all that equal-work convergence is **not** resolved by this PR (§6).
+
+As of `44d8a960`, before CI at `c644988e`:
 
 What this review established:
 - **Pin and sessions (items 1–2).** The single-pin invariant holds on every import, rejection, recursion, session, pruning and cleanup path. No sync-session protection can be removed by it.
@@ -266,3 +270,92 @@ What this review established:
 Not done, as instructed:
 - No merge, deploy or production change.
 - No consensus rule changed, C3 not started, PR #138 untouched.
+
+## 9. CI at `c644988e` (owner-verified, 2026-12-13) and the Observer sustained-load failure
+
+### 9.1 Results
+
+Reported by the owner. This session cannot read the job log: GitHub access to `raedrasheed/pocol` is blocked here.
+- 10 of 11 workflows passed: the full Mainnet E2E (this review's tip check and `exec` steps included), the Windows and Android builds, and the native reproducibility checks.
+- The Linux native workflow (`five-device-build.yml`) failed at `tests/observer.rs:1897`, `sustained_load_and_floods_at_the_production_limits`: "the sustainable rate is reached under overload: 36.64705882352941". The assertion is at least 0.6 × CHALLENGE_RATE (128/s), i.e. 76.8/s, averaged over seconds 3–20.
+- The cross-platform consensus identity comparison depends on that job, so it was skipped.
+
+### 9.2 What is established
+
+**Not a code change between a passing and a failing run.**
+- Between `44d8a960` (all 11 workflows green) and `c644988e` (this failure), nothing under `prototypes/pocold/src` changed, and `five-device-build.yml` did not change either.
+- The Observer sources (`src/node/observer.rs`, `src/node/observer/`) are byte-identical to main (`adc74c60`), and so is the test's workload.
+- The PR's only production change (`node.rs`, the orphan pin) is not on the Observer's path: the listener is its own thread, and the test's node imports no orphans.
+- So the same code passed and failed on the same workflow. Including `ab28fa4e` (57.5/s, failed), three CI runs of identical Observer code gave two failures and one pass.
+
+**This host cannot reproduce it.** Every run below sustained exactly 128.0/s, with every charge counter (helloTimeouts, unanswered, late, frameErrors, refusedGroup, refusedPlaces, retry) at 0:
+
+| Condition (this host, 4 CPUs, kernel 6.18) | Hellos offered | Sustained |
+|---|---|---|
+| The test alone, as CI runs it | 38,974/s | 128.0/s |
+| Two instances at once | 38,352/s and 34,382/s | 128.0/s each |
+| Four instances pinned to one CPU | 7,340–8,250/s each (half CI's earlier 15,314/s) | 128.0/s each; listener loop up to 46 ms |
+| TIME_WAIT kept, not dropped (`tcp_max_tw_buckets` 1,048,576; 501,631 in TIME_WAIT, no overflow) | 34,738/s | 128.0/s |
+| The whole process paused 2.5 s of every 4 s (SIGSTOP/SIGCONT: a stand-in for VM steal) | 18,277/s | **95.0/s**; per second [128, 128, 79, 0, 0, 305, 79, 0, 0, 304, …] |
+
+The earlier round also tried 1 CPU, 2 CPUs, 4 user-space CPU hogs and TIME_WAIT overflow: 128/s each time.
+
+**What the code allows** (`src/node/observer/listen.rs`).
+- A Challenge needs a token from the global bucket (128/s, depth 256, 64 reserved for ticket holders) and from the source group's bucket (4/s, depth 16).
+- **Only grants take global tokens.** So a sustained rate far below 128/s while thousands of Hellos a second are offered means the refusals came from group buckets, or from retries that grant nothing.
+- Group buckets lose tokens only to grants, or to charges: a Hello not read within 500 ms of its accept, a Challenge closed unanswered, a bad frame, a late Presence.
+- The loop reads every ready connection before it checks deadlines, so a buffered Hello is not charged for the listener's own delay.
+- So the sub-rate cases are three:
+  - (a) charges;
+  - (b) demand concentrated on fewer than 32 groups at a time, e.g. client threads stalled in `connect` while the rest flood;
+  - (c) the whole process not running for longer than the bucket's 1.5 s of usable depth (192 tokens): VM steal or a host pause.
+- Under (c) the test measures the runner's availability, not the server. The pause emulation shows (c) can fail the test with no server defect. A 36.6/s average needs pauses longer than the 2.5 s emulated.
+- The earlier failing run (`ab28fa4e`) fits (b) or (c), not CPU saturation: its process used 31.0 s of CPU over the 20 s phase (about 1.5 of 4 CPUs; 46.6 s here), and its listener loop never took more than 2.1 ms a turn.
+
+### 9.3 Classification
+
+- **Production regression: no.** The code is identical to a passing run and to main.
+- **TCP resource exhaustion: not supported.** Up to 501,631 TIME_WAIT sockets, and kernel listen queues with no drop or overflow, still gave 128/s here. The failing job's own `TcpExt` and `TCP:` figures decide it for that runner.
+- **Flaky: not assumed.**
+- **Test-design defect, CI-environment limitation, or another cause: not yet decided.** The failing job's diagnostics decide.
+  - Under (b) or (c), it is a test-design weakness: the assertion depends on the runner and the in-process harness delivering demand. The fix would make the harness hold its demand and report the runner's availability, without lowering the threshold or changing the workload.
+  - Under (a) on that runner, it is a server issue under load, to be fixed in the listener.
+  - No change has been made: none can be justified without that evidence.
+
+### 9.4 What decides it
+
+**Read from the failing job (151044959269), and the passing one at `44d8a960`.** The test prints this line before it asserts, so it is in the failed job's log.
+
+The `B5 DIAG` line:
+- **Server counters over the phase:** challenges, budgetRefused, helloTimeouts, unanswered, late, frameErrors, refusedGroup, refusedPlaces, retry. Non-zero charges mean (a).
+- **Challenges received per second:** zeros with bursts of about 300 mean (c).
+- **Hellos per client thread (min..max)** and the **round-trip max:** a wide spread, or seconds-long round trips, mean (b).
+- **Host CPU over the phase:** steal, softirq.
+- **Kernel TcpExt** (ListenOverflows, ListenDrops, TCPTimeWaitOverflow, …), **TCP: tw**, and the **kernel settings**.
+
+The `B5 SUSTAINED` line: Hellos offered, process CPU and the listener loop maximum.
+
+### 9.5 Unredacted failure output in the job log (item 8)
+
+Reviewed on this round's runs, the kept evidence of a cancelled run, and the 2026-12-09 evidence.
+
+**What reaches the job log unredacted:**
+- **`e2e_public_genesis.py`'s last 3,000 characters of each node log** (pre-existing). These hold: heights, block hashes, template ids, the admission and status JSON (peer addresses), and the one log line that prints an address (`discovery.rs:270`, a self-connection).
+- **The PASS line's `host`:** the address the founders peer over. On hosted runners it is the runner's private address (`192.0.2.2` in the local run; an Azure private address in CI).
+- **The Observer `B5 DIAG`:** names, ids and CPU times of the runner's busiest processes, `/proc/stat` totals, and kernel TCP settings and counters.
+
+**Not present:**
+- No keys: key files are written once, never printed, and pocol has no RPC bearer, cookie or token to log.
+- No wallet secrets or credentials.
+
+**Assessment.** No sensitive secret is exposed. What is exposed is ephemeral infrastructure information of a throwaway runner.
+
+**One case is not.** A self-hosted runner with `POCOL_E2E_HOST` set to a public address would publish that address. If the owner wants the job log held to the artifact's standard, the node-log tails could be passed through `e2e_evidence.redact`. That is an owner decision; it was not changed here.
+
+### 9.6 Item 10
+
+The frozen-tips proposal is explained separately, on its own branch: `claude/frozen-tips-proposal`, `development/reports/FROZEN-TIPS-PROPOSAL-2026-12-13.md` (commit `e29c2b42`).
+- Its commit changes one test file, `e2e_devnet.py`.
+- Fork choice, consensus, binaries and Mainnet compatibility are untouched.
+- It removes the frozen state's one-block tolerance and adds the tie check, convergence to a fixed height after mining resumes, and the work re-check.
+- It is not implemented in PR #139, as instructed.
