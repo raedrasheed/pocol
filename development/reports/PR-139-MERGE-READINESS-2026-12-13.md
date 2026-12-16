@@ -235,7 +235,7 @@ What remains, tracked here and in the investigation report §5:
 
 1. **Equal-work tips can stay split while no block is mined (§6).** Not addressed by this PR. The `e2e_devnet.py` frozen-tips assertion can still fail on it, as on PR #138; the proposal awaits a decision.
 2. **A cascade holds the event loop for one stretch.**
-   - Measured with the final code (§4): at most 246 ms for a 25-block branch on a 4-CPU host. A wallet command, and the shares the miner finds meanwhile, wait that long.
+   - Measured with the final code (§4): the loop was held at most 244 ms for a 25-block branch on a 4-CPU host. A wallet command waited at most 246 ms (the hold plus up to one loop turn), and shares the miner found meanwhile were forwarded up to 236 ms late.
    - A 64-parent cascade, the pool's bound, was not measured. Its stretch grows with the branch's length (one validation per block).
    - It is bounded by the pool's bounds and was already possible at base for a heavier branch, which the original code also validated to its end.
    - The stack it needs (about 210 KiB at 65 levels) is far within the 16 MiB node thread.
@@ -252,6 +252,8 @@ What remains, tracked here and in the investigation report §5:
 8. **Unredacted job-log output (§9.5).** It exposes no keys, tokens or credentials, only infrastructure facts: the runner's private address and kernel settings. A self-hosted runner with a public `POCOL_E2E_HOST` would expose that address.
 
 ## 8. Merge readiness
+
+> **Superseded by §16**, the final assessment at head `83f252e2`.
 
 **Not ready yet: one workflow is red at `775ae711` (§13), fixed in `d82a49a7`; it needs a green CI round.**
 
@@ -598,3 +600,185 @@ The exemption now lives in `prototypes/pocold/scripts/untracked_loopback.sh`, so
 - convergence → 6 and 7.
 
 **Unchanged.** The divergence-depth measurement (`FROZEN SPLIT`, `frozenSplit`) and the explicitly open equal-work convergence risk.
+
+## 16. Final merge-readiness assessment (head `83f252e27ca80439b002af1e382fa80cf24fd79f`)
+
+### 16.1 Verified CI at this head (owner, 2026-12-13)
+
+- **13 of 14 workflows passed, none failed.** Among them:
+  - Public Testnet Compatibility and Operations (the `d82a49a7` port fix);
+  - Mainnet E2E;
+  - Native Release Packages;
+  - the Linux, Windows and Android consensus identity comparison;
+  - Android Presence Emulator;
+  - Sites E2E.
+- **Windows Audit Repair verification was still running.** Its result is a merge condition (§16.6).
+
+### 16.2 What the PR changes
+
+**Base `adc74c60` → head `83f252e2`: 11 commits, 38 files.**
+
+**Production code: one file.** `prototypes/pocold/src/node.rs`, +38/−2: the orphan-release state pin (B3). It is a node-local module (`=pocold::node` in `consensus-boundary.txt`). Unchanged:
+- validity, fork choice and the wire;
+- genesis and network identity;
+- execution, balances, rewards, keys and wallets;
+- the consensus lock and `wire-golden.json` (`consensus_guard`: 21 of 21).
+
+CI's three-platform consensus identity comparison passed at this head.
+
+**Test, script, workflow and report changes (no production effect).**
+- **Tests:**
+  - `orphan_release.rs` (new);
+  - `observer.rs` (diagnostics, bounded flood connects, demand precondition);
+  - `e2e_public_genesis.py` (fixed-kSafe and tip agreement);
+  - `e2e_devnet.py` (failure- and interrupt-time evidence only: a status snapshot kept on any failure, `except BaseException`, and logs kept first on an interrupt; no assertion changed, and the frozen-tips assertion is unchanged);
+  - `cascade_wallet_mining.rs` (new, ignored measurement);
+  - `ports.rs` and `support/ports.rs` (new), with the port-reservation conversions in 11 suites: `consensus`, `net`, `discovery`, `relay`, `cli`, `fn1_caps`, `fn4_profiles`, `observer` (`free_port`), `presence_client`, `v3_reward_gateway` and `orphan_release`;
+  - `explorer_smoke.mjs`, plus `membership_read.mjs` and its test (new).
+- **Scripts (all new; none runs in production):**
+  - `e2e_evidence.py` and `untracked_loopback.sh`, used in CI;
+  - `split_resume.py`, a manual B4 investigation tool that no workflow runs.
+- **Workflows.** No test or assertion was removed. Steps were added, and existing commands changed in three files:
+  - `five-device-build.yml`:
+    - `--test observer` left the combined command and now runs as two invocations: the rest, then the sustained-load test alone, single-threaded;
+    - that load test runs with the runner's loopback **exempted from connection tracking** (NOTRACK via `untracked_loopback.sh`, §14). This relaxes the runner's environment for that one test; thresholds and workload are unchanged;
+    - the check that every non-ignored Observer test ran is Linux-only (the matrix also has Windows).
+  - `public-mainnet-e2e.yml`: both network e2e runs now `exec` the test (§3.1 F2); the self-tests and the orphan-release step were added.
+  - `public-testnet-operations.yml`: `--test ports` appended to the existing command.
+  - `websites.yml`: one step added.
+- **Reports:** this report, the investigation report and its sanitized evidence.
+
+### 16.3 Findings handled separately (none blocks merging PR #139)
+
+**F-A. `presence_client` timing failure: a test-harness reliability issue, not a production safety defect.**
+
+What happens:
+- Under heavy local load, `a_newer_configuration_and_its_notices_are_adopted_over_a_check_in` sometimes counts one configuration fetch more than it expects: 4 against 3, "one fetch per advertised sequence" (§13.3).
+- It also failed with the unchanged test, so it predates PR #139. It has not been seen in CI.
+
+The client behaviour behind it is specified, and safe:
+- A fetch that ends in a transport failure (deadline, reset) does not consume the (observer, sequence) opportunity; only a judged configuration or a clean close does (`src/node/presence/checkin.rs`, `fetch`, "mandatory item 2", B3). A later check-in fetches again.
+
+Why this is not a production safety defect:
+- **Bounded.**
+  - Each check-in attempt fetches at most once.
+  - A transport failure on an (observer, sequence) is retried at that observer's next regular round. Rounds are at least 225 s apart: a configuration accepts `intervalSec` only in 300..3600 and jitter of at most a quarter of it (`config.rs`, `check_policy`; `checkin.rs`, `interval`).
+  - Other paths are bounded separately:
+    - after a failure, a check-in at the next observer 30–90 s later;
+    - after a busy answer (Result 1), at most two fetch-only retries per observer per round, 5–300 s apart;
+    - bootstrap and expired rounds back off from 30 s, doubling.
+  - The Observer bounds fetches as well (`CONFIG_SERVING_MAX`, `CONFIG_PER_GROUP`).
+- **Verified.** Every fetched document is verified before adoption. A refused document bans that observer's fetches for 24 h (`FETCH_BAN_SECS`), except an old sequence, a local refusal or an unanswered submit, which set no ban.
+- **Worst case:** a repeated download, never a wrong adoption.
+
+Why the test is sensitive:
+- It checks in every 400 ms with a 5 s fetch timeout.
+- It asserts exactly one fetch in a 2 s window, which assumes the first fetch never fails in transit. Under CPU load that assumption fails.
+- The exact transport event in the failing runs (timeout, or a reset where a clean close was expected) is **not yet pinned down**.
+
+Next step, separately: instrument the fake observer and the client's close path, then make the assertion express the specified rule (one *consumed* opportunity per advertised sequence) without weakening it.
+
+**F-B. Test nodes are never stopped: a test-lifecycle and resource-cleanup task.**
+
+What happens:
+- Four suites start nodes with `std::thread::spawn(move||….run())` and never stop them (15 sites: `consensus.rs` 11, `net.rs` 2, `relay.rs` 1, `fn1_caps.rs` 1). `run()` stops only at `stop_at` or when its channel closes. Other suites already stop theirs with `run_controlled` and a stop flag (`discovery.rs`, `orphan_release.rs`, `v3_reward_gateway.rs`, `outbound_threads.rs`, one `relay.rs` site).
+- A serial consensus run (as CI runs it) grew to about 280 threads and up to 113 sockets, about 30 of them established TCP connections from finished tests (§13.1). Those nodes keep dialling their old peers.
+
+Consequences:
+- Growing resource use per test process.
+- Ephemeral-port churn. This was the source of the port collision, and `d82a49a7` makes it harmless to reserved ports.
+- With the old probe-and-release ports, a latent risk of a later test reusing a port a leftover node still dials. Reservations are now never reused within a process, so this is closed.
+
+Separate task: give each test node a stop handle (`run_controlled` with a stop flag, joined at the end), or stop them through a test-scoped guard, and assert the thread count returns to its baseline.
+
+**F-C. Production Observer firewall hardening: a mandatory security task before production activation.**
+
+Why it is needed:
+- A connection-tracking firewall in front of an Observer fills at about 2,200 new connections a second (262,144 entries held 120 s each), and then drops every check-in SYN (§10).
+- The CI exemption (`untracked_loopback.sh`) is test infrastructure only and must never be applied to servers.
+
+Why it doesn't block this PR:
+- The Observer is off by default.
+- It is refused on Mainnet before gate G5, and refused by every build without compiled presence anchors.
+
+Before it is activated anywhere, a reviewed firewall design is required. It must cover:
+- connection tracking for the check-in port (exempted, or sized and timed);
+- SYN-flood protection (SYN cookies, backlog);
+- per-source rate limits in front of the Observer's own budgets;
+- monitoring of drops.
+
+**F-D. The frozen-tips proposal stays separate.**
+- **Where it is:** `claude/frozen-tips-convergence` at `7a67c779`, on main, holding no PR #139 commit. It merges cleanly onto `83f252e2`.
+- **Its self-test:** PASS, 10 checks, **7 negative controls**, each mutation-checked.
+- **Diagnostics:** the divergence-depth measurement is kept (`FROZEN SPLIT`, `frozenSplit`).
+- **Open risk:** the equal-work convergence risk stays explicitly open.
+- **Its effect on this PR:** until a decision, PR #139's Mainnet E2E can fail on the unchanged frozen-tips assertion whenever a run freezes a legitimate equal-work split deeper than one block (it passed at this head).
+
+**F-E. Equal-work convergence (§6).** Not resolved by this PR. Resolving it would be a consensus-level design question, outside this PR.
+
+### 16.4 The residual port-allocation race (`tests/support/ports.rs`)
+
+**No absolute reservation is claimed.** `reserve()` probes a port with a bind and then releases it. The server binds it later, so between the two any process that binds that exact port explicitly can still take it.
+
+**What the fix does remove:**
+- **Outbound connections.** No outbound connection can take a reserved port: the kernel draws source ports only from the ephemeral range, and the window lies below it. This was the observed cause.
+- **Port-0 binds.** A port-0 bind elsewhere is drawn from the ephemeral range, so it cannot collide either.
+- **Other reservations in the same process.** No two reservations in one process collide: an atomic index, one pass over the window, never reused. That also keeps a leftover node from dialling into a later test's port.
+
+**What remains, with its likelihood:**
+1. **Independent test processes reserving the same window at the same time.** Examples: two suites run in parallel on one host, or a developer running two `cargo test` invocations at once.
+   - Each process starts at a pid-derived offset, so a collision needs both to reach the same port inside the same short window.
+   - cargo runs test binaries one after another, and CI jobs run on separate VMs.
+   - The likelihood is low, and the cost is a clear bind error, not a wrong result.
+2. **External processes** that bind a port in the window after the probe. Ports already held are skipped at reservation; one taken later shows as a bind error.
+3. **Child processes.** In `cli.rs` and `fn4_profiles.rs`, the port is bound by a spawned `pocold`, so the window spans process start-up. Only explicit binders can take it (see 1 and 2).
+4. **Platform ranges.**
+   - Linux reads `ip_local_port_range` and uses the 8,192 ports below it. If that range starts below 18,192, `reserve()` panics with the reason instead of reserving inside it.
+   - Elsewhere the window assumes the common floor of 32,768: [24,576, 32,768).
+     - macOS (49,152–65,535) and Windows (default dynamic range 49,152–65,535) start higher, so the window is below them.
+     - A Windows "excluded port range" (Hyper-V/WSL) inside the window is skipped by the bind probe.
+     - A host whose ephemeral range was lowered below 32,768 on a non-Linux system would leave the window inside it, and only the probe would protect it.
+5. **A fully race-free design** would hand the server an already-bound listener, or let it bind port 0 and report the bound port. Both need a production API change, which this PR deliberately does not make.
+
+### 16.5 Remaining risks
+
+The list in §7 still applies, with §16.3 and §16.4 superseding its Observer, port and CI-evidence items. In short:
+1. Equal-work convergence is open (§6, F-E).
+2. The frozen-tips assertion can fail on legitimate splits until the proposal is decided (F-D).
+3. An orphan cascade holds the event loop for its duration: up to 244 ms measured for 25 blocks, with a wallet command waiting up to 246 ms (§4). 64 parents was not measured.
+4. The pin's documented residual effect: a free junk child can make a relayed valid lighter block displace one unprotected side state.
+5. The residual port race between independent processes (§16.4).
+6. The `presence_client` timing sensitivity and the never-stopped test nodes (F-A, F-B).
+7. The production Observer firewall design, before activation (F-C).
+8. Job-log tails are not redacted. This is pre-existing, and they contain no secrets (§9.5).
+
+### 16.6 Merge decision
+
+**Fact-check of this section.** Two independent fact-checkers verified 53 claims of §16 against the code and git history.
+- Nine were inaccurate and are corrected above:
+  - the presence retry cadence (there is no "60 s" bound; rounds are at least 225 s apart) and the ban rule;
+  - the count of never-stopped test nodes;
+  - the `e2e_devnet.py` change;
+  - `observer.rs` among the port conversions;
+  - `split_resume.py` not being a CI script;
+  - the workflow changes, including the NOTRACK relaxation and the Linux-only count check;
+  - the 244 ms loop hold against the 246 ms wallet wait;
+  - §7 being a list.
+- Three cannot be checked here:
+  - the owner-reported CI results;
+  - PR #138's earlier Mainnet E2E failure on the frozen-tips assertion (also owner-reported);
+  - the section 4c expectation, now worded as an expectation.
+
+**Blocking:**
+- Windows Audit Repair verification must finish green on `83f252e2`. It was the one workflow still running.
+- The owner's explicit acceptance that PR #139 does **not** resolve network partitioning or equal-work convergence (§6).
+
+**Not blocking, handled separately:** F-A, F-B, F-C (mandatory before production Observer activation, not before this merge), F-D, F-E, and the residual race in §16.4. None is a defect introduced by this PR, and none affects consensus or production behaviour of the merged code.
+
+**If both conditions hold, PR #139 at `83f252e2` is ready to merge.** No further implementation is planned in it.
+
+**Recommended merge order:**
+1. **PR #139** (`83f252e2`).
+2. **The frozen-tips draft PR** (`claude/frozen-tips-convergence`, `7a67c779`), if the owner adopts it. It merges cleanly onto PR #139. With PR #139's node in main, `e2e_devnet.py` section 4c is expected no longer to meet the orphan-release defect. That is not verified on a merged tree.
+3. **PR #138**, unchanged here. Its earlier Mainnet E2E failure was the frozen-tips assertion, so it benefits from 1 and 2; refresh it from main before its own final CI.
+4. **The separate tasks.** F-B and F-A at any time, as test-only changes. F-C before any production Observer activation. C3 only after the owner's review, as instructed.
