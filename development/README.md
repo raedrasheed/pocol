@@ -23,6 +23,23 @@ The current status is in [STATUS-EN.md](STATUS-EN.md).
 The deployment side is in `deploy/`: the launch runbook in [deploy/mainnet/README.md](../deploy/mainnet/README.md)
 and the native clients and the genesis ceremony in [deploy/standalone/README.md](../deploy/standalone/README.md).
 
+## Mainnet development roadmap
+
+The owner requested this record on 2026-12-17. The plans distinguish the intended outcomes from
+open technical decisions. The sequence below describes dependencies. It sets no release dates.
+
+| Stage | Scope | Next decision |
+|---|---|---|
+| [4 · Global miner geolocation](decisions/STAGE4-REVISION5-AND-IMPLEMENTATION-PLAN.md) | Consent, observers and country-level statistics | Follow the existing implementation plan and production gates. |
+| [5 · DNS and decentralized peer discovery](decisions/STAGE5-DNS-AND-DECENTRALIZED-PEER-DISCOVERY.md) | Find independent peers while preserving the network invitation and existing homes | Review the DNS-1 baseline and failure tests before selecting a discovery policy. |
+| [6 · Post-quantum security](decisions/STAGE6-POST-QUANTUM-SECURITY.md) | Preserve account ownership and history through a coordinated signature transition | Review the PQR-1 inventory and PQR-2 threat model before selecting algorithms or migration rules. |
+
+Planning for Stages 5 and 6 can proceed alongside Stage 4. Keep partition recovery under
+[the separate P0 proposal](https://github.com/raedrasheed/pocol/blob/160de57a9ad2cd342ba8f30ffbf77afdc967ff15/development/decisions/POCOL-P0-NETWORK-PARTITION-RESILIENCE.md).
+Discovery supplies peer addresses. Consensus determines which history a node accepts.
+The Stage 5 and 6 documents authorize documentation only. Implementation, production changes
+and any new consensus rules require separate decisions under the workflow below.
+
 ## Workflow
 
 1. Start from current `main` on a separate branch. Preserve the thesis, the specifications and their evidence.
