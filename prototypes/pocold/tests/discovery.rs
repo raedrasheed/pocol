@@ -1,6 +1,7 @@
 //! Peer discovery between real sockets (VA-SPEC §1a): a node over loopback with raw peers. Loopback addresses are
 //! learned only in local mode (`Discovery::allow_local`); in public mode the same exchange stores nothing.
 #[path="support/members.rs"] mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 use std::io::{Read,Write};
 use std::net::{SocketAddr,TcpListener,TcpStream};
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
@@ -57,7 +58,7 @@ impl Running{
     fn start(tag:&str,allow_local:bool,peers:impl FnOnce(SocketAddr)->Vec<SocketAddr>)->Self{
         let dir=std::env::temp_dir().join(format!("pocold-disc-{tag}-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);
         // The node's ports stay held until it binds them (tests/relay.rs).
-        let held=[TcpListener::bind("127.0.0.1:0").unwrap(),TcpListener::bind("127.0.0.1:0").unwrap()];let [p2p,rpc]=held.each_ref().map(|l|l.local_addr().unwrap());
+        let held=[ports::listener(),ports::listener()];let [p2p,rpc]=held.each_ref().map(|l|l.local_addr().unwrap());
         // PR2a's behaviour alone: no automatic outbound (PR2b's tests set their own).
         let limits=Limits{discovery:Discovery{allow_local,rng_seed:Some(7),outbound:Outbound::Count(0),..Default::default()},..Default::default()};
         let cfg=Config{dir,name:tag.into(),miner:None,listen:Some(p2p),peers:peers(p2p),rpc:Some(rpc),stop_at:None,log:false,limits};
@@ -169,7 +170,7 @@ fn ask_and_answer(n:&Running,r:&TcpListener)->(serde_json::Value,Vec<SocketAddr>
     let config=|listen:Option<SocketAddr>,peers:Vec<SocketAddr>,rpc:Option<SocketAddr>|Config{dir:dir.clone(),name:"book".into(),miner:None,listen,peers,rpc,stop_at:None,log:false,limits:limits()};
     let r=TcpListener::bind("127.0.0.1:0").unwrap();let ra=r.local_addr().unwrap();
     // The node's ports stay held until it binds them (tests/relay.rs).
-    let hold=||{let held=[TcpListener::bind("127.0.0.1:0").unwrap(),TcpListener::bind("127.0.0.1:0").unwrap()];let a=held.each_ref().map(|l|l.local_addr().unwrap());(held,a)};
+    let hold=||{let held=[ports::listener(),ports::listener()];let a=held.each_ref().map(|l|l.local_addr().unwrap());(held,a)};
     let (held,[p2p,rpc])=hold();
     let first=spec();let (chain_id,genesis,identity)=(first.chain_id(),first.genesis_hash(),support::hello_identity(&first));
     let hello=|listen_port:u16|frame(&Msg::Hello{chain_id,genesis,head:genesis,height:0,work:[0;32],node:"raw".into(),protocol:pocold::identity::PROTOCOL_VERSION,
@@ -239,7 +240,7 @@ impl Running{
     fn live(dir:&std::path::Path,l:Live)->Self{Self::live_with(dir,l,Default::default(),short())}
     /// `live` with these network limits and discovery timings.
     fn live_with(dir:&std::path::Path,l:Live,net:pocold::net::Limits,times:DiscoveryTimes)->Self{
-        let held=[TcpListener::bind("127.0.0.1:0").unwrap(),TcpListener::bind("127.0.0.1:0").unwrap()];let [p2p,rpc]=held.each_ref().map(|x|x.local_addr().unwrap());
+        let held=[ports::listener(),ports::listener()];let [p2p,rpc]=held.each_ref().map(|x|x.local_addr().unwrap());
         let d=Discovery{allow_local:true,rng_seed:Some(7),outbound:l.outbound,seeds:l.seeds,bootstrap:l.bootstrap,times,..Default::default()};
         let cfg=Config{dir:dir.into(),name:l.name.into(),miner:l.miner.map(|m|devnet::miner_identity(m).key),listen:l.listen.then_some(p2p),peers:l.peers,rpc:Some(rpc),stop_at:None,log:false,
             limits:Limits{discovery:d,net,..Default::default()}};
@@ -290,7 +291,7 @@ fn agree(nodes:&[&Running],h:u64)->bool{let heads:Vec<(u64,String)>=nodes.iter()
 /// address A, learns B from A's answer and fills both slots; the dead seed is held.
 #[test] fn a_new_node_bootstraps_from_its_bootstrap_list_with_the_seeds_down(){
     let root=live_root("boot");
-    let dead={let l=TcpListener::bind("127.0.0.1:0").unwrap();l.local_addr().unwrap()};
+    let dead=ports::reserve_addr();
     let a=Running::live(&root.join("a"),Live{name:"a",listen:true,miner:None,peers:vec![],seeds:vec![],bootstrap:vec![],outbound:Outbound::Count(0)});
     let b=Running::live(&root.join("b"),Live{name:"b",listen:true,miner:None,peers:vec![a.p2p],seeds:vec![],bootstrap:vec![],outbound:Outbound::Count(0)});
     assert!(wait_until(30_000,||a.counter("selfAds")>=1),"A holds B's self-advertisement");

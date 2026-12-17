@@ -37,6 +37,7 @@
 // directory); the Overview's head moves without a reload (automatic refresh); with the gateway stopped the page says
 // "Data delayed" and returns to "Connected" when it is back; no page shows the test-fixture banner.
 import { spawn, spawnSync } from 'node:child_process';
+import { readMembership, CHAIN_CHANGED } from './membership_read.mjs';
 import { mkdtempSync, mkdirSync, cpSync, readFileSync, writeFileSync, rmSync, existsSync, statSync, createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
@@ -58,7 +59,12 @@ const results = []; let failed = 0;
 const ok = (name, cond, detail = '') => { results.push({ name, pass: !!cond, detail: String(detail).slice(0, 300) }); console.log((cond ? 'PASS ' : 'FAIL ') + name + (detail !== '' ? ' — ' + String(detail).slice(0, 300) : '')); if (!cond) failed++; };
 const wait = async (pred, ms, what) => { const t = Date.now(); let last; while (Date.now() - t < ms) { try { if ((last = await pred())) return last; } catch (e) { last = e; } await sleep(300); } throw new Error('timeout: ' + what + (last instanceof Error ? ' (' + last.message + ')' : '')); };
 const portFree = (p) => new Promise((res) => { const s = connect(p, '127.0.0.1'); s.on('connect', () => { s.destroy(); res(false); }); s.on('error', () => res(true)); });
-const rpc = async (port, method, params = [], path = '/') => { const r = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }); const v = await r.json(); if (v.error) throw new Error(JSON.stringify(v.error)); return v.result; };
+const rpcAnswer = async (port, method, params = [], path = '/') => (await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json();
+const rpc = async (port, method, params = [], path = '/') => { const v = await rpcAnswer(port, method, params, path); if (v.error) throw new Error(JSON.stringify(v.error)); return v.result; };
+// A membership read (pocol_getMembers, pocol_getMember) the gateway refused because the devnet's head moved while it
+// read (-32022) is asked again, a bounded number of times; each answer is one whole snapshot (membership_read.mjs).
+// pocol_getMember costs 20 of the client's 40 read tokens (10 a second), so its retries pause long enough to refill.
+const membership = (port, method, params, path, pause = method === 'pocol_getMember' ? 2500 : 600) => readMembership(() => rpcAnswer(port, method, params, path), { attempts: 4, pause, onRetry: (i, e) => console.log(`RETRY ${method}: ${e.message} (attempt ${i + 1} of 4)`) });
 const sign = (args) => { const r = spawnSync(join(BIN, 'pocol-sign'), args, { encoding: 'utf8' }); if (r.status) throw new Error(r.stderr); return r.stdout.trim(); };
 const devnet = (args) => { const r = spawnSync('python3', [join(POCOLD, 'scripts', 'devnet.py'), ...args], { encoding: 'utf8', env: { ...process.env, POCOLD: join(BIN, 'pocold') } }); if (r.status) throw new Error(r.stderr); return r.stdout; };
 const base = process.env.RUNNER_TEMP || tmpdir();
@@ -154,9 +160,9 @@ async function main() {
     const REGISTRY = '0x0000000000000000000000000000000000c0c001';
     const addressOf = (label) => sign(['--chain-id', String(info.chainId), '--account', label, '--address']).toLowerCase();
     const [newcomer, replacer] = ['e', 'f'].map(addressOf);
-    const victim = (await rpc(EXPLORER_GW, 'pocol_getMembers', [0, 256], '/rpc')).members[0].id.toLowerCase();
+    const victim = (await membership(EXPLORER_GW, 'pocol_getMembers', [0, 256], '/rpc')).members[0].id.toLowerCase();
     const word = (a) => '0'.repeat(24) + a.slice(2);
-    const before = await rpc(EXPLORER_GW, 'pocol_getMember', [newcomer], '/rpc');
+    const before = await membership(EXPLORER_GW, 'pocol_getMember', [newcomer], '/rpc');
     const bReg = BigInt(before.bondTargetWei), bond = bReg / 4n;
     const send = (label, data, value, gas) => rpc(8540, 'eth_sendRawTransaction', [sign(['--chain-id', String(info.chainId), '--account', label, '--to', REGISTRY, '--value', String(value), '--gas', String(gas), '--data', data])]);
     const registered = await send('e', '0x4420e486' + word(newcomer), bond, 400000);
@@ -181,11 +187,16 @@ async function main() {
     // the batch costs 22 tokens and the members page 5.
     await sleep(4500);
     {
-      const r = await fetch(`http://127.0.0.1:${FRONT}/api/rpc.php`, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify([1, 2, 3].map((id, i) => ({ jsonrpc: '2.0', id, method: ['pocol_status', 'pocol_getParams', 'pocol_getMemberCounts'][i], params: [] }))) });
-      const batch = r.status === 200 ? await r.json() : [];
+      // The batch is sent again (bounded, as a membership read) when its pocol_getMemberCounts answer is -32022.
+      const { r, batch } = await readMembership(async () => {
+        const r = await fetch(`http://127.0.0.1:${FRONT}/api/rpc.php`, { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify([1, 2, 3].map((id, i) => ({ jsonrpc: '2.0', id, method: ['pocol_status', 'pocol_getParams', 'pocol_getMemberCounts'][i], params: [] }))) });
+        const batch = r.status === 200 ? await r.json() : [];
+        const third = Array.isArray(batch) ? batch.find((a) => a.id === 3) : undefined;
+        return third?.error?.code === CHAIN_CHANGED ? third : { result: { r, batch } };
+      }, { attempts: 4, pause: 2500, onRetry: (i, e) => console.log(`RETRY the summary batch: ${e.message} (attempt ${i + 1} of 4)`) });
       const counts = batch.find((a) => a.id === 3)?.result;
-      const page = await rpc(EXPLORER_GW, 'pocol_getMembers', [0, 256], '/rpc');
+      const page = await membership(EXPLORER_GW, 'pocol_getMembers', [0, 256], '/rpc');
       const live = page.members.filter((m) => !m.tomb), eligible = live.filter((m) => m.bondState === 1 || m.bondState === 4).length;
       const states = {}; for (const m of page.members) states[m.bondStateLabel] = (states[m.bondStateLabel] || 0) + 1;
       ok('the summary batch with pocol_getMemberCounts passes /api/rpc.php, and its counts are the members page\'s (no registration is pending here)',

@@ -10,6 +10,7 @@
 #![cfg(unix)]
 #[path = "support/members.rs"]
 mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 
 use pocol_lp4_execution::devnet::{self, DevnetConfig};
 use pocol_lp4_execution::txsign::{Key, Tx};
@@ -810,7 +811,7 @@ fn a_miner_bootstraps_adopts_over_a_check_in_and_checks_in_with_a_b5_observer() 
     let mut w = world("e2e", |d| d.config(11), None, |t| t.interval = Some(Duration::from_secs(2)));
     // The observer node: the same branch, configuration 12 adopted, a GeoIP database, listening.
     let odir = w.dirs.0.join("observer");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::reserve();
     let public: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let month = {
         let m = pocold::node::geoip::utc_month_index(now());

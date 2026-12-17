@@ -9,6 +9,7 @@
 //! template until max(start + Δrel, L(0) + dFbWait) (single-host Δrel = 5 s, Φ = 0). B delivers frames to
 //! one peer in order, so "the next gossip y receives is X" also shows that nothing sent before X reached y.
 #[path="support/members.rs"] mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 use std::collections::HashMap;
 use std::io::{Read,Write};
 use std::net::{TcpListener,TcpStream};
@@ -40,7 +41,7 @@ fn fixture_full(tag:&str,chain_id:u64,local:admission::NodeLocal,tune:impl FnOnc
     let spec_local=Spec::new(admission::admit(&d.request(&local,Some(&timing))).unwrap_or_else(|e|panic!("{e}")));
     let mut keys=HashMap::new();for m in &d.miners{keys.insert(m.id,Key::from_secret(&m.key.secret()).unwrap());}
     // The ports stay held by listeners until B binds them, so no other socket can take them in between.
-    let held=[TcpListener::bind("127.0.0.1:0").unwrap(),TcpListener::bind("127.0.0.1:0").unwrap()];
+    let held=[ports::listener(),ports::listener()];
     let [p2p,rpc]=held.each_ref().map(|l|l.local_addr().unwrap().port());let (chain_id,genesis)=(spec_b.chain_id(),spec_b.genesis_hash());
     let dir=std::env::temp_dir().join(format!("pocold-relay-{tag}-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);
     let cfg=Config{dir,name:"b".into(),miner:None,listen:Some(format!("127.0.0.1:{p2p}").parse().unwrap()),peers:vec![],
@@ -309,7 +310,7 @@ fn wait_for(ms:u64,mut f:impl FnMut()->bool)->bool{let t=Instant::now();while t.
     let local=pocold::single_host_local();
     let (first,timing)=d.admit(&local).unwrap_or_else(|e|panic!("{e}"));let mut first=Some(first);
     // Each node's ports stay held by listeners until that node binds them (as in `fixture`).
-    let mut held:Vec<Option<[TcpListener;2]>>=(0..3).map(|_|Some([TcpListener::bind("127.0.0.1:0").unwrap(),TcpListener::bind("127.0.0.1:0").unwrap()])).collect();
+    let mut held:Vec<Option<[TcpListener;2]>>=(0..3).map(|_|Some([ports::listener(),ports::listener()])).collect();
     let ports:Vec<(u16,u16)>=held.iter().flatten().map(|h|(h[0].local_addr().unwrap().port(),h[1].local_addr().unwrap().port())).collect();
     // Dropped after the nodes (declared before them), also when an assertion fails.
     struct Root(std::path::PathBuf);impl Drop for Root{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}

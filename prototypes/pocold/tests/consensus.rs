@@ -2,6 +2,7 @@
 //! choice (heavier / tied / signed-first), per-item H-pre/H-full rejections,
 //! envelope-vs-block rejection, evidence, finality.
 #[path="support/members.rs"] mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 use std::collections::HashMap;
 use pocold::{chain::{Chain,Reject,Spec},types::*,hashes,rlp};
 use pocol_lp4_execution::{apply,devnet::{self,DevnetConfig},txsign::{Key,Tx}};
@@ -1443,7 +1444,7 @@ fn frames_from(n:&mut pocold::node::Node,s:&mut std::net::TcpStream,buf:&mut Vec
 /// the previous pool, relayed when it was first admitted, is not sent again.
 #[test] fn transactions_returned_from_an_abandoned_block_are_offered_to_the_peers(){
     use pocold::{net::Msg,node::{Config,Node}};use std::io::Write;
-    let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port=ports::reserve();
     let dir=std::env::temp_dir().join(format!("pocold-poolgas-offer-{}",std::process::id()));let _=std::fs::remove_dir_all(&dir);
     let spec=admitted(&cfg(&["a","b","c"]));let (chain_id,genesis,identity)=(spec.chain_id(),spec.genesis_hash(),support::hello_identity(&spec));
     let mut n=Node::open(Config{dir:dir.clone(),name:"offer".into(),miner:None,listen:Some(format!("127.0.0.1:{port}").parse().unwrap()),peers:vec![],rpc:None,stop_at:None,log:false,limits:Default::default()},spec).unwrap();
@@ -1993,7 +1994,7 @@ fn a13_boot_refuses(c:&DevnetConfig){
 #[test] fn range_sync_reaches_the_peer_head_through_truncated_responses(){
     use pocold::node::{Config,Limits,Node};
     use std::io::{Read,Write};
-    let port=||std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port=||ports::reserve();
     let c=cfg(&["a","b","c"]);let mut n=net();let mut blocks=vec![];
     for _ in 0..120{let h=n.chain.head;let b=fallback(&n,h,0);import(&mut n,&b);blocks.push(b);}
     // A small peer queue: every range response stops after about 16 KiB (half the queue).
@@ -2654,7 +2655,7 @@ fn e4_store_node_at_the_spec_depth_2048_and_2049_answers_as_a_whole_state_node()
     assert_eq!(views(&mut r,&txs),want,"after the crash");
     r.import(x.clone(),None).unwrap();txs.push(xt);let want=views(&mut b,&txs);assert_eq!(views(&mut r,&txs),want,"the block imported after the crash");drop(r);
     // P2P: node C syncs the whole chain from A alone (GetFrom/GetRange serve offloaded canonical blocks).
-    let port=||std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port=||ports::reserve();
     let addr=|p:u16|->std::net::SocketAddr{format!("127.0.0.1:{p}").parse().unwrap()};
     let (pa,pc,rc)=(port(),port(),port());let dc=std::env::temp_dir().join(format!("pocold-s1-sync-{}",std::process::id()));let _=std::fs::remove_dir_all(&dc);
     let mut na=Node::open(Config{listen:Some(addr(pa)),..ca()},admitted(&cfg(&["a","b","c"]))).unwrap();
@@ -3324,7 +3325,7 @@ fn wait_for(secs:u64,f:&dyn Fn()->bool)->bool{let t=std::time::Instant::now();wh
 /// P's. A third node C syncs the same chain from A alone, so A serves its restored history.
 #[test] fn a_sync_session_refetches_an_evicted_branch_and_serves_it(){
     use pocold::node::{Config,Limits,Node};
-    let port=||std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port=||ports::reserve();
     let alice=devnet::account_key("alice");let c=cfg(&["a","b","c"]);
     let mut a=net();let g=a.chain.head;let ours=grow(&mut a,g,20,&|n,p|signed(n,p,Body::default(),0));
     let noise:Vec<Block>=ours.iter().skip(6).take(10).map(|x|fallback(&a,x.hash(),1)).collect();
@@ -3380,7 +3381,7 @@ fn wait_for(secs:u64,f:&dyn Fn()->bool)->bool{let t=std::time::Instant::now();wh
 /// which depends on how fast its writer drains, and once one round carried all 60 (syncRounds 1).
 #[test] fn a_long_catch_up_is_not_bounded_by_the_protected_branch_size(){
     use pocold::node::{Config,Limits,Node};
-    let port=||std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port=||ports::reserve();
     let len=pocold::node::SYNC_COUNT as usize+8;
     let c=cfg(&["a","b","c"]);let mut h=net();let g=h.chain.head;let blocks=grow(&mut h,g,len,&|n,p|fallback(n,p,0));
     let mut lim=Limits{r_keep:8,side_cap:8,..Default::default()};lim.net.queue_bytes_max=32*1024;
@@ -3419,7 +3420,7 @@ fn wait_for(secs:u64,f:&dyn Fn()->bool)->bool{let t=std::time::Instant::now();wh
 /// is adopted. Local test peers only.
 #[test] fn a_peer_with_a_false_status_cannot_hold_the_sync_session(){
     use pocold::{node::{Config,Limits,Node},net::Msg};use std::io::{Read,Write};
-    let port=||std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port=||ports::reserve();
     let c=cfg(&["a","b","c"]);let mut a=net();let g=a.chain.head;let ours=grow(&mut a,g,20,&|n,p|signed(n,p,Body::default(),0));
     let mut b=net();let theirs=heavier(&mut b,g,a.chain.head().total_work,2);
     let lim=Limits{r_keep:64,side_cap:16,..Default::default()};
@@ -3489,7 +3490,7 @@ fn journal_read_fault_child(){
 /// test fails for a node that takes the lighter branch, that never reorganizes, or that never syncs.
 fn d133_heal(winner_is_c:bool)->serde_json::Value{
     use pocold::node::{Config,Limits,Node};
-    let port=||std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port=||ports::listener();
     let addr=|p:u16|->std::net::SocketAddr{format!("127.0.0.1:{p}").parse().unwrap()};
     let c=cfg(&["a","b","c"]);let mut hw=net();let g=hw.chain.head;let prefix=branch(&mut hw,g,4,&[]);
     let fork=prefix.last().unwrap().hash();let mut hl=net();for x in &prefix{import(&mut hl,x);}
@@ -4950,7 +4951,7 @@ fn pr7_sync(a:&mut pocold::node::Node,j:&mut pocold::node::Node,s:&mut std::net:
 /// answered from that peer's height. Serving reads are bounded: GetBlock of an unknown hash reads no index row, a
 /// GetFrom of 32 unknown hashes one each (the wire's LOCATOR_MAX), and a GetRange below the window one range read.
 #[test] fn a_joiner_syncs_from_genesis_from_a_node_that_evicted_its_old_history(){
-    let blocks=pr7_chain(420);let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let blocks=pr7_chain(420);let port=ports::reserve();
     let (da,dr,dj)=(e44_dir("pr7-t5"),e44_dir("pr7-t5-ref"),e44_dir("pr7-t5-joiner"));
     let mut conf=pr7_conf(&da,pr7_limits(8,false,0,None))();conf.listen=Some(format!("127.0.0.1:{port}").parse().unwrap());
     let mut a=pocold::node::Node::open(conf,admitted(&cfg(&["a","b","c"]))).unwrap();a.start_network().unwrap();
@@ -4984,7 +4985,7 @@ fn pr7_sync(a:&mut pocold::node::Node,j:&mut pocold::node::Node,s:&mut std::net:
 /// it answers from the first shared one, below the fork point, not from genesis. FAIL-ON-ORIGINAL: 12 index lookups
 /// spent on the fork's hashes answered from height 1.
 #[test] fn a_peer_forked_below_the_window_syncs_from_its_fork_point(){
-    let blocks=pr7_chain(1000);let fp=600usize;let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let blocks=pr7_chain(1000);let fp=600usize;let port=ports::reserve();
     let (da,dj)=(e44_dir("pr7-fork-serve"),e44_dir("pr7-fork-peer"));
     let mut conf=pr7_conf(&da,pr7_limits(8,false,0,None))();conf.listen=Some(format!("127.0.0.1:{port}").parse().unwrap());
     let mut a=pocold::node::Node::open(conf,admitted(&cfg(&["a","b","c"]))).unwrap();a.start_network().unwrap();
@@ -5012,7 +5013,7 @@ fn pr7_sync(a:&mut pocold::node::Node,j:&mut pocold::node::Node,s:&mut std::net:
 #[cfg(feature="io-fault")]
 #[test] fn a_journal_read_failure_while_serving_does_not_mark_the_index_damaged(){
     use pocold::io_fault::{self,Op};
-    let blocks=pr7_chain(460);let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();let da=e44_dir("pr7-serve-io");
+    let blocks=pr7_chain(460);let port=ports::reserve();let da=e44_dir("pr7-serve-io");
     let mut conf=pr7_conf(&da,pr7_limits(8,false,0,None))();conf.listen=Some(format!("127.0.0.1:{port}").parse().unwrap());
     let mut a=pocold::node::Node::open(conf,admitted(&cfg(&["a","b","c"]))).unwrap();a.start_network().unwrap();
     for x in &blocks[..420]{a.import(x.clone(),None).unwrap();}let base=a.chain.canonical.base();assert!(base>30,"positive control: base {base}");
@@ -5037,7 +5038,7 @@ fn pr7_sync(a:&mut pocold::node::Node,j:&mut pocold::node::Node,s:&mut std::net:
 #[cfg(feature="io-fault")]
 #[test] fn serving_below_the_window_reads_a_row_only_after_the_block_before_it_was_offered(){
     use pocold::io_fault::{self,Op};
-    let blocks=pr7_chain(1000);let port=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();let da=e44_dir("pr7-serve-rows");
+    let blocks=pr7_chain(1000);let port=ports::reserve();let da=e44_dir("pr7-serve-rows");
     let mut conf=pr7_conf(&da,pr7_limits(8,false,0,None))();conf.listen=Some(format!("127.0.0.1:{port}").parse().unwrap());
     let mut a=pocold::node::Node::open(conf,admitted(&cfg(&["a","b","c"]))).unwrap();a.start_network().unwrap();
     for x in &blocks{a.import(x.clone(),None).unwrap();}assert!(a.chain.canonical.base()>514,"positive control: base {}",a.chain.canonical.base());
