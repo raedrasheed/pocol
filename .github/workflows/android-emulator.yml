@@ -78,6 +78,27 @@ jobs:
           unzip -l "$apk" | grep -q 'lib/x86_64/libpocold.so'
           ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/'
           test ! -e prototypes/pocol-android/app/src/main/res/raw/pocol_test_ca.pem
+      # Wallet UX before/after evidence (not a test): the pull request's base Java app, built with this run's x86_64 engine
+      # and test CA (one debug key signs both builds); the run step screenshots it first, then installs this commit's
+      # app for every test. A failure here only leaves the before screenshots out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Build the base commit's app for the before screenshots (evidence only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+          cp -r prototypes/pocol-android/app/src/emulatorTest baseline/prototypes/pocol-android/app/src/
+          gradle --no-daemon -p baseline/prototypes/pocol-android -Ppocol.emulatorTest assembleDebug
+          cp baseline/prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/baseline-app-debug.apk"
       # Every device wait is bounded inside the script (adb registration, boot, package manager, installs, each
       # instrumentation run, the engine tests); the step timeouts are a second bound. The emulator's own output is
       # streamed into the log while it starts, and a start that exits fails at once with that output.

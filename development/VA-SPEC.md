@@ -2305,3 +2305,74 @@ reports a presence client (`presence.available`), which no current build runs.
       LTE, screen-off, Doze, Battery Saver, Data Saver, batterystats and TrafficStats) remain required before G3;
       emulator and host figures are not device measurements.
     - The disclosure points recorded for D5 and the legal review stay open.
+
+## 9. Wallet amounts and the MAX transfer (Wallet UX; node-local, no consensus change)
+
+Owner authorization of 2026-12-08 (`development/decisions/OWNER-DECISIONS-2026-12-08-WALLET-UX.md`), a separate pull
+request after C2. Nothing here changes consensus, fee policy, transaction execution, stored balances, the engine's
+machine fields or any consensus-pinned file.
+
+1. **Amounts a person reads (UX-01).** The engine keeps sending canonical decimal strings (`coins`: ASCII digits, an
+   optional point and at most 18 digits, no separators); the apps keep them as they are for every command and only
+   display them grouped: the whole part in groups of three digits separated by commas, the fraction untouched
+   (`1,000,000.123456789012345678`, `0.000000000000000001`). Grouping is string work on the canonical form only (no
+   float, rounding, truncation or exponent; anything else such as "—" is shown as it is), in the Android
+   `WalletText.grouped` and the Windows `Wallet.Group`, at the balance, activity rows, mining card (bond, bond held, to
+   earn), review rows (amount, bond, top-up, bond held and target, maximum fee and total) and the MAX note. Engine texts
+   a person reads that name an amount (bond notes and limits, insufficient-balance messages) use the same grouping
+   (`wallet::grouped`); machine fields never do. Addresses, hashes and identifiers are never grouped. Narrow screens: the
+   Android balance stays on one auto-sized line; the Windows balance shrinks to fit (Viewbox, down only).
+2. **Typed or pasted amounts (UX-01).** The Send amount is accepted in exactly two forms and sent canonical: plain
+   digits (`1000.5`) or thousands grouped by commas only, a first group of 1 to 3 digits without a leading zero and then
+   groups of three (`1,000.5`), with at most 18 decimals. Anything else (`1,00`, `1.000,5`, `0,001`, spaces, apostrophes,
+   signs, exponents, a bare point, other digits) is refused in the dialog with the reason, never guessed or stripped.
+   Where the device (Android locale) or Windows culture writes decimals with a comma, "1,500" could mean 1.5, so there
+   no comma is accepted at all: plain digits with a point only, with that reason.
+   The Android field shows the numeric keyboard without its key filter, so a pasted value reaches this check unchanged.
+3. **`max_send` (UX-02, approved API).** `{"method":"max_send","to":"0x…"}` (no other field) answers
+   `{"type":"max_send","to","amount","amountWei","maximumFee","balance","basisHeight"}` (`to` added so an app can check
+   the answer is for its recipient) or an error. It applies the send screen's recipient rule (shared with `quote_send`:
+   a full 0x address, not zero, a precompile or a reserved system address, not an account with code) and the wallet's
+   own checks (connected, not behind) and fee rule (21,000 gas, maximum fee = next base fee × 2 + 1 gwei). The basis is
+   conservative: the smaller of the pending-state balance and the node's head-state balance less every pooled and parked
+   transaction of this account at gas limit × maximum fee + value (`Node::spendable`, the pool's overdraft rule), so
+   pending outgoing transfers are reserved at their worst case and pending incoming funds never count; bonds are held by
+   the registry and are never in the balance. `amount = basis − 21,000 × maximum fee`, exact in U256 wei; when that is
+   zero or less (the fee uses all of it, including a balance equal to the maximum fee) the answer is the error "Not
+   enough PCOL to send: …"; an overflowing fee is "Fee overflow". It is read only: the quote slot is neither created,
+   replaced nor cleared, nothing is signed, queued or broadcast. While the node is still revalidating its pending
+   transactions after a new head (`Node::pool_pending`: this account's own unmined transactions may then be in neither
+   the pool nor the pending state), MAX and Review answer "The node is still checking pending transactions after a new
+   block. Try again in a moment." instead of an amount that ignores them.
+4. **Review revalidates.** `quote_send` (and every quote through `Wallet::quote`) now checks the amount plus the maximum
+   fee against the same conservative basis, so an amount resting on unconfirmed incoming funds, or a MAX made stale by a
+   later transfer or fee change, is refused at Review with the reason instead of by the pool after signing; the amount is
+   never reduced or increased. The explicit Confirm & sign is unchanged.
+5. **MAX in the apps (UX-02).** A MAX button sits directly beside the amount field (at least 48 dp / the field's
+   height), disabled unless the engine is connected and the recipient is a full 0x address; a note explains that the
+   maximum network fee stays reserved and the amount stays editable. A MAX answer fills the field (grouped) and shows the
+   reserved fee; an error (insufficient funds, invalid recipient, offline) is shown in the dialog. Stale answers never
+   fill it: Android sends MAX with its own kind over the C2 request ids (`SendMax` maps each accepted id to the press;
+   only the open dialog's latest press counts, and only while its recipient, amount text and account are those of the
+   press; an engine run change answers it as restarted). Windows has no request ids on stdio, so it relies on the
+   engine's in-order answers and one request at a time: the answer while a MAX is in flight is that MAX's, and it fills
+   only the same window's latest press with the same recipient, amount text, account and engine process; a second MAX
+   is not sent while one is in flight, and output lines from an engine that has since been replaced are dropped.
+   Closing the dialog, editing a field, another press, an engine restart or another account make an answer stale.
+6. **Bottom navigation (UX-03, Android).** Items of equal width fill the bar's height (the tallest decides); icon and
+   label each span the item's width with centred text and the pair is centred vertically; their line heights follow the
+   system font scale and the label shrinks to fit (auto-size 7–11 sp) instead of clipping. Order, tabs per role, selected
+   styling, content descriptions and focus are unchanged.
+7. **Tests.** Engine: `grouped_amounts_keep_every_digit`, `max_transfer_reserves_exactly_the_maximum_fee`,
+   `command_surface_is_closed` (max_send takes `to` only), and on a v3 node
+   `the_wallet_max_send_reserves_the_maximum_fee_and_changes_nothing` (exact fields, a reviewed quote survives MAX and
+   confirms, nothing pooled, pending outgoing reserved, pending incoming ignored, Review accepts the MAX amount unchanged
+   and refuses a stale one, the balance equal to the maximum fee, empty account, invalid, reserved and contract
+   recipients, offline) and `the_wallet_max_send_never_counts_a_locked_bond`. Host (`test_android_jni.py`): grouping and
+   strict input vectors (up to the largest U256) and `SendMax` ordering. Android emulator (API 26 and 35, phone and wide):
+   the grouped balance and activity, MAX beside the amount, its command and correlation cases (fill, edit after, changed
+   recipient, edited amount, newer over older, insufficient funds, other account, engine restart, no engine, closed and
+   reopened dialog), strict input, the canonical Review and explicit confirmation, and the navigation checks in both roles
+   and at font scales 1.3 and 2.0. Windows WPF (`WalletUxTests`): the same on the real window. Screenshots: after, and
+   before from the pull request's base build (evidence only, labelled `before-…`; Android 8 wide images are rendered from
+   the windows and say so).

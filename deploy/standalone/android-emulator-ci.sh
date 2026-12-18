@@ -114,7 +114,13 @@ start() {
 
   timeout 60 adb start-server || fail "the adb server did not start"
   note "starting the API $api emulator"
-  nohup emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on > "$LOG" 2>&1 &
+  # Below API 30 the image picks its network topology from the emulator's Wi-Fi feature (init.ranchu-net.sh reads
+  # ro.kernel.qemu.wifi): Wi-Fi and cellular, which the tests turn off with svc, or else an Ethernet default network
+  # on eth0 that no shell command can turn off. The feature is requested explicitly, as the image declares it
+  # (advancedFeatures.ini: Wifi = on); API 30 and later keep the emulator's default.
+  local features=()
+  [ "$api" -ge 30 ] || features=(-feature Wifi)
+  nohup emulator -avd c2 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -accel on "${features[@]}" > "$LOG" 2>&1 &
   echo $! > "$PIDFILE"
   echo "::group::Emulator startup"
   wait_until "the emulator to register with adb" "$DEVICE_SECONDS" device_up
@@ -126,7 +132,10 @@ start() {
   for k in window_animation_scale transition_animation_scale animator_duration_scale; do
     a shell settings put global "$k" 0 || fail "settings put global $k 0 failed"
   done
-  { echo "sdk $(a shell getprop ro.build.version.sdk | tr -d '\r')"; echo "selinux $(a shell getenforce | tr -d '\r')"; } | tee "$EVIDENCE/device.txt"
+  { echo "sdk $(a shell getprop ro.build.version.sdk | tr -d '\r')"; echo "selinux $(a shell getenforce | tr -d '\r')"
+    echo "wifi ro.kernel.qemu.wifi=$(a shell getprop ro.kernel.qemu.wifi | tr -d '\r') ro.boot.qemu.wifi=$(a shell getprop ro.boot.qemu.wifi | tr -d '\r')"
+    echo "kernel qemu parameters: $(a shell cat /proc/cmdline 2>/dev/null | tr ' ' '\n' | grep -E '^(androidboot\.)?qemu\.(wifi|hw|gles)' | tr '\n' ' ')"
+    echo "interfaces: $(a shell ls /sys/class/net 2>/dev/null | tr -d '\r' | tr '\n' ' ')"; } | tee "$EVIDENCE/device.txt"
   note "emulator ready"
 }
 
@@ -142,6 +151,7 @@ run() {
     (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || { cat "$tls"; fail "the local TLS test server is not listening on $port"; }
     a reverse "tcp:$port" "tcp:$port" || fail "adb reverse $port failed"
   done
+  [ ! -f "$RUNNER_TEMP/baseline-app-debug.apk" ] || baseline
   timeout "$INSTALL_SECONDS" adb install -r prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk || fail "installing the app failed or timed out"
   timeout "$INSTALL_SECONDS" adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || fail "installing the instrumentation failed or timed out"
 
@@ -193,6 +203,24 @@ run() {
   [ "$engine" -eq 0 ] || fail "the engine tests ended with status $engine"
   grep -q 'test result: ok. 4 passed' "$eng" || fail "the four engine tests did not all pass"
   note "all emulator tests passed"
+}
+
+# Wallet UX before/after evidence (not a test): the base commit's app, screenshotted by the same instrumentation in its
+# baseline mode, into evidence/before; then removed by the install of this commit's app. Never fails the job.
+baseline() {
+  local log=$EVIDENCE/baseline.txt st=0
+  mkdir -p "$EVIDENCE/before"
+  # Its own small bounds (about 11 minutes at worst), apart from the tests' limits.
+  note "before screenshots on the base commit's app (evidence only, at most about 11 minutes)"
+  { timeout 180 adb install -r "$RUNNER_TEMP/baseline-app-debug.apk" \
+    && timeout 180 adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+    && timeout 300 adb shell am instrument -w -e baseline 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests; } > "$log" 2>&1 || st=$?
+  timeout 60 adb pull /sdcard/Android/data/org.pocol.wallet/files/screens "$EVIDENCE/before/" > /dev/null 2>&1 || true
+  # Whatever happened, the device goes back to how the tests expect it: app stopped, screens removed, font scale 1.0.
+  a shell am force-stop org.pocol.wallet > /dev/null 2>&1 || true
+  a shell rm -rf /sdcard/Android/data/org.pocol.wallet/files/screens > /dev/null 2>&1 || true
+  a shell settings put system font_scale 1.0 > /dev/null 2>&1 || true
+  grep -q '^BASELINE ok' "$log" || echo "::warning::the before screenshots were not all taken (status $st); see baseline.txt"
 }
 
 collect() {

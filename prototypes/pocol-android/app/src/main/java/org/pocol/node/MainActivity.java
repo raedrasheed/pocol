@@ -48,6 +48,13 @@ public final class MainActivity extends Activity {
     /** The engine's roleWarning on the wallet card and the Settings role card (wallet only; hidden when empty). */
     private TextView walletWarning,modeWarning;
     private AlertDialog quoteDialog;
+    /** Wallet UX-02: the open Send dialog, its fields, and which MAX answer may still fill it (main thread only). */
+    private final SendMax sendMax=new SendMax();
+    private AlertDialog sendDialog;
+    private EditText sendTo,sendAmount;
+    private TextView sendNote;
+    private Runnable sendRefresh;
+    private boolean filling;
     /** Stage 4 PR C2 (owner decision C2 A1): requests awaited by id, and the kinds of commands whose service replies
      *  (accepted with an id, or refused) are still to come, in the order sent (one service thread answers in order). */
     // Process-wide (main thread only): a request sent before a rotation is still answered on the activity that replaced it.
@@ -64,8 +71,8 @@ public final class MainActivity extends Activity {
         return true;
     }));
     private final ServiceConnection connection=new ServiceConnection(){
-        public void onServiceConnected(ComponentName name,IBinder binder){service=new Messenger(binder);responseId=0;eventId=-1;}
-        public void onServiceDisconnected(ComponentName name){service=null;requestPending=false;for(Replies.Answer a:replies.disconnected())answered(a);presence.disconnected();render();}
+        public void onServiceConnected(ComponentName name,IBinder binder){service=new Messenger(binder);responseId=0;eventId=-1;if(sendRefresh!=null)sendRefresh.run();}
+        public void onServiceDisconnected(ComponentName name){service=null;requestPending=false;for(Replies.Answer a:replies.disconnected())answered(a);presence.disconnected();sendMax.reset();if(sendRefresh!=null)sendRefresh.run();render();}
     };
     Handler main(){return main;}
     private final Runnable refresh=new Runnable(){public void run(){
@@ -121,11 +128,17 @@ public final class MainActivity extends Activity {
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);scroll.setVerticalScrollBarEnabled(false);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));content=column();content.setPadding(0,0,0,dp(8));scroll.addView(content);
         if(tab.equals("Wallet")) wallet();else if(tab.equals("Mining")) mining();else if(tab.equals("Activity")) activity();else settings();
         View line=new View(this);line.setBackgroundColor(LINE);root.addView(line,new LinearLayout.LayoutParams(-1,dp(1)));
-        nav=new LinearLayout(this);nav.setPadding(0,dp(8),0,dp(8));root.addView(nav);
+        nav=new LinearLayout(this);nav.setPadding(0,dp(8),0,dp(8));root.addView(nav,new LinearLayout.LayoutParams(-1,-2));
         String[] names=WalletText.navTabs(miner());
-        for(int n=0;n<names.length;n++){final String name=names[n];boolean active=name.equals(tab);LinearLayout item=column();item.setGravity(Gravity.CENTER);item.setMinimumHeight(dp(64));item.setBackground(touch(active?SOFT:BG,14));item.setFocusable(true);item.setClickable(true);item.setSelected(active);item.setContentDescription(name+(active?", selected":""));TextView icon=text(navIcon(name),22,active?BLUE:MUTED,false);icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);item.addView(icon);TextView label=text(name,11,active?INK:MUTED,active);label.setPadding(0,0,0,dp(4));label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);item.addView(label);nav.addView(item,new LinearLayout.LayoutParams(0,-2,1));item.setOnClickListener(v->{tab=name;render();});}
+        // Wallet UX-03: equal-width items filling the bar's height, icon and label each centred across the item and the
+        // pair centred in it; the label shrinks to fit (never clipped) at large system font sizes.
+        for(int n=0;n<names.length;n++){final String name=names[n];boolean active=name.equals(tab);LinearLayout item=column();item.setGravity(Gravity.CENTER);item.setMinimumHeight(dp(64));item.setPadding(dp(2),dp(4),dp(2),dp(4));item.setBackground(touch(active?SOFT:BG,14));item.setFocusable(true);item.setClickable(true);item.setSelected(active);item.setContentDescription(name+(active?", selected":""));item.setTag("nav:"+name);TextView icon=navText(navIcon(name),22,active?BLUE:MUTED,false);item.addView(icon,new LinearLayout.LayoutParams(-1,navLine(22)));TextView label=navText(name,11,active?INK:MUTED,active);label.setAutoSizeTextTypeUniformWithConfiguration(7,11,1,android.util.TypedValue.COMPLEX_UNIT_SP);item.addView(label,new LinearLayout.LayoutParams(-1,navLine(11)));nav.addView(item,new LinearLayout.LayoutParams(0,-1,1));item.setOnClickListener(v->{tab=name;render();});}
         showSnapshot();
     }
+    /** A navigation icon or label: one line, centred, no extra padding, hidden from accessibility (the item speaks). */
+    private TextView navText(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setTypeface(Typeface.create(bold?"sans-serif-medium":"sans-serif",Typeface.NORMAL));t.setGravity(Gravity.CENTER);t.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);t.setMaxLines(1);t.setIncludeFontPadding(false);t.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);return t;}
+    /** One line of `sp` text at the user's font scale, in pixels (so larger system fonts get a taller line). */
+    private int navLine(int sp){return (int)Math.ceil(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,sp*1.4f,getResources().getDisplayMetrics()));}
     private static String navIcon(String name){switch(name){case "Wallet":return "◈";case "Activity":return "⇄";case "Mining":return "◇";default:return "⚙";}}
     private boolean miner(){return WalletText.minerMode(appMode);}
     private TextView warning(LinearLayout parent){TextView t=text("",13,INK,true);t.setVisibility(View.GONE);parent.addView(t);return t;}
@@ -152,7 +165,7 @@ public final class MainActivity extends Activity {
     }
     private void activity(){
         heading("Activity","Transactions submitted from this device");JSONArray items=snapshot.optJSONArray("activity");if(items==null||items.length()==0){LinearLayout c=card(content);c.addView(text("⇄",34,BLUE,false));c.addView(text("Your activity starts here",20,INK,true));c.addView(text("Your transfers and mining registrations will appear here after you submit them.",14,MUTED,false));return;}
-        for(int i=0;i<items.length();i++){JSONObject a=items.optJSONObject(i);if(a==null)continue;LinearLayout c=card(content);c.addView(text(WalletText.kindLabel(a.optString("kind")),16,INK,true));TextView amount=text(a.optString("amount")+" PCOL",23,INK,true);amount.setTextIsSelectable(true);c.addView(amount);c.addView(chip(a.optString("state"),BLUE),new LinearLayout.LayoutParams(-2,-2));if(a.has("confirmations"))c.addView(text(a.optLong("confirmations")+" confirmations",12,MUTED,false));divider(c);eyebrow(c,"TRANSACTION HASH");TextView hash=text(a.optString("hash"),11,MUTED,false);hash.setTypeface(Typeface.MONOSPACE);hash.setTextIsSelectable(true);c.addView(hash);}
+        for(int i=0;i<items.length();i++){JSONObject a=items.optJSONObject(i);if(a==null)continue;LinearLayout c=card(content);c.addView(text(WalletText.kindLabel(a.optString("kind")),16,INK,true));TextView amount=text(WalletText.grouped(a.optString("amount"))+" PCOL",23,INK,true);amount.setTextIsSelectable(true);c.addView(amount);c.addView(chip(a.optString("state"),BLUE),new LinearLayout.LayoutParams(-2,-2));if(a.has("confirmations"))c.addView(text(a.optLong("confirmations")+" confirmations",12,MUTED,false));divider(c);eyebrow(c,"TRANSACTION HASH");TextView hash=text(a.optString("hash"),11,MUTED,false);hash.setTypeface(Typeface.MONOSPACE);hash.setTextIsSelectable(true);c.addView(hash);}
     }
     private void settings(){
         heading("Settings","Your network. Your account. Your device.");LinearLayout c=card(content);eyebrow(c,"CONNECTION");c.addView(text(snapshot.optString("networkName","PoCol network"),20,INK,true));c.addView(text("Import the shared network file once. Your private key stays on this device.",14,MUTED,false));
@@ -172,9 +185,63 @@ public final class MainActivity extends Activity {
         button(keys,"Back up key to encrypted file",true,this::backupKey);button(keys,"Restore key from backup",false,this::pickKeyBackup);
         TextView version=text("PoCol Wallet · "+appVersion(),12,MUTED,false);version.setGravity(Gravity.CENTER);content.addView(version);
     }
+    /** Send PCOL. Wallet UX-02: MAX beside the amount asks the engine (max_send) for the largest transfer to the
+     *  recipient; the amount stays editable, and Review quotes exactly what is in the field. UX-01: a pasted amount
+     *  grouped by commas is accepted in its strict form and sent canonical; anything ambiguous is refused here. */
     private void send(){
-        if(service==null){notice("Connect your wallet before sending.");return;}LinearLayout form=dialogBody();EditText to=input(form,"Recipient address","0x…",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);to.setTypeface(Typeface.MONOSPACE);to.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);EditText amount=input(form,"Amount in PCOL","0.00",InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);amount.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);form.addView(text("You will review the recipient, amount and maximum fee before signing.",13,MUTED,false));
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Send PCOL").setView(scrollBody(form)).setNegativeButton("Cancel",null).setPositiveButton("Review",null).create();dialog.setOnShowListener(v->{styleDialog(dialog);dialog.getButton(-1).setOnClickListener(b->{if(requestPending)return;command(object("method","quote_send","to",to.getText().toString().trim(),"amount",amount.getText().toString().trim()));dialog.dismiss();});});dialog.show();
+        if(service==null){notice("Connect your wallet before sending.");return;}
+        if(sendDialog!=null){AlertDialog old=sendDialog;sendDialog=null;old.dismiss();}
+        sendMax.invalidate();
+        LinearLayout form=dialogBody();EditText to=input(form,"Recipient address","0x…",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);to.setTypeface(Typeface.MONOSPACE);to.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);to.setTag("send-to");
+        TextView caption=text("Amount in PCOL",13,MUTED,true);form.addView(caption);
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);form.addView(row,new LinearLayout.LayoutParams(-1,-2));
+        // The numeric keyboard, without its key filter: a pasted "1,000.5" (or anything else) reaches the strict check
+        // as it is, instead of being silently stripped of characters.
+        EditText amount=new EditText(this);amount.setId(View.generateViewId());caption.setLabelFor(amount.getId());amount.setHint("0.00");amount.setTextColor(INK);amount.setHintTextColor(MUTED);amount.setTextSize(16);amount.setSingleLine(true);amount.setRawInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);amount.setMinHeight(dp(54));amount.setPadding(dp(14),dp(12),dp(14),dp(12));amount.setBackground(surface(BG,12));amount.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);amount.setTag("send-amount");
+        row.addView(amount,new LinearLayout.LayoutParams(0,-2,1));
+        Button max=new Button(this);max.setText(WalletText.MAX_LABEL);max.setAllCaps(false);max.setTextSize(14);max.setTextColor(INK);max.setTypeface(Typeface.create("sans-serif-medium",0));max.setBackground(touch(SOFT,12));max.setMinHeight(dp(54));max.setMinWidth(dp(64));max.setPadding(dp(12),0,dp(12),0);max.setTag("send-max");max.setContentDescription("MAX: fill in the largest amount you can send");
+        LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(-2,-2);mp.setMargins(dp(8),0,0,0);row.addView(max,mp);gap(form,12);
+        TextView note=text(WalletText.MAX_NOTE,13,MUTED,false);note.setTag("send-note");form.addView(note);
+        form.addView(text("You will review the recipient, amount and maximum fee before signing.",13,MUTED,false));
+        // MAX only while the engine is there and the recipient is a full address; an edit makes any MAX answer stale.
+        Runnable enableMax=()->{boolean ok=service!=null&&WalletText.fullAddress(to.getText().toString());max.setEnabled(ok);max.setAlpha(ok?1f:.45f);};
+        android.text.TextWatcher edited=new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence c,int a,int b,int d){}
+            public void onTextChanged(CharSequence c,int a,int b,int d){}
+            public void afterTextChanged(android.text.Editable e){if(!filling)sendMax.invalidate();enableMax.run();}
+        };
+        to.addTextChangedListener(edited);amount.addTextChangedListener(edited);
+        max.setOnClickListener(v->{
+            String recipient=to.getText().toString().trim();
+            if(service==null||!WalletText.fullAddress(recipient)){note.setText(WalletText.MAX_UNAVAILABLE);return;}
+            sendMax.request(recipient,amount.getText().toString(),snapshot.optString("address"));
+            if(!command(object("method","max_send","to",recipient),"max"))sendMax.notSent();
+        });
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Send PCOL").setView(scrollBody(form)).setNegativeButton("Cancel",null).setPositiveButton("Review",null).create();
+        dialog.setOnDismissListener(d->{if(sendDialog==dialog){sendDialog=null;sendTo=null;sendAmount=null;sendNote=null;sendRefresh=null;sendMax.invalidate();}});
+        dialog.setOnShowListener(v->{styleDialog(dialog);enableMax.run();dialog.getButton(-1).setOnClickListener(b->{
+            // A device that writes decimals with a comma takes no comma at all (UX-01: "1,500" could mean 1.5 there).
+            boolean commaDecimal=new java.text.DecimalFormatSymbols(java.util.Locale.getDefault()).getDecimalSeparator()==',';
+            String canonical=WalletText.typedAmount(amount.getText().toString(),commaDecimal);
+            if(canonical==null){note.setText(commaDecimal?WalletText.AMOUNT_FORMAT_PLAIN:WalletText.AMOUNT_FORMAT);return;}
+            if(command(object("method","quote_send","to",to.getText().toString().trim(),"amount",canonical),"general"))dialog.dismiss();});});
+        sendDialog=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendRefresh=enableMax;
+        dialog.show();
+    }
+    /** Wallet UX-02: a MAX answer fills the amount only when it answers the open dialog's latest MAX and nothing it
+     *  depends on changed since (SendMax); an error or a lost answer is shown in the dialog; anything stale is dropped. */
+    private void maxAnswer(Replies.Answer a){
+        if(!sendMax.answers(a.id)||sendDialog==null||!sendDialog.isShowing())return;
+        if(a.restarted){sendNote.setText(PresenceText.s("restarted"));return;}
+        if(a.lost||a.response==null){sendNote.setText("The wallet answered, but the answer is no longer available. Check the result before trying again.");return;}
+        String type=Json.str(a.response,"type");
+        if(type.equals("error")){sendNote.setText(Json.str(a.response,"message"));return;}
+        if(!type.equals("max_send"))return;
+        String amount=Json.str(a.response,"amount");
+        if(WalletText.typedAmount(amount)==null||!amount.equals(WalletText.typedAmount(amount)))return;
+        if(!sendMax.unchanged(sendTo.getText().toString().trim(),sendAmount.getText().toString(),snapshot.optString("address"),Json.str(a.response,"to")))return;
+        filling=true;try{sendAmount.setText(WalletText.grouped(amount));sendAmount.setSelection(sendAmount.length());}finally{filling=false;}
+        sendNote.setText(WalletText.maxFilled(Json.str(a.response,"maximumFee")));
     }
     private void receive(){
         LinearLayout c=dialogBody();c.addView(text("Receive PCOL",24,INK,true));c.addView(text("Use this address on the same PoCol network only.",14,MUTED,false));gap(c,12);TextView a=text(address,15,INK,true);a.setTypeface(Typeface.MONOSPACE);a.setPadding(dp(14),dp(16),dp(14),dp(16));a.setBackground(surface(BG,12));a.setTextIsSelectable(true);c.addView(a);gap(c,12);button(c,"Copy address",true,this::copy);button(c,"Share address",false,()->startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,address),"Share PoCol address")));AlertDialog d=new AlertDialog.Builder(this).setView(scrollBody(c)).setNegativeButton("Done",null).create();d.show();styleDialog(d);
@@ -191,11 +258,11 @@ public final class MainActivity extends Activity {
         if(replacing!=null){for(String line:WalletText.replaceLines(replacing.optString("victim"),strings(q.optJSONArray("steps")),q.optString("note")))body.addView(text(line,14,INK,false));divider(body);}
         if(rejoin){String[] steps=strings(q.optJSONArray("steps"));for(int i=0;i<steps.length;i++)body.addView(text((i+1)+". "+steps[i],14,INK,false));body.addView(text(WalletText.rejoinTransactions(q.optString("transactions")),14,INK,false));divider(body);}
         reviewRow(body,"Network",String.valueOf(q.optLong("chainId")),false);reviewRow(body,rejoin?WalletText.REGISTRY_LABEL:"To",q.optString("to"),true);divider(body);
-        String[] row=WalletText.amountRow(kind,q.optString("amount"));reviewRow(body,row[0],row[1],false);
-        if(top)body.addView(text("Bond held now: "+q.optString("bondHeld")+" of "+q.optString("bondTarget")+" PCOL. If rewards fill part of it first, the extra top-up returns to you.",13,MUTED,false));
+        String[] row=WalletText.amountRow(kind,WalletText.grouped(q.optString("amount")));reviewRow(body,row[0],row[1],false);
+        if(top)body.addView(text("Bond held now: "+WalletText.grouped(q.optString("bondHeld"))+" of "+WalletText.grouped(q.optString("bondTarget"))+" PCOL. If rewards fill part of it first, the extra top-up returns to you.",13,MUTED,false));
         if(top&&!q.optString("note").isEmpty())body.addView(text(q.optString("note"),13,MUTED,false));
-        if(registration&&q.optBoolean("probation"))body.addView(text("The rest of the "+q.optString("bondTarget")+" PCOL bond is earned from your mining rewards. You can top it up any time.",13,MUTED,false));
-        reviewRow(body,rejoin?"Maximum fees":"Maximum fee",q.optString("maximumFee")+" PCOL",false);reviewRow(body,"Maximum total",q.optString("maximumTotal")+" PCOL",false);body.addView(text("Review expires in 60 seconds.",12,MUTED,false));
+        if(registration&&q.optBoolean("probation"))body.addView(text("The rest of the "+WalletText.grouped(q.optString("bondTarget"))+" PCOL bond is earned from your mining rewards. You can top it up any time.",13,MUTED,false));
+        reviewRow(body,rejoin?"Maximum fees":"Maximum fee",WalletText.grouped(q.optString("maximumFee"))+" PCOL",false);reviewRow(body,"Maximum total",WalletText.grouped(q.optString("maximumTotal"))+" PCOL",false);body.addView(text("Review expires in 60 seconds.",12,MUTED,false));
         quoteDialog=new AlertDialog.Builder(this).setTitle(registration?(replacing!=null?"Review registration by replacement":"Review registration"):top?"Review bond top-up":rejoin?"Review mining rejoin":"Review transfer").setView(scrollBody(body)).setNegativeButton("Cancel",(d,w)->command(object("method","cancel"))).setPositiveButton("Confirm & sign",(d,w)->command(object("method","confirm","quote_id",id))).setOnCancelListener(d->command(object("method","cancel"))).create();quoteDialog.show();styleDialog(quoteDialog);
     }
     /** Sends the role chosen in Settings; the engine's next snapshot carries it and re-renders the tabs. The role already
@@ -226,6 +293,7 @@ public final class MainActivity extends Activity {
         MainActivity t=shown();if(t!=this){if(t!=null)t.answered(a);return;}
         if(a.kind.equals("on")||a.kind.equals("off")){presence.onAnswer(a);return;}
         requestPending=false;
+        if(a.kind.equals("max")){maxAnswer(a);return;}
         if(a.kind.equals("mode"))presence.onModeAnswer(a); // clears the role-switch answer whatever the outcome
         if(a.restarted){notice(PresenceText.s("restarted"));return;}
         if(a.lost||a.response==null){notice("The wallet answered, but the answer is no longer available. Check the result before trying again.");return;}
@@ -239,9 +307,12 @@ public final class MainActivity extends Activity {
     private void acceptedAs(String raw,String kind){
         java.util.Map<String,Object> r=Json.object(raw);
         String error=replies.accepted(r,kind);
+        // Answers given up on a run change first (they are the old run's), then this MAX command's id.
         for(Replies.Answer d:replies.drainDropped())answered(d);
+        if(kind.equals("max")&&error==null)sendMax.accepted(Json.num(r,"id",-1),Json.str(r,"run"));
         if(error==null)return;
         if(kind.equals("on")||kind.equals("off")){java.util.Map<String,Object> e=new java.util.LinkedHashMap<>();e.put("type","error");e.put("message",error);presence.onAnswer(new Replies.Answer(-1,kind,e,false,false));}
+        else if(kind.equals("max")){requestPending=false;if(sendMax.refused()&&sendNote!=null)sendNote.setText(error);else notice(error);}
         else{requestPending=false;notice(error);if(kind.equals("mode"))presence.cancelAfterMode();}
     }
     private void showSnapshot(){if(headerStatus==null)return;if(networkBadge!=null)networkBadge.setText(snapshot.optString("networkName","PoCol network"));
@@ -249,8 +320,8 @@ public final class MainActivity extends Activity {
         boolean roleKnown=service!=null&&snapshot.has("appMode");for(Button b:new Button[]{modeWallet,modeMiner})if(b!=null)b.setEnabled(roleKnown);if(modeNote!=null)modeNote.setVisibility(roleKnown?View.GONE:View.VISIBLE);
         String roleWarning=service==null?"":WalletText.roleWarning(miner(),snapshot.optString("roleWarning"));
         for(TextView w:new TextView[]{walletWarning,modeWarning})if(w!=null){w.setText(roleWarning);w.setVisibility(roleWarning.isEmpty()?View.GONE:View.VISIBLE);}
-        if(service==null){headerStatus.setText("Wallet offline · balances unavailable");return;}if(!snapshot.has("balance"))return;if(tab.equals("Activity")){content.removeAllViews();activity();}headerStatus.setText(snapshot.optInt("peers")+" peers · Block "+snapshot.optLong("height"));if(balance!=null)balance.setText(snapshot.optString("balance","—"));if(connectionStatus!=null)connectionStatus.setText(snapshot.optInt("peers")>0?WalletText.walletNote(miner(),snapshot.optBoolean("miningEnabled")):peerNote());if(miningSwitch!=null){updating=true;miningSwitch.setChecked(snapshot.optBoolean("miningEnabled"));miningSwitch.setEnabled(snapshot.optBoolean("miningEligible")||snapshot.optBoolean("miningEnabled"));updating=false;}if(miningStatus!=null){JSONObject react=snapshot.optJSONObject("reactivation"),step=snapshot.optJSONObject("rejoin");
-            String mined=WalletText.minedText(String.valueOf(snapshot.optLong("blocksMined")),snapshot.optString("bond"),snapshot.optString("bondHeld"),snapshot.isNull("bondRemaining")?"":snapshot.optString("bondRemaining"),react==null||react.isNull("lastAt")?"":react.optString("lastAt"),react==null||react.isNull("allowedFrom")?"":react.optString("allowedFrom"));
+        if(service==null){headerStatus.setText("Wallet offline · balances unavailable");return;}if(!snapshot.has("balance"))return;if(tab.equals("Activity")){content.removeAllViews();activity();}headerStatus.setText(snapshot.optInt("peers")+" peers · Block "+snapshot.optLong("height"));if(balance!=null)balance.setText(WalletText.grouped(snapshot.optString("balance","—")));if(connectionStatus!=null)connectionStatus.setText(snapshot.optInt("peers")>0?WalletText.walletNote(miner(),snapshot.optBoolean("miningEnabled")):peerNote());if(miningSwitch!=null){updating=true;miningSwitch.setChecked(snapshot.optBoolean("miningEnabled"));miningSwitch.setEnabled(snapshot.optBoolean("miningEligible")||snapshot.optBoolean("miningEnabled"));updating=false;}if(miningStatus!=null){JSONObject react=snapshot.optJSONObject("reactivation"),step=snapshot.optJSONObject("rejoin");
+            String mined=WalletText.minedText(String.valueOf(snapshot.optLong("blocksMined")),WalletText.grouped(snapshot.optString("bond")),WalletText.grouped(snapshot.optString("bondHeld")),snapshot.isNull("bondRemaining")?"":WalletText.grouped(snapshot.optString("bondRemaining")),react==null||react.isNull("lastAt")?"":react.optString("lastAt"),react==null||react.isNull("allowedFrom")?"":react.optString("allowedFrom"));
             String seats=WalletText.seatText(snapshot.optBoolean("seatsFull"),snapshot.optLong("removableSeats"),snapshot.optBoolean("registerReplaces"),snapshot.optBoolean("registered"),step!=null&&step.optString("step").equals("full")?step.optString("refundAt"):"");
             miningStatus.setText(snapshot.optString("miningState")+"\n"+mined+(seats.isEmpty()?"":"\n"+seats));}
         if(rejoinButton!=null)rejoinButton.setVisibility(snapshot.optBoolean("rejoinAvailable")?View.VISIBLE:View.GONE);if(topUpButton!=null)topUpButton.setVisibility(snapshot.optBoolean("topUpAvailable")?View.VISIBLE:View.GONE);}
@@ -283,6 +354,7 @@ public final class MainActivity extends Activity {
         if(keyDialog!=null){AlertDialog d=keyDialog;keyDialog=null;d.dismiss();}
         // The presence dialogs too: their dismiss listeners end an import review or a consent question cleanly.
         presence.dismissAll();
+        if(sendDialog!=null){AlertDialog d=sendDialog;d.dismiss();}
         if(live==this)live=null;
         super.onDestroy();
     }

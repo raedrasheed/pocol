@@ -16,7 +16,7 @@ if($LASTEXITCODE -ne 0){throw 'Wallet compilation failed'}
 $testDir=Join-Path $root 'wallet-ui-tests'
 New-Item -ItemType Directory -Path $testDir -Force | Out-Null
 $testExe=Join-Path $testDir 'WalletUiTests.exe'
-& "$fx\csc.exe" @References /target:exe /main:WalletUiTests "/out:$testExe" $source @presence $tests (Join-Path $root 'prototypes\pocol-windows\PresenceUiTests.cs')
+& "$fx\csc.exe" @References /target:exe /main:WalletUiTests "/out:$testExe" $source @presence $tests (Join-Path $root 'prototypes\pocol-windows\PresenceUiTests.cs') (Join-Path $root 'prototypes\pocol-windows\WalletUxTests.cs')
 if($LASTEXITCODE -ne 0){throw 'UI test compilation failed'}
 & $testExe (Join-Path $testDir 'activity-fixture.png') | Tee-Object -FilePath (Join-Path $testDir 'after.log')
 if($LASTEXITCODE -ne 0){throw 'Windows wallet UI regression test failed'}
