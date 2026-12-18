@@ -8,6 +8,7 @@
 #![cfg(unix)]
 #[path = "support/members.rs"]
 mod members_sweep;
+#[path="support/ports.rs"] mod ports;
 #[path = "support/ten_thousand.rs"]
 mod ten_thousand;
 
@@ -333,7 +334,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    ports::reserve()
 }
 
 struct World {
@@ -558,6 +559,81 @@ fn dial(port: u16, from: Option<Ipv4Addr>) -> TcpStream {
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     s.set_nodelay(true).unwrap();
     s
+}
+
+/// The flood clients' dial (2026-12-13, CI job 151044959269): as `dial` from `from`, but the connect gives up at
+/// `deadline` (None) instead of blocking through the kernel's whole SYN retry schedule. On that runner netfilter's
+/// connection-tracking table (262,144 entries, each closed connection held 120 s) filled after about 300,000 of the
+/// flood's connections and dropped every further SYN below TCP (no ListenDrops): each client's blocking connect then
+/// took 67-134 s, after the 20 s phase, so the flood offered nothing from its 8th second and the rate assertion
+/// measured the missing demand, not the server. With a deadline at the phase's end no client outlives its phase, and
+/// a connect that reaches it is counted (`Flood::stalled`).
+fn dial_by(port: u16, from: Ipv4Addr, deadline: Instant) -> Option<TcpStream> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: a fresh socket owned by `s` (closed on drop); `a` is a valid sockaddr_in for both calls.
+    let s = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        TcpStream::from_raw_fd(fd)
+    };
+    let fd = s.as_raw_fd();
+    let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    a.sin_family = libc::AF_INET as libc::sa_family_t;
+    a.sin_addr.s_addr = u32::from_ne_bytes(from.octets());
+    let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    assert_eq!(unsafe { libc::bind(fd, &a as *const _ as *const libc::sockaddr, len) }, 0, "bind {from}");
+    s.set_nonblocking(true).unwrap();
+    a.sin_port = port.to_be();
+    a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    if unsafe { libc::connect(fd, &a as *const _ as *const libc::sockaddr, len) } != 0 {
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.raw_os_error(), Some(libc::EINPROGRESS), "connect: {e}");
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let n = unsafe { libc::poll(&mut p, 1, left.as_millis().clamp(1, 60_000) as libc::c_int) };
+            if n > 0 {
+                break;
+            }
+            assert!(n == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted, "poll: {}", std::io::Error::last_os_error());
+        }
+        assert_eq!(s.take_error().unwrap().map(|e| e.to_string()), None, "connect");
+    }
+    s.set_nonblocking(false).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.set_nodelay(true).unwrap();
+    Some(s)
+}
+
+/// The first second in `from..to` in which the flood offered no Hello (None: demand in every second). The sustained
+/// rate is a measurement of the server only while the clients offer Hellos every second.
+fn first_silent_second(offered: &[u64], from: usize, to: usize) -> Option<usize> {
+    (from..to.min(offered.len())).find(|&i| offered[i] == 0)
+}
+
+/// Netfilter connection tracking (Linux; None without it): entries, the table's limit, and drops, early drops and
+/// failed inserts summed over CPUs (/proc/net/stat/nf_conntrack, hexadecimal columns).
+fn conntrack() -> Option<(u64, u64, u64, u64, u64)> {
+    let read = |f: &str| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok();
+    let (count, max) = (read("/proc/sys/net/netfilter/nf_conntrack_count")?, read("/proc/sys/net/netfilter/nf_conntrack_max")?);
+    let (mut drop, mut early, mut failed) = (0, 0, 0);
+    if let Ok(t) = std::fs::read_to_string("/proc/net/stat/nf_conntrack") {
+        let mut lines = t.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
+        let col = |name: &str| head.iter().position(|h| *h == name);
+        for l in lines {
+            let v: Vec<u64> = l.split_whitespace().map(|x| u64::from_str_radix(x, 16).unwrap_or(0)).collect();
+            let at = |c: Option<usize>| c.and_then(|i| v.get(i)).copied().unwrap_or(0);
+            drop += at(col("drop"));
+            early += at(col("early_drop"));
+            failed += at(col("insert_failed"));
+        }
+    }
+    Some((count, max, drop, early, failed))
 }
 
 fn send(s: &mut TcpStream, m: &Msg) {
@@ -1739,6 +1815,19 @@ fn sustained_load_and_floods_at_the_production_limits() {
         per_group_min: u64,
         hellos: u64,
         status: [u64; 6],
+        /// Diagnostics (reported, never asserted): Hellos offered per second, Hellos per client thread, answers that
+        /// were neither a Challenge nor a Result (read errors, timeouts, closes), and round trips (connect to the
+        /// first answer) in log2-microsecond buckets, for refusals and for grants.
+        hellos_per_sec: Vec<u64>,
+        per_thread: Vec<u64>,
+        other: u64,
+        rtt_refused: [u64; 32],
+        rtt_granted: [u64; 32],
+        /// Connects that reached the phase's end without connecting (`dial_by`), by the second they started in.
+        stalled: Vec<u64>,
+        /// The client threads' own CPU and run-queue wait over the flood (ms; read by each thread before it ends).
+        client_cpu: f64,
+        client_wait: f64,
     }
     let flood = |port: u16, x: [u8; 18], threads: u8, secs: u64, base_group: u8, keys: std::sync::Arc<Vec<Key>>| -> Flood {
         let t0 = Instant::now();
@@ -1747,6 +1836,11 @@ fn sustained_load_and_floods_at_the_production_limits() {
                 let keys = keys.clone();
                 std::thread::spawn(move || {
                     let mut per_sec = vec![0u64; secs as usize + 1];
+                    let mut hellos_per_sec = vec![0u64; secs as usize + 1];
+                    let mut stalled = vec![0u64; secs as usize + 1];
+                    let (mut other, mut rtt_refused, mut rtt_granted) = (0u64, [0u64; 32], [0u64; 32]);
+                    let bucket = |t: Instant| (64 - (t.elapsed().as_micros() as u64).max(1).leading_zeros() as usize).min(31);
+                    let sched0 = thread_sched();
                     let mut per_group: HashMap<(u8, u64), u64> = HashMap::new();
                     let (mut hellos, mut status) = (0u64, [0u64; 6]);
                     let mut i = 0usize;
@@ -1754,13 +1848,20 @@ fn sustained_load_and_floods_at_the_production_limits() {
                         let g = base_group + k * 4 + (i % 4) as u8;
                         let r = 32 + (k as usize * 7 + i) % 224;
                         i += 1;
-                        let mut s = dial(port, Some(Ipv4Addr::new(127, g, 0, 1)));
+                        let rt = Instant::now();
+                        let started = (t0.elapsed().as_secs() as usize).min(secs as usize);
+                        let Some(mut s) = dial_by(port, Ipv4Addr::new(127, g, 0, 1), t0 + Duration::from_secs(secs)) else {
+                            stalled[started] += 1;
+                            continue;
+                        };
                         let mut c_nonce = [0u8; 32];
                         getrandom::getrandom(&mut c_nonce).unwrap();
                         send(&mut s, &Msg::Hello { c_nonce, x, ticket: vec![] });
                         hellos += 1;
+                        hellos_per_sec[(t0.elapsed().as_secs() as usize).min(secs as usize)] += 1;
                         match recv(&mut s) {
                             Ok(Msg::Challenge(c)) => {
+                                rtt_granted[bucket(rt)] += 1;
                                 let sec = t0.elapsed().as_secs();
                                 per_sec[(sec as usize).min(secs as usize)] += 1;
                                 *per_group.entry((g, sec)).or_default() += 1;
@@ -1769,19 +1870,53 @@ fn sustained_load_and_floods_at_the_production_limits() {
                                     status[st as usize] += 1;
                                 }
                             }
-                            Ok(Msg::Result { status: st, .. }) => status[st as usize] += 1,
-                            _ => {}
+                            Ok(Msg::Result { status: st, .. }) => {
+                                rtt_refused[bucket(rt)] += 1;
+                                status[st as usize] += 1
+                            }
+                            _ => other += 1,
                         }
                     }
-                    (per_sec, per_group, hellos, status)
+                    let sched1 = thread_sched();
+                    (per_sec, per_group, hellos, status, hellos_per_sec, other, rtt_refused, rtt_granted, (sched1.0 - sched0.0, sched1.1 - sched0.1), stalled)
                 })
             })
             .collect();
-        let mut f = Flood { per_sec: vec![0; secs as usize + 1], per_group_max: 0, per_group_min: 0, hellos: 0, status: [0; 6] };
+        let mut f = Flood {
+            per_sec: vec![0; secs as usize + 1],
+            per_group_max: 0,
+            per_group_min: 0,
+            hellos: 0,
+            status: [0; 6],
+            hellos_per_sec: vec![0; secs as usize + 1],
+            per_thread: vec![],
+            other: 0,
+            rtt_refused: [0; 32],
+            rtt_granted: [0; 32],
+            stalled: vec![0; secs as usize + 1],
+            client_cpu: 0.0,
+            client_wait: 0.0,
+        };
         let mut groups: HashMap<(u8, u64), u64> = HashMap::new();
         for h in out {
-            let (ps, pg, hl, st) = h.join().unwrap();
+            let (ps, pg, hl, st, hps, ot, rr, rg, sched, sl) = h.join().unwrap();
+            for (a, b) in f.stalled.iter_mut().zip(sl) {
+                *a += b;
+            }
+            f.client_cpu += sched.0;
+            f.client_wait += sched.1;
             for (a, b) in f.per_sec.iter_mut().zip(ps) {
+                *a += b;
+            }
+            for (a, b) in f.hellos_per_sec.iter_mut().zip(hps) {
+                *a += b;
+            }
+            f.per_thread.push(hl);
+            f.other += ot;
+            for (a, b) in f.rtt_refused.iter_mut().zip(rr) {
+                *a += b;
+            }
+            for (a, b) in f.rtt_granted.iter_mut().zip(rg) {
                 *a += b;
             }
             for (k, v) in pg {
@@ -1802,9 +1937,32 @@ fn sustained_load_and_floods_at_the_production_limits() {
     };
     // Phase 1: sustained overload from 64 groups (16 clients) for 20 s.
     w.tick();
+    let diag0 = (obs_status(&w.n)["counters"].clone(), tcp_ext(), tasks(), cpu_split());
+    let (host0, procs0, ct0) = (host_cpu(), processes(), conntrack());
     let (c0, secs) = (cpu(), 20u64);
     let f = flood(w.port, w.x, 16, secs, 10, keys.clone());
     let used = cpu() - c0;
+    // Diagnostics (reported, never asserted; network hardening, 2026-12-10): where a shortfall of the sustained rate
+    // comes from. The server's own counters (Challenges it granted, Hellos it refused and why), the clients' view
+    // (Hellos offered and Challenges received each second, per thread, failed reads, round trips), CPU and scheduling
+    // (process user/system, the listener thread's and the client threads' CPU and run-queue wait from schedstat, load,
+    // CPU pressure) and the kernel's TCP drops and overflows over the phase.
+    let diag1 = (obs_status(&w.n)["counters"].clone(), tcp_ext(), tasks(), cpu_split());
+    let (host1, procs1, ct1) = (host_cpu(), processes(), conntrack());
+    let ct = match (ct0, ct1) {
+        (Some(a), Some(b)) => format!("entries {} -> {} of max {}, drops +{}, early drops +{}, failed inserts +{}", a.0, b.0, b.1, b.2 - a.2, b.3 - a.3, b.4 - a.4),
+        _ => "not present".to_string(),
+    };
+    eprintln!("B5 CONNECT: client connects that reached the phase's end unconnected: {} (by second started {:?}); netfilter conntrack: {ct}", f.stalled.iter().sum::<u64>(), f.stalled);
+    eprintln!(
+        "B5 DIAG: {}; flood client threads: CPU {:.0} ms, run-queue wait {:.0} ms; host CPU over the phase (/proc/stat, all CPUs, s): {}; busiest other processes over the phase: {}; kernel settings: {}",
+        b5_diag(&diag0, &diag1, &f.per_sec, &f.hellos_per_sec, &f.per_thread, f.other, &f.rtt_refused, &f.rtt_granted),
+        f.client_cpu,
+        f.client_wait,
+        host_delta(&host0, &host1),
+        busiest(&procs0, &procs1),
+        kernel_settings()
+    );
     let granted: u64 = f.per_sec.iter().sum();
     let sustained: f64 = f.per_sec[3..secs as usize].iter().sum::<u64>() as f64 / (secs - 3) as f64;
     eprintln!(
@@ -1825,6 +1983,13 @@ fn sustained_load_and_floods_at_the_production_limits() {
         used * 1000.0 / f.hellos as f64,
         obs_status(&w.n)["counters"]["loopMicrosMax"]
     );
+    // The measurement's own precondition (2026-12-13): the sustained rate measures the server only while the clients
+    // offer Hellos in every second of its window. A silent second means every client was stuck in connect, its SYNs
+    // unanswered below TCP (CI job 151044959269: a full netfilter conntrack table; B5 CONNECT reports it), so the
+    // failure names that instead of a rate the server was never asked for. The rate assertions below are unchanged.
+    if let Some(sec) = first_silent_second(&f.hellos_per_sec, 3, secs as usize) {
+        panic!("the flood offered no Hello in second {sec} (offered per second {:?}; connects that reached the phase's end unconnected: {}; netfilter conntrack: {ct}): the clients' SYNs went unanswered, so the sustained rate was not measured", f.hellos_per_sec, f.stalled.iter().sum::<u64>());
+    }
     // The bucket's bound: never more than its depth plus the rate.
     assert!(granted <= observer::CHALLENGE_BURST + observer::CHALLENGE_RATE * (secs + 1), "{granted}");
     assert!(sustained <= observer::CHALLENGE_RATE as f64 * 1.05, "{sustained}");
@@ -2046,4 +2211,214 @@ fn a_revoked_keys_outstanding_batch_does_not_block_new_batches() {
     wait_status(&mut w.n, "listening", |s| s["state"] == "listening" && s["keyRole"] == "standby");
     let p = w.poll(None);
     assert!(p["batchSeq"].as_u64().unwrap() > out1 && p["batchKey"] == hex(&w.d.addr("obs-1-standby")).as_str(), "{p}");
+}
+
+// ---- B5 diagnostics (reported by sustained_load_and_floods_at_the_production_limits, never asserted) --------------------
+/// TcpExt counters from /proc/net/netstat that show listen-queue and TIME_WAIT pressure.
+fn tcp_ext() -> HashMap<String, i64> {
+    let t = std::fs::read_to_string("/proc/net/netstat").unwrap_or_default();
+    let lines: Vec<&str> = t.lines().filter(|l| l.starts_with("TcpExt:")).collect();
+    let mut out = HashMap::new();
+    if lines.len() == 2 {
+        for (k, v) in lines[0].split_whitespace().zip(lines[1].split_whitespace()).skip(1) {
+            if ["ListenOverflows", "ListenDrops", "TCPTimeWaitOverflow", "TCPBacklogDrop", "TCPReqQFullDrop", "TCPReqQFullDoCookies", "SyncookiesSent", "TW", "TCPAbortOnData"].contains(&k) {
+                out.insert(k.to_string(), v.parse().unwrap_or(0));
+            }
+        }
+    }
+    out
+}
+/// Per thread of this process: name, CPU (utime + stime, ms), run-queue wait (ms, schedstat), involuntary switches.
+fn tasks() -> HashMap<u64, (String, f64, f64, u64)> {
+    let mut out = HashMap::new();
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+        let Ok(tid) = e.file_name().to_string_lossy().parse::<u64>() else { continue };
+        let d = e.path();
+        let name = std::fs::read_to_string(d.join("comm")).unwrap_or_default().trim().to_string();
+        let stat = std::fs::read_to_string(d.join("stat")).unwrap_or_default();
+        let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
+        let cpu = if f.len() > 13 { (f[11].parse::<f64>().unwrap_or(0.0) + f[12].parse::<f64>().unwrap_or(0.0)) * 1000.0 / tick } else { 0.0 };
+        let wait = std::fs::read_to_string(d.join("schedstat")).ok().and_then(|x| x.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok())).map_or(-1.0, |ns| ns / 1e6);
+        let nv = std::fs::read_to_string(d.join("status")).unwrap_or_default().lines().find(|l| l.starts_with("nonvoluntary_ctxt_switches")).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0);
+        out.insert(tid, (name, cpu, wait, nv));
+    }
+    out
+}
+/// Process user and system CPU (s).
+fn cpu_split() -> (f64, f64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    (ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1e6, ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1e6)
+}
+/// A log2-microsecond histogram's percentile (the bucket's upper bound, us).
+fn hist_pct(h: &[u64; 32], p: f64) -> u64 {
+    let n: u64 = h.iter().sum();
+    if n == 0 {
+        return 0;
+    }
+    let want = ((n as f64) * p).ceil() as u64;
+    let mut acc = 0;
+    for (i, c) in h.iter().enumerate() {
+        acc += c;
+        if acc >= want {
+            return 1u64 << i;
+        }
+    }
+    1 << 31
+}
+type Diag = (Value, HashMap<String, i64>, HashMap<u64, (String, f64, f64, u64)>, (f64, f64));
+#[allow(clippy::too_many_arguments)]
+fn b5_diag(d0: &Diag, d1: &Diag, granted: &[u64], offered: &[u64], per_thread: &[u64], other: u64, rr: &[u64; 32], rg: &[u64; 32]) -> String {
+    let counters: Vec<String> = d1.0.as_object().map_or(vec![], |m| {
+        m.iter().filter_map(|(k, v)| v.as_i64().map(|b| format!("{k} +{}", b - d0.0[k].as_i64().unwrap_or(0)))).collect()
+    });
+    let tcp: Vec<String> = d1.1.iter().map(|(k, v)| format!("{k} +{}", v - d0.1.get(k).copied().unwrap_or(0))).collect();
+    // Threads: the listener ("observer"), the flood clients (named after the test), the rest; CPU and run-queue wait over the phase.
+    let mut by: HashMap<&str, (f64, f64, u64, usize)> = HashMap::new();
+    for (tid, (name, cpu, wait, nv)) in &d1.2 {
+        let (c0, w0, n0) = d0.2.get(tid).map_or((0.0, 0.0, 0), |x| (x.1, x.2.max(0.0), x.3));
+        let kind = if name == "observer" { "listener" } else if name.starts_with("sustained_load") { "clients+test" } else { "other" };
+        let e = by.entry(kind).or_default();
+        e.0 += cpu - c0;
+        e.1 += wait.max(0.0) - w0;
+        e.2 += nv - n0;
+        e.3 += 1;
+    }
+    let threads: Vec<String> = by.iter().map(|(k, (c, w, n, t))| format!("{k} ({t} threads): CPU {:.0} ms, run-queue wait {:.0} ms, involuntary switches {n}", c, w)).collect();
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let pressure = std::fs::read_to_string("/proc/pressure/cpu").unwrap_or_default().lines().next().unwrap_or("n/a").to_string();
+    let sock = std::fs::read_to_string("/proc/net/sockstat").unwrap_or_default().lines().find(|l| l.starts_with("TCP:")).unwrap_or("").to_string();
+    let (mn, mx) = (per_thread.iter().min().copied().unwrap_or(0), per_thread.iter().max().copied().unwrap_or(0));
+    format!(
+        "CPUs {cpus}; process CPU user {:.2} s, system {:.2} s; {}; load {}; cpu pressure {pressure}; {sock}; server counters over the phase: {}; kernel TcpExt: {}; clients: Hellos offered per second {:?}, Challenges received per second {:?}, Hellos per client thread {mn}..{mx}, failed reads {other}; round trip (connect to answer) refused p50/p99/max {}/{}/{} us, granted p50/p99/max {}/{}/{} us",
+        d1.3 .0 - d0.3 .0,
+        d1.3 .1 - d0.3 .1,
+        threads.join("; "),
+        load.trim(),
+        counters.join(", "),
+        tcp.join(", "),
+        offered,
+        granted,
+        hist_pct(rr, 0.5),
+        hist_pct(rr, 0.99),
+        hist_pct(rr, 1.0),
+        hist_pct(rg, 0.5),
+        hist_pct(rg, 0.99),
+        hist_pct(rg, 1.0)
+    )
+}
+/// This thread's CPU (utime + stime) and run-queue wait (schedstat), ms.
+fn thread_sched() -> (f64, f64) {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap_or_default();
+    let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
+    let cpu = if f.len() > 13 { (f[11].parse::<f64>().unwrap_or(0.0) + f[12].parse::<f64>().unwrap_or(0.0)) * 1000.0 / tick } else { 0.0 };
+    let wait = std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|x| x.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok())).map_or(0.0, |ns| ns / 1e6);
+    (cpu, wait)
+}
+/// The host's CPU time by kind (/proc/stat "cpu" line, clock ticks).
+fn host_cpu() -> Vec<u64> {
+    std::fs::read_to_string("/proc/stat").unwrap_or_default().lines().next().unwrap_or("").split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect()
+}
+fn host_delta(a: &[u64], b: &[u64]) -> String {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let names = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"];
+    names.iter().enumerate().filter_map(|(i, n)| Some(format!("{n} {:.1}", (b.get(i)?.saturating_sub(*a.get(i)?)) as f64 / tick))).collect::<Vec<_>>().join(", ")
+}
+/// Every process's name and CPU (utime + stime, clock ticks).
+fn processes() -> HashMap<u32, (String, u64)> {
+    let mut out = HashMap::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let name = stat.split_once('(').and_then(|x| x.1.rsplit_once(')')).map_or(String::new(), |x| x.0.to_string());
+        let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
+        if f.len() > 13 {
+            out.insert(pid, (name, f[11].parse::<u64>().unwrap_or(0) + f[12].parse::<u64>().unwrap_or(0)));
+        }
+    }
+    out
+}
+/// The five processes other than this one that used the most CPU between the two samples.
+fn busiest(a: &HashMap<u32, (String, u64)>, b: &HashMap<u32, (String, u64)>) -> String {
+    let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let me = std::process::id();
+    let mut v: Vec<(u64, String, u32)> = b.iter().filter(|(p, _)| **p != me).map(|(p, (n, t))| (t.saturating_sub(a.get(p).map_or(0, |x| x.1)), n.clone(), *p)).filter(|x| x.0 > 0).collect();
+    v.sort_by(|x, y| y.0.cmp(&x.0));
+    let top: Vec<String> = v.iter().take(5).map(|(t, n, p)| format!("{n}[{p}] {:.1} s", *t as f64 / tick)).collect();
+    if top.is_empty() { "none".into() } else { top.join(", ") }
+}
+fn kernel_settings() -> String {
+    let r = |p: &str| std::fs::read_to_string(p).map(|s| s.split_whitespace().collect::<Vec<_>>().join("-")).unwrap_or_else(|_| "n/a".into());
+    format!(
+        "tcp_max_tw_buckets {}, ip_local_port_range {}, tcp_tw_reuse {}, somaxconn {}, tcp_max_syn_backlog {}",
+        r("/proc/sys/net/ipv4/tcp_max_tw_buckets"),
+        r("/proc/sys/net/ipv4/ip_local_port_range"),
+        r("/proc/sys/net/ipv4/tcp_tw_reuse"),
+        r("/proc/sys/net/core/somaxconn"),
+        r("/proc/sys/net/ipv4/tcp_max_syn_backlog")
+    )
+}
+
+
+/// 2026-12-13 (CI job 151044959269): a flood client's connect whose SYNs go unanswered gives up at the phase's end
+/// (`dial_by`) instead of blocking through the kernel's SYN retry schedule (67-134 s on that runner, where a full
+/// netfilter conntrack table dropped them). Here SYNs are dropped deterministically, with no firewall: a listener with a
+/// backlog of 0 that never accepts drops every SYN once its accept queue is full (Linux).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flood_connect_never_outlives_its_phase() {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: a fresh socket owned by `l`; `a` is a valid sockaddr_in.
+    let (l, port) = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(libc::bind(fd, &a as *const _ as *const libc::sockaddr, len), 0);
+        assert_eq!(libc::listen(fd, 0), 0);
+        let l = std::net::TcpListener::from_raw_fd(fd);
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    };
+    let (bound, mut held, mut stalled) = (Duration::from_millis(300), vec![], 0);
+    for i in 0..8u8 {
+        let t = Instant::now();
+        match dial_by(port, Ipv4Addr::new(127, 77, 0, 1 + i), t + bound) {
+            Some(s) => held.push(s),
+            None => stalled += 1,
+        }
+        // Each attempt ends by its deadline (plus scheduling slack), connected or not: never the SYN retry schedule.
+        assert!(t.elapsed() < bound + Duration::from_millis(700), "attempt {i} took {:?}", t.elapsed());
+    }
+    // Positive control: the full accept queue did drop SYNs (some attempts reached the deadline), and the first
+    // connection, which the queue held, was made.
+    assert!(stalled > 0 && !held.is_empty(), "connected {}, stalled {stalled}", held.len());
+    drop(l);
+}
+
+/// 2026-12-13: the sustained-load test's precondition on the three CI runs' offered Hellos per second. The failing run
+/// (c644988e, job 151044959269) and the earlier passing one (44d8a960, job 149297917428) both lost their demand inside
+/// the measured window (seconds 3..20): from second 8 and from second 14, after which every client's connect was stuck
+/// (each counted its one late Hello at index 20). The latest run (fc25fdfc, job 151085166627) offered Hellos every
+/// second. The precondition names the first two before any rate is asserted.
+#[test]
+fn the_sustained_rate_is_measured_only_with_demand_in_every_second() {
+    let failing: [u64; 21] = [38550, 39366, 39283, 39202, 39275, 39059, 35108, 31086, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
+    let earlier: [u64; 21] = [21593, 21906, 22273, 21964, 22146, 21945, 21958, 22158, 21969, 22185, 21996, 21343, 21898, 20635, 0, 0, 0, 0, 0, 0, 16];
+    let mut latest = [61_000u64; 21];
+    latest[20] = 0;
+    assert_eq!(first_silent_second(&failing, 3, 20), Some(8));
+    assert_eq!(first_silent_second(&earlier, 3, 20), Some(14));
+    assert_eq!(first_silent_second(&latest, 3, 20), None);
+    // The window only: seconds 0..3 (the bucket's burst) and the clamped index 20 are not part of it.
+    let mut early_gap = latest;
+    early_gap[1] = 0;
+    assert_eq!(first_silent_second(&early_gap, 3, 20), None);
+    early_gap[19] = 0;
+    assert_eq!(first_silent_second(&early_gap, 3, 20), Some(19));
 }

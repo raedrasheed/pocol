@@ -4,6 +4,7 @@
 //! founders are placeholders until the genesis ceremony: the builder refuses them unless the explicit test flag fills
 //! them with the public test keys of `testnet::test_founder` and the local `testnet::TEST_CHAIN_ID` (never a launch
 //! genesis), so every genesis built here is a local test genesis. Only `ceremony_filled` (no flag) keeps a profile's id.
+#[path="support/ports.rs"] mod ports;
 use pocol_lp4_execution::{admission::{NodeLocal,Scope},apply::{self,ProgramSet},devnet,gate::FactClass,
     genesis_spec as gs,issuance,param_gate::registry_metrics,profile::{ConsensusParams,NodeKind,ProfileKind}};
 use pocold::testnet::{self,TestPlaceholders,TimingAssumptions};
@@ -386,7 +387,7 @@ fn every_producer_reports_the_booted_public_network_nodes_approval_and_readiness
     let summary=run(pocold,&["init-testnet","--config",config.to_str().unwrap(),"--out",out.to_str().unwrap()]);
     assert_eq!((summary["chainId"].as_u64(),summary["networkEnvironment"].as_str(),summary["networkScope"].as_str()),(Some(MAINNET_CHAIN_ID),Some("mainnet"),Some("public-network")));
     // A running node.
-    let rpc={let l=std::net::TcpListener::bind("127.0.0.1:0").unwrap();l.local_addr().unwrap()};
+    let rpc=ports::reserve_addr();
     let data=d.0.join("data");
     let mut node=std::process::Command::new(pocold).args(["run","--network",out.to_str().unwrap(),"--data",data.to_str().unwrap(),"--rpc",&rpc.to_string(),"--no-discovery","--state-store"])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();

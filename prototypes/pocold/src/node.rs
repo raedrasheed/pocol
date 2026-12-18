@@ -787,6 +787,8 @@ pub struct Node{
     /// given back (0: not yet), and the clock it reads (None: the wall clock, `now_ms`; tests set it). Three
     /// scalars, no A13 term.
     pub rebuild_tokens:u32,pub rebuild_refill_ms:u128,pub rebuild_clock:Option<u128>,
+    /// B3: the one block the orphan release keeps pinned in the protected set (`pin_for_release`); None outside a release.
+    orphan_pin:Option<[u8;32]>,
     /// Deterministic first-import clock for in-process simulations; None uses the
     /// wall clock. This never changes the legacy validity/Future clock.
     #[doc(hidden)] pub import_clock:Option<u128>,
@@ -1298,7 +1300,7 @@ impl Node{
         let mut node=Self{cfg,chain,net,disc,consensus,orphan_order:VecDeque::new(),orphan_bytes:0,journal:rec.journal,history,canon,peers:HashMap::new(),peer_status:HashMap::new(),session:None,sync_ask_ms:0,sync_turn:0,outbound:Arc::new(Mutex::new(HashSet::new())),beacon:None,observer:None,presence:None,tx,rx,light,light_rx,draining:false,deferred:VecDeque::new(),between:false,resp,tick_pending:Arc::new(std::sync::atomic::AtomicBool::new(false)),miner_tx,prod:None,
             orphans:HashMap::new(),future:Vec::new(),own_future:HashSet::new(),mine_warning,templates:HashMap::new(),template_seen:HashMap::new(),latency:Default::default(),relayed:HashSet::new(),received:HashMap::new(),
             pool:Pool{code_total:pool_code,txs:vec![],pending:Default::default(),pending_base:head_state,bytes:0,meter,backlog:VecDeque::new(),backlog_bytes:0,gas:0,gas_max:pool_gas_max,ghost_gas:0,meta:vec![],sender_gas_max:pool_sender_max,replace_relays:0,parked:vec![],parked_bytes:0,park_seq:0,parked_max:POOL_PARKED_MAX,parked_relays:0},rejects:VecDeque::new(),stats:Stats::default(),stopped:false,capacity_warned:false,seen_templates:HashMap::new(),seen_wins:HashMap::new(),evidence_pool:Vec::new(),late_cache:LateCache::default(),signed_a0,signed_a0_mem:HashMap::new(),fin_saved:fin_kept,
-            state_store,ckpt:Ckpt{every:ckpt_every,last:ckpt_last,roll:roll_end},release_turn:false,rebuild_tokens:REBUILD_BURST,rebuild_refill_ms:0,rebuild_clock:None,import_clock:None,genesis_received_ms};
+            state_store,ckpt:Ckpt{every:ckpt_every,last:ckpt_last,roll:roll_end},release_turn:false,rebuild_tokens:REBUILD_BURST,rebuild_refill_ms:0,rebuild_clock:None,orphan_pin:None,import_clock:None,genesis_received_ms};
         node.stats.imported=n_rec as u64;node.stats.replay_skipped=skipped;node.stats.restored=restored as u64;node.stats.history_refilled=refilled;
         node.stats.resumed_from=(start>0).then_some(start as u64);node.stats.checkpoints_refused=refused;node.stats.pins_released=released;node.stats.checkpoints_written=written;node.stats.versions_read=versions_read;node.stats.released_at_open=opened_release;node.stats.open=OpenTiming{total_ms:ms(t_open),..timing};
         node.stats.finality_file_ignored=fin_ignored;
@@ -1663,6 +1665,8 @@ impl Node{
         // S3a: before the side states are pruned (`settle`), so the fork point's state is reachable.
         if new_head{match self.chain.restore_canonical(fork_h,&Src{journal:&self.journal,history:&self.history,canon:&self.canon}){Ok(n)=>self.stats.restored+=n as u64,
             Err(e)=>{self.log(&format!("FATAL restore of the adopted branch: {e:?}"));std::process::exit(70);}}}
+        // Network convergence hardening (B3): see `pin_for_release`.
+        self.pin_for_release(hash);
         self.chain.settle();
         self.persist_finality_if_due();
         self.checkpoint_if_due();
@@ -1689,9 +1693,41 @@ impl Node{
         // the real block under that hash (the junk copy may have taken its orphan slot).
         // Children that arrived first keep the solicited status of their parent's import (a session's
         // blocks arriving out of order stay protected and re-fetchable).
-        if let Some(children)=self.take_orphans(&hash){for c in children{let h=c.hash();if matches!(self.import_with(c,None,solicited),Err(Reject::Envelope(_))){self.broadcast(&Msg::GetBlock{hash:h},None);}}}
+        // B3: this block's pin (if it still holds it) is released right before its last child is imported: no settle
+        // runs before that child's validation reads the state; the child's own settle may then prune it.
+        if let Some(children)=self.take_orphans(&hash){let last=children.len();for (i,c) in children.into_iter().enumerate(){
+            if i+1==last{self.unpin(&hash);}
+            let h=c.hash();if matches!(self.import_with(c,None,solicited),Err(Reject::Envelope(_))){self.broadcast(&Msg::GetBlock{hash:h},None);}}}
+        // Every child refused, or none taken: the pin goes with this import, so none outlives a release.
+        self.unpin(&hash);
         Ok(new_head)
     }
+    /// Network convergence hardening (B3): a non-canonical block whose orphan children wait here keeps its state until
+    /// its children are taken. Before, a valid lighter branch released from the orphan pool lost each block's state to
+    /// `settle` (it ranks below side_max heavier side states) before its child was validated; every child then drew a
+    /// deep rebuild of the branch so far from the unsolicited bucket, and the block after the REBUILD_BURST-th was dropped
+    /// with the rest stranded (tests/orphan_release.rs). The pin is one entry of the protected set, which settle ranks
+    /// first and the side cap exempts:
+    /// - ONE pin node-wide (`orphan_pin`): it moves to the newest released block with children waiting, so a branch
+    ///   released in order keeps exactly its next parent's state; a parent whose pin moved on to a child's subtree gets
+    ///   no new one (its later children draw a charged rebuild, as before). Junk siblings cannot hold several pins.
+    /// - Never at a sync session's expense: taken only while the protected side states that keep a state, plus the pin,
+    ///   fit within side_max, so settle never prunes a protected (session) state for it; never over a block a session
+    ///   protects (that protection is left as it is), and within protect_max.
+    /// - settle still keeps at most side_max states (the pin only chooses which): a pin displaces at most one
+    ///   unprotected side state at a time, rebuilt on demand (charged as before).
+    /// - Released (`unpin`) right before the block's last child is imported (no settle runs between the release and that
+    ///   child's validation, so the state is still there when it is read; the child's own settle may then prune it),
+    ///   and again when the block's import returns, on every path.
+    fn pin_for_release(&mut self,hash:[u8;32]){
+        if self.chain.is_canonical(&hash)||!self.orphans.contains_key(&hash)||self.chain.protect.contains(&hash){return}
+        if let Some(old)=self.orphan_pin.take(){self.chain.protect.remove(&old);}
+        if self.chain.protect.len()>=self.chain.protect_max(){return}
+        let held=self.chain.protect.iter().filter(|h|!self.chain.is_canonical(h)&&self.chain.blocks.get(*h).is_some_and(|e|!e.pruned)).count();
+        if held>=self.chain.spec.local().side_max as usize{return}
+        self.chain.protect.insert(hash);self.orphan_pin=Some(hash);
+    }
+    fn unpin(&mut self,hash:&[u8;32]){if self.orphan_pin==Some(*hash){self.orphan_pin=None;self.chain.protect.remove(hash);}}
     /// Bounded orphan store (A05): per parent, parent keys and bytes; the oldest parent goes first.
     fn add_orphan(&mut self,parent:[u8;32],b:Block){
         let hash=b.hash();let size=b.header.encoded.len()+b.body.txs.iter().chain(b.body.evidence.iter()).map(|x|x.len()).sum::<usize>();

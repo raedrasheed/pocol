@@ -3,6 +3,7 @@
 //! state, the canonical bodies and their receipts (the charged log bytes), not read from the node's incremental summary
 //! or counters. And a publication of the shipped Website contract adds what the extension publisher's pre-check expects.
 //! Private fixture chains.
+#[path="support/ports.rs"] mod ports;
 use std::collections::HashMap;
 use std::io::{Read,Write};
 use pocold::{chain::{Chain,Spec},node::{Config,Limits,Node},types::*,hashes};
@@ -133,7 +134,7 @@ fn rpc_tcp(port:u16,body:&str)->Value{
         assert!(t.elapsed()<std::time::Duration::from_secs(20),"the RPC socket did not answer");std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
-fn free_port()->u16{std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()}
+fn free_port()->u16{ports::reserve()}
 
 #[test] fn pocol_get_caps_counts_the_head_branch_on_a_v3_genesis(){
     let c=cfg();let mut h=net(&c);let (mut n,d)=node(&c,"v3",None);

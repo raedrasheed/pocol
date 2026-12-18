@@ -164,6 +164,8 @@ jobs:
         run: node --test deploy/websites/tests/explorer_prod.test.mjs
       - name: Explorer Holders page and Miners map (the bundle edits, the module's checks and formatting) in node
         run: node --test deploy/websites/tests/explorer_insights.test.mjs
+      - name: The explorer smoke's bounded retry of a membership read refused because the chain moved (-32022), deterministic
+        run: node --test deploy/websites/tests/membership_read.test.mjs
       # publisher_test.mjs pins the explorer snapshot's file and chunk counts (its S1 include list, assets/pocol-insights.js
       # among them), so a change of the snapshot alone is checked here as well.
       - name: Explorer S1 publication plan (the extension publisher's file and chunk counts of the explorer snapshot)
