@@ -145,10 +145,12 @@ internal static class PresenceDownloaderTests {
   Check(w.Fetch.Urls.Count==1,"a persistent marker or status polling caused a download");
   // A restart (a new downloader) before the next permitted time: nothing.
   w.New();w.Snap(Open(U1));w.Done();Check(w.Fetch.Urls.Count==1,"a restart bypassed the wait");
-  // After the wait (the clock moved on): 2 h, 4, 8, 12, 12.
+  // After the wait (the clock moved on): 2 h, 4, 8, 12, 12. Each step moves the clock past the longest wait the
+  // last pass can have set (12 h plus up to 10% jitter = 13.2 h), as the Android test does. A 13 h step fell inside
+  // a 12 h wait whose jitter drew more than 1 h (1 run in 6): the next pass was then rightly skipped, and the check failed.
   double[] want={2,4,8,12,12};
   for(int k=0;k<want.Length;k++){
-   w.Clock.WallOffset+=13*3600;w.New();w.Snap(Open(U1));w.Done();now=w.Clock.WallSeconds();
+   w.Clock.WallOffset+=14*3600;w.New();w.Snap(Open(U1));w.Done();now=w.Clock.WallSeconds();
    sc=PresenceSchedule.Load(Path.Combine(w.Home,PresenceFiles.Schedule),now,w.Tune,out m);
    Check(sc.Next>=now+want[k]*3600&&sc.Next<=now+want[k]*3600*1.1+5,"wait "+want[k]+" h: "+w.Schedule());
   }
