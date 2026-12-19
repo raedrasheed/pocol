@@ -81,6 +81,9 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/old-admission" "$OLD_ADMISSION_COMMIT"
           CARGO_TARGET_DIR="$RUNNER_TEMP/old-target" cargo +1.99.1 build --locked --release --bins --manifest-path "$RUNNER_TEMP/old-admission/prototypes/pocold/Cargo.toml"
           POCOL_OLD_BIN_DIR="$RUNNER_TEMP/old-target/release" python3 -B prototypes/pocold/tests/e2e_admission_interop.py
+      - name: Frozen tips and convergence, the verdicts on synthetic chains (a legitimate equal-work tie passes; a missing branch, a wrong work and a persistent disagreement fail)
+        shell: bash
+        run: python3 -B prototypes/pocold/tests/e2e_devnet.py --self-test
       - name: Three-node sync, late join, partition and heal, crash and replay, malicious peer, convergence
         shell: bash
         env:

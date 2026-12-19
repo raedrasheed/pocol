@@ -36,14 +36,17 @@ Gates exercised (LOCAL-DEVNET-PLAN.md LP5/LP7):
   * relay and Status refresh: a listening test peer receives every block a imported from the relay
     peer, and a second Hello on that connection claiming more work starts a session (review R4-2)
   * convergence: identical canonical hash, stateRoot and receiptsRoot at every confirmed height on
-    every node while mining; after the miners stop, the frozen tips have one totalWork and the
-    canonical chains agree up to at most one block below the heads; full restart replays to the
+    every node while mining; after the miners stop, the frozen tips have one totalWork, each the W
+    computed here, an identical canonical prefix at every shared height, and every node stores every
+    other node's head (an equal-work tie of any depth, consensus.md §9; the depth is printed as
+    FROZEN SPLIT); once mining resumes, one canonical hash/stateRoot/receiptsRoot at every height
+    1..H (H = highest frozen head + kSafe) and each head's W again; full restart replays to the
     same head
 Every wait is bounded, names what it waited for and prints how long it took. Exit status 0 only if
 every check passes. POCOLD selects the pocold binary; pocol-sign is taken from the same directory
 (or POCOL_SIGN).
 """
-import contextlib, io, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import ast, contextlib, inspect, io, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import devnet as dn
@@ -61,17 +64,18 @@ LEAD, PAUSE = 4, 120
 # D133 once one branch is extended first).
 CONFIRM = 6
 
-def waited(pred, timeout, what=None):
-    t = time.time(); met = False
-    while time.time() - t < timeout:
+def waited(pred, timeout, what=None, clock=time.time, sleep=time.sleep):
+    # clock/sleep: the real ones, except in --self-test, which drives a controlled clock (no real waiting).
+    t = clock(); met = False
+    while clock() - t < timeout:
         try:
             if pred(): met = True; break
         except Exception: pass
-        time.sleep(0.5)
-    if what: print(f"WAIT {what}: {'met' if met else 'NOT met'} after {time.time()-t:.1f}s (bound {timeout}s)", flush=True)
+        sleep(0.5)
+    if what: print(f"WAIT {what}: {'met' if met else 'NOT met'} after {clock()-t:.1f}s (bound {timeout}s)", flush=True)
     return met
-def wait(pred, timeout, what):
-    if not waited(pred, timeout, what): raise AssertionError(f"timeout waiting for {what}")
+def wait(pred, timeout, what, clock=time.time, sleep=time.sleep):
+    if not waited(pred, timeout, what, clock, sleep): raise AssertionError(f"timeout waiting for {what}")
 
 def st(i): return dn.rpc(8540 + i, "pocol_status")
 def h(i): return st(i)["head"]["height"]
@@ -176,6 +180,154 @@ def pywork(i, top):
         w = 2**256 // (target_of(i, n) + 1); total += w; b = dn.rpc(8540 + i, "eth_getBlockByNumber", [hex(n), False])
         if bad is None and (int(b["difficulty"], 16) != w or int(b["totalDifficulty"], 16) != total): bad = n
     return total, bad
+
+def triple(i, n):
+    """Node i's canonical (hash, stateRoot, receiptsRoot) at height n, or None."""
+    b = dn.rpc(8540 + i, "eth_getBlockByNumber", [hex(n), False])
+    return b and (b["hash"], b["stateRoot"], b["receiptsRoot"])
+
+def frozen_verdicts(heads, triple_at, stored, work_of):
+    """The frozen-tips verdicts, independent of RPC (`--self-test` drives them with synthetic chains). heads[i]: node
+    i's head {"hash", "number", "work"}; triple_at(i, n): node i's canonical (hash, stateRoot, receiptsRoot) at n, or
+    None; stored(i, hash): whether node i holds that block; work_of(i, top): (W computed here from node i's committed
+    targets over 1..top, the first height where the node's own difficulty or totalDifficulty differs, or None) (pywork).
+    Returns the verdicts, each (ok, detail), and the measured split: the lowest head, the last height every node
+    shares, and the equal-work divergence depth (lowest head - shared). A split of any depth is a legitimate frozen
+    state (consensus.md §9: an equal-work tie is broken locally) only as a TIE: equal work, the W computed here, one
+    shared prefix, and every node storing every other node's head."""
+    n = len(heads)
+    pw = [work_of(i, heads[i]["number"]) for i in range(n)]
+    low = min(t["number"] for t in heads)
+    shared = next(k for k in range(low, -1, -1) if k == 0 or len({(triple_at(i, k) or (None,))[0] for i in range(n)}) == 1)
+    mism = [k for k in range(1, shared + 1) if triple_at(0, k) is None or len({triple_at(i, k) for i in range(n)}) != 1]
+    missing = [(i, j) for i in range(n) for j in range(n) if heads[j]["hash"] != heads[i]["hash"] and not stored(i, heads[j]["hash"])]
+    split = {"lowestHead": low, "highestHead": max(t["number"] for t in heads), "shared": shared, "depth": low - shared,
+             "siblings": len({t["hash"] for t in heads}) > 1}
+    return {"same_work": (len({t["work"] for t in heads}) == 1, [t["work"] for t in heads]),
+            "work": (all(bad is None and w == heads[i]["work"] for i, (w, bad) in enumerate(pw)), [bad for _, bad in pw]),
+            "prefix": (not mism, mism[:5]),
+            "tie": (not missing, missing)}, split
+
+RESUMED_WORK_WAIT = 60  # seconds: the bound for one totalWork once mining has stopped again
+
+def resumed_work(tips, work_of, clock=time.time, sleep=time.sleep):
+    """The work re-check once mining has stopped again, independent of RPC (`--self-test` drives this same function
+    with synthetic nodes and a controlled clock). tips(): every node's head {"hash", "number", "work"}; work_of(i, top):
+    as in frozen_verdicts (pywork). One totalWork is REQUIRED first, through the enforcing wait (it raises on timeout),
+    so nodes whose own chains are internally consistent but whose totalWork differs can never reach the per-head check
+    below (PR #143 review: the bounded wait's result was ignored). Then each head's totalWork must be the W computed
+    here. Returns (heads, per-node (W, first bad height), verdict)."""
+    def works(ts): return [hex(t["work"]) for t in ts]
+    try: wait(lambda: len({t["work"] for t in tips()}) == 1, RESUMED_WORK_WAIT, "one totalWork once mining has stopped again", clock, sleep)
+    except AssertionError as e:
+        try: last = works(tips())
+        except Exception as r: last = f"unreadable: {r!r}"[:200]
+        raise AssertionError(f"{e}; totalWork a/b/c at the timeout: {last}") from None
+    now = tips(); pw = [work_of(i, now[i]["number"]) for i in range(len(now))]
+    return now, pw, all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw))
+
+def first_disagreement(n_max, triple_at, nodes):
+    """The first height 1..n_max at which the nodes' canonical triples differ (or one is missing), or None."""
+    for k in range(1, n_max + 1):
+        ts = [triple_at(i, k) for i in range(nodes)]
+        if ts[0] is None or len(set(ts)) != 1: return k
+    return None
+
+def self_test():
+    """The frozen-tips verdicts and the convergence check on synthetic chains (no binaries, no network): 3 positive
+    checks (a legitimate equal-work tie five blocks deep passes; the replaced one-block tolerance rejected it; a chain
+    converged after mining resumes passes) and 7 negative controls, each of which must fail exactly its own verdict:
+    a missing head, a head's wrong work, a block off its committed target, unequal frozen work, a shared height with
+    another stateRoot, a disagreement that persists after mining resumes, a node short of H. Then the work re-check
+    once mining has stopped again (resumed_work, under a controlled clock): A persistently unequal totalWork fails at
+    the 60 s bound, B temporarily unequal passes, C immediately equal passes without waiting, D unequal fails although
+    each node's own work is consistent, E equal work with a block off its target fails, F the live run calls it."""
+    W = 1000
+    def chains(c_branch, top=106, fork=101, c_top=None):
+        # a and b on branch A from fork+1, c on `c_branch` (A or B); the prefix 1..fork shared.
+        def t(i, k):
+            br = c_branch if i == 2 else "A"
+            if k > (c_top if (i == 2 and c_top) else top): return None
+            return (f"0x{k}", f"s{k}", f"r{k}") if k <= fork else (f"0x{br}{k}", f"s{br}{k}", f"r{br}{k}")
+        return t
+    heads = [{"hash": "0xA106", "number": 106, "work": 106 * W}, {"hash": "0xA106", "number": 106, "work": 106 * W}, {"hash": "0xB106", "number": 106, "work": 106 * W}]
+    every = lambda i, hsh: True
+    honest = lambda i, top: (top * W, None)
+    checks = {}
+    # Each negative control must fail its own verdict and only that one (so it cannot pass for another reason).
+    def only(v, failing):
+        return all(ok is (name != failing) for name, (ok, _) in v.items())
+    v, split = frozen_verdicts(heads, chains("B"), every, honest)
+    checks["a legitimate equal-work tie 5 blocks deep passes every frozen verdict"] = all(ok for ok, _ in v.values()) and split["depth"] == 5 and split["shared"] == 101
+    checks["the replaced one-block tolerance rejected that legitimate tie"] = not (split["shared"] >= split["lowestHead"] - 1)
+    v, _ = frozen_verdicts(heads, chains("B"), lambda i, hsh: not (i == 2 and hsh == "0xA106"), honest)
+    checks["negative control 1: a node missing another's head fails the tie verdict (only)"] = only(v, "tie") and v["tie"][1] == [(2, 0), (2, 1)]
+    v, _ = frozen_verdicts(heads, chains("B"), every, lambda i, top: (top * W + (1 if i == 1 else 0), None))
+    checks["negative control 2: a head whose work is not the W computed here fails the work verdict (only)"] = only(v, "work")
+    v, _ = frozen_verdicts(heads, chains("B"), every, lambda i, top: (top * W, 50 if i == 0 else None))
+    checks["negative control 3: a block whose difficulty differs from its committed target fails the work verdict (only)"] = only(v, "work") and v["work"][1] == [50, None, None]
+    unequal = [dict(heads[0]), dict(heads[1]), dict(heads[2], work=106 * W + 1)]
+    v, _ = frozen_verdicts(unequal, chains("B"), every, lambda i, top: (unequal[i]["work"], None))
+    checks["negative control 4: unequal frozen work fails the same-work verdict (only)"] = only(v, "same_work")
+    bad = chains("B")
+    v, _ = frozen_verdicts(heads, lambda i, k: (bad(i, k)[0], "s-other", bad(i, k)[2]) if (i == 2 and k == 50) else bad(i, k), every, honest)
+    checks["negative control 5: a shared height with another stateRoot fails the prefix verdict (only)"] = only(v, "prefix") and v["prefix"][1] == [50]
+    H = 106 + 6
+    checks["negative control 6: a disagreement that persists after mining resumes fails convergence"] = first_disagreement(H, chains("B", top=H), 3) == 102
+    checks["negative control 7: a node that does not reach H fails convergence"] = first_disagreement(H, chains("A", top=H, c_top=H - 2), 3) == H - 1
+    checks["a chain converged after mining resumes passes"] = first_disagreement(H, chains("A", top=H), 3) is None
+    # The work re-check once mining has stopped again (resumed_work, the function the live run calls), on synthetic
+    # nodes with a controlled clock: the real enforcing wait runs, but each 0.5 s poll advances the clock, not time.
+    class Clock:
+        def __init__(self): self.t = 0.0; self.sleeps = 0
+        def time(self): return self.t
+        def sleep(self, s): self.t += s; self.sleeps += 1
+    def node(work, number=118): return {"hash": f"0x{work:x}", "number": number, "work": work}
+    def run(tips_at, work_of):
+        """resumed_work on nodes whose heads depend on the controlled time; returns (outcome, clock, work_of calls,
+        printed diagnostics). outcome: ("pass"|"fail", verdict or the AssertionError text)."""
+        c, calls, out = Clock(), [], io.StringIO()
+        def counted(i, top): calls.append((i, top)); return work_of(i, top)
+        with contextlib.redirect_stdout(out):
+            try: _, _, verdict = resumed_work(lambda: tips_at(c.t), counted, c.time, c.sleep); res = ("pass", verdict)
+            except AssertionError as e: res = ("fail", str(e))
+        return res, c, calls, out.getvalue()
+    own = lambda ts: (lambda i, top: (ts[i]["work"], None))  # every node's own chain internally consistent
+    unequal = [node(5000), node(5000), node(5001)]
+    res, c, calls, out = run(lambda t: unequal, own(unequal))
+    checks["work A: persistently unequal totalWork fails when the 60 s wait expires, before any per-head check"] = (
+        res[0] == "fail" and "timeout waiting for one totalWork once mining has stopped again" in res[1] and "0x1389" in res[1]
+        and RESUMED_WORK_WAIT <= c.t < RESUMED_WORK_WAIT + 1 and calls == [] and "NOT met after 60.0s (bound 60s)" in out)
+    later = [node(5001), node(5001), node(5001)]
+    res, c, calls, out = run(lambda t: unequal if t < 20 else later, own(later))
+    checks["work B: temporarily unequal totalWork passes once equal within the wait"] = (
+        res == ("pass", True) and 20 <= c.t < 21 and sorted(calls) == [(0, 118), (1, 118), (2, 118)] and "met after 20.0s" in out)
+    res, c, calls, out = run(lambda t: later, own(later))
+    checks["work C: immediately equal totalWork passes with no waiting"] = res == ("pass", True) and c.t == 0 and c.sleeps == 0 and sorted(calls) == [(0, 118), (1, 118), (2, 118)]
+    # D: the odd node in every position (a, b, c), each node's own chain internally consistent.
+    odd = [[node(5001 if k == j else 5000) for k in range(3)] for j in range(3)]
+    alone = all(own(u)(i, t["number"]) == (t["work"], None) for u in odd for i, t in enumerate(u))  # the per-head check alone
+    rr = [run(lambda t, u=u: u, own(u)) for u in odd]
+    checks["work D: unequal totalWork fails although every node's own work is internally consistent (odd node a, b or c)"] = (
+        alone and all(r[0][0] == "fail" and r[2] == [] for r in rr))
+    # E: equal totalWork, but on one node (a, b or c) a block off its committed target, or W unequal to its totalWork.
+    ee = [run(lambda t: later, lambda i, top, j=j: (5001, 7 if i == j else None)) for j in range(3)]
+    ee += [run(lambda t: later, lambda i, top, j=j: (5000 if i == j else 5001, None)) for j in range(3)]
+    checks["work E: equal totalWork still fails the per-head check on any node off its target or its W"] = all(r[0] == ("pass", False) and r[1].t == 0 for r in ee)
+    # F: main's code (parsed, so comments do not count) calls resumed_work as a plain statement, and no longer holds
+    # the replaced inline wait.
+    try: tree = ast.parse(inspect.getsource(main))
+    except (OSError, TypeError, SyntaxError): tree = None
+    def guarded(n):  # inside an `if`/`while` whose test is a constant (e.g. `if False:`)
+        return any(isinstance(p, (ast.If, ast.While)) and isinstance(p.test, ast.Constant) and n in ast.walk(p) for p in ast.walk(tree))
+    calls_rw = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "resumed_work"] if tree else []
+    code = ast.unparse(tree) if tree else ""
+    checks["work F: the live run's work re-check goes through resumed_work"] = (
+        len(calls_rw) == 1 and not guarded(calls_rw[0]) and "resumed_work(lambda: [tip(i) for i in range(3)], pywork)" in code
+        and "one totalWork once mining has stopped again" not in code)
+    ok = all(checks.values())
+    print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains", "checks": checks}))
+    return 0 if ok else 1
 
 def main():
     busy = [p for p in (30300, 30301, 30302, 30303, 30305, 8540, 8541, 8542, 8543, 8544, 8545) if port_open(p)]
@@ -497,25 +649,56 @@ def main():
         signed = sum(1 for b in blocks if b["pocol"]["signed"])
         ok("signed and fallback templates both occur", 0 < signed < top, f"signed={signed}/{top}")
         # Frozen tips: the miners stop and a, b and c restart connected without miners, so no tip can
-        # move. They must reach one totalWork (each holds a most-work tip, consensus.md:209), and their
-        # canonical chains must agree up to the last height all share, at most one block below the
-        # lowest head: two equal-work siblings may stay apart (D133's tie-break is local).
+        # move. They must reach one totalWork (each holds a most-work tip, consensus.md:209), each head's work
+        # must be the W computed here, and their canonical chains must be identical at every height all share.
+        # Two equal-work siblings may stay apart while no block extends them, at any depth (D133's tie-break is
+        # local, consensus.md §9; run 3 of 2026-12-09 and CI 2026-12-10 froze two blocks apart): what the frozen
+        # state must show is a TIE, every node storing every other node's head, not a missing branch. Convergence
+        # is then checked where the protocol promises it, once mining resumes (below).
         stop_nodes(L)
         for l in L: run_node(l, miner=False)
         same = waited(lambda: len({tip(i)["work"] for i in range(3)}) == 1, 60, "one totalWork on the frozen tips")
+        # A sibling head whose relay was cut by the stop reaches the other nodes only through the restart's sync
+        # session, which runs asynchronously: wait for it (bounded) before the tie verdict reads the stores.
+        def all_heads_stored():
+            hs = [tip(i)["hash"] for i in range(3)]
+            return all(hs[j] == hs[i] or blk(i, hs[j]) is not None for i in range(3) for j in range(3))
+        waited(all_heads_stored, 60, "every node storing every other node's frozen head")
         heads = [tip(i) for i in range(3)]
-        ok("frozen tips: a, b and c reach the same totalWork", same, f"heads a/b/c={[short(t) for t in heads]}")
-        pw = [pywork(i, heads[i]["number"]) for i in range(3)]
+        v, frozen_split = frozen_verdicts(heads, triple, lambda i, hsh: blk(i, hsh) is not None, pywork)
+        # The equal-work divergence depth, measured and kept (printed, and in the result line): how far below the lowest
+        # frozen head the nodes' canonical chains part.
+        print("FROZEN SPLIT " + json.dumps(dict(frozen_split, heads=[short(t) for t in heads])), flush=True)
+        ok("frozen tips: a, b and c reach the same totalWork", same and v["same_work"][0], f"heads a/b/c={[short(t) for t in heads]}")
         ok("frozen tips: each head's totalWork is the W computed here from the committed targets of its canonical chain",
-           all(bad is None and w == heads[i]["work"] for i, (w, bad) in enumerate(pw)), f"first mismatch a/b/c: {[bad for _, bad in pw]}")
-        low = min(t["number"] for t in heads)
-        shared = next(n for n in range(low, -1, -1) if len({canon(i, n) for i in range(3)}) == 1)
-        mism = []
-        for n in range(1, shared + 1):
-            bs = [dn.rpc(8540 + i, "eth_getBlockByNumber", [hex(n), False]) for i in range(3)]
-            if not all((b["hash"], b["stateRoot"], b["receiptsRoot"]) == (bs[0]["hash"], bs[0]["stateRoot"], bs[0]["receiptsRoot"]) for b in bs): mism.append(n)
-        ok(f"frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..{shared}, at most one block below the lowest head",
-           not mism and shared >= low - 1, f"lowest head h={low}; heads {'identical' if len({t['hash'] for t in heads}) == 1 else 'equal-work siblings'}; {str(mism[:5])}")
+           v["work"][0], f"first mismatch a/b/c: {v['work'][1]}")
+        ok(f"frozen tips: identical canonical hash/stateRoot/receiptsRoot at every shared height 1..{frozen_split['shared']}", v["prefix"][0],
+           f"lowest head h={frozen_split['lowestHead']}; heads {'equal-work siblings' if frozen_split['siblings'] else 'identical'}; divergence depth {frozen_split['depth']}; {v['prefix'][1]}")
+        ok("frozen tips: every node stores every other node's head (an equal-work tie, not a missing branch)", v["tie"][0],
+           f"divergence depth {frozen_split['depth']} (split below h={frozen_split['shared'] + 1}); missing {[f'{L[i]} lacks {L[j]}' for i, j in v['tie'][1]]}")
+        # Convergence after mining resumes (replaces the old one-block tolerance with a stronger check): the miners
+        # restart; ONE target height is fixed now, kSafe above the highest frozen head (the nodes' own local
+        # confirmation depth, consensus.md §12; never finality), and within a bounded wait every node must report the
+        # same hash, stateRoot and receiptsRoot at EVERY height 1..H, the frozen split's heights included, with each
+        # head's totalWork again the W computed here.
+        k_safe = st(0)["retention"]["kSafe"]
+        top = max(t["number"] for t in heads); H = top + k_safe
+        stop_nodes(L)
+        for l in L: run_node(l)
+        grown = waited(lambda: min(h(i) for i in range(3)) >= H + k_safe, 240, f"every node {k_safe} blocks above the fixed height {H}")
+        agree_to = lambda n_max: first_disagreement(n_max, triple, 3)
+        converged = grown and waited(lambda: agree_to(H) is None, 120, f"one canonical chain to the fixed height {H}")
+        first = agree_to(H)
+        ok(f"mining resumed: one canonical hash/stateRoot/receiptsRoot at every height 1..{H} on a, b and c (frozen heads {[short(t) for t in heads]})",
+           grown and converged and first is None, f"first disagreement at h={first}; heads {[short(tip(i)) for i in range(3)]}")
+        # The miners stop again, for the work re-check (pywork walks the chain block by block, so the chain must not
+        # move while it runs, as for the frozen check above) and for the restart and replay checks below.
+        stop_nodes(L)
+        for l in L: run_node(l, miner=False)
+        # Enforced: a timeout raises (the run fails with the three totalWork values) before the per-head check.
+        now, pw, work_ok = resumed_work(lambda: [tip(i) for i in range(3)], pywork)
+        ok("mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain",
+           work_ok, f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
         # Full restart: deterministic replay. Each journal is replayed by a fresh process with no
         # peers and no miner; the replayed canonical chain must contain the live head observed
         # before the stop (a block imported between that read and SIGTERM may extend it), with the
@@ -539,7 +722,7 @@ def main():
             st1 = subprocess.run([dn.BIN, "status", "--network", net, "--data", os.path.join(work, "data", l)] + dn.EXTRA, capture_output=True, text=True, check=True).stdout
             st2 = subprocess.run([dn.BIN, "status", "--network", net, "--data", os.path.join(work, "data", l)] + dn.EXTRA, capture_output=True, text=True, check=True).stdout
             ok(f"two independent replays of {l} agree", json.loads(st1)["head"] == json.loads(st2)["head"] and json.loads(st1)["head"]["hash"] == rhead["hash"], json.loads(st1)["head"]["hash"][:14])
-        print(json.dumps({"result": "PASS", "checks": len(checks), "elapsed_s": round(time.time() - t_start), "work": work}))
+        print(json.dumps({"result": "PASS", "checks": len(checks), "elapsed_s": round(time.time() - t_start), "work": work, "frozenSplit": frozen_split}))
         return 0
     except BaseException as e:  # B1: an interrupted run (a CI cancel) keeps its evidence too, and still exits 1
         error = e
@@ -562,4 +745,4 @@ def main():
     return 1
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(self_test() if sys.argv[1:] == ["--self-test"] else main())
