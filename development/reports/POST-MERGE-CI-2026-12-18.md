@@ -279,3 +279,64 @@ Live runs of this branch on the binaries built from `21ad7cec` (the node sources
 
 - **Opening the PRs.** GitHub API access to raedrasheed/pocol is not available in this environment, so the owner opens them from the pushed branches.
 - **Merging.** That is the owner's decision.
+
+### 8.5 PR #143 review correction (2026-12-19): the equal-work wait is enforced
+
+**Finding** (Codex, at `9db1ab82`, line 627; reproduced with synthetic unequal-work nodes):
+- After mining resumed and stopped again, the bounded wait `waited(... one totalWork ..., 60, ...)` discarded its result.
+- On a timeout, the per-head check still ran. It compares each node only with the W of its own chain, so nodes with unequal but internally consistent totalWork passed it: `NOT met after 60.0s`, then `individual check: True`.
+- **Confirmed:** `waited()` returns a boolean and never raises; `wait()` raises `AssertionError` on timeout.
+- **Audit of the file's other discarded `waited()` results:** each is followed by a check that re-asserts the same condition. Line 331 re-asserts identical receipts, line 351 one new reject entry, and line 595 the tie verdict. This was the only one that did not.
+
+**Change** (`prototypes/pocold/tests/e2e_devnet.py` only, test code):
+- The re-check is now `resumed_work(tips, work_of, clock, sleep)`, which the live run calls.
+- It requires one totalWork through the enforcing `wait()`, with the same 60 s bound (`RESUMED_WORK_WAIT`).
+- On a timeout it raises with the three totalWork values (`timeout waiting for one totalWork once mining has stopped again; totalWork a/b/c at the timeout: [...]`), so the per-head check cannot run.
+- After the wait it runs the per-head check unchanged.
+- `waited()`/`wait()` gained optional `clock`/`sleep` parameters, defaulting to the real ones, so that every existing caller behaves as before.
+- The live check's name and condition are unchanged: 47 checks, the same names as before the correction.
+
+**New self-test cases** (controlled clock, no real waiting; the self-test takes about 0.1 s). There are 6, so the self-test now has 16 cases: the 10 earlier ones unchanged, plus these.
+
+| Case | Input | Required outcome |
+|---|---|---|
+| A | persistently unequal totalWork | fails at the 60 s bound, with the totalWork values and `NOT met after 60.0s`, before any per-head check |
+| B | unequal until 20 s, then equal | passes at 20 s, with each node checked at its own height |
+| C | equal at once | passes, with no waiting |
+| D | unequal with the odd node a, b or c, each node's own work internally consistent | fails every time, before any per-head check |
+| E | equal totalWork, but one node (a, b or c) has a block off its target or a W unequal to its totalWork | the per-head check fails |
+| F | main's parsed code | calls `resumed_work` once, unguarded, and no longer holds the replaced inline wait |
+
+**Reverting the correction fails the tests.** All 17 mutants were caught:
+- the correction reverted to an ignored `waited()` (A, D fail);
+- the live path restored to `9db1ab82`'s inline code (F);
+- the timeout cut to 30 s (A);
+- the per-head check dropped (E);
+- wait predicates covering only two nodes (D);
+- the per-head check without the W equality, or skipping a node (E);
+- the wrong height passed to `work_of` (B, C);
+- `work_of` called before the wait (A–D);
+- the diagnostics dropped (A);
+- the call commented out or behind `if False:` with the old code restored (F);
+- `wait()` not raising (A, D).
+- An independent review raised four test gaps. Three were confirmed minor and one was rejected as fail-safe. All four were covered before the final runs.
+
+**Live runs on the corrected code** (the binaries built from `21ad7cec`; main `1a6d30b9` has the same node sources). Runs 13–17 used the correction before the self-test was strengthened; runs 18–21 used the final file. The live path is identical in both.
+
+| Run | Frozen depth (shared) | Tie | Frozen W and roots | Converged 1..H after resuming | One totalWork, then each W | Receipts | Replay | Result |
+|---|---|---|---|---|---|---|---|---|
+| 13 | 0 (106) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 14 | 1 (105) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 15 | 0 (113) | pass | pass | 1..119 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 16 | 1 (105) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 17 | 0 (107) | pass | pass | 1..113 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 18 | 0 (106) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 19 | 0 (106) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 20 | 1 (105) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 21 | **2** (104) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+
+- "Roots" means the identical canonical hash, stateRoot and receiptsRoot at every shared frozen height, and at every height 1..H after resuming.
+- "Replay" covers the restart and deterministic replay of a, b and c, plus two independent replays of each.
+- Run 21 froze a split that the removed one-block clause would have failed.
+- No genuine convergence failure occurred. Together with §8.2 there are 21 live runs of this branch, all passing.
+- GitHub CI on the pushed commit cannot be read from the environment where this was prepared; the PR shows it.

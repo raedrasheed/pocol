@@ -77,7 +77,7 @@ Branch `claude/frozen-tips-convergence`. It was written on main `adc74c60`. Main
    - 240 s for every node to be kSafe blocks above H;
    - then 120 s for agreement.
    Every node must report the same (hash, stateRoot, receiptsRoot) at **every height 1..H**, the heights where the frozen tips differed included.
-6. Each head's totalWork is again the independently computed W. This is checked after the miners stop again and the nodes report one totalWork (bounded wait, 60 s), so the chain cannot move while the re-check walks it block by block.
+6. Each head's totalWork is again the independently computed W. This is checked after the miners stop again. One totalWork is required first: an enforcing wait (60 s) fails the run on timeout, reporting the three totalWork values, so the per-head check never runs on unequal work. The chain then cannot move while the re-check walks it block by block (PR #143 review, 2026-12-19; `resumed_work`).
 
 **Then the existing checks.** With the miners stopped, the existing restart and deterministic-replay checks run unchanged.
 
@@ -150,6 +150,7 @@ Branch `claude/frozen-tips-convergence`. It was written on main `adc74c60`. Main
   - the work re-check after resuming ran while the miners were still mining, so a reorganization during its block-by-block walk could fail it on a legitimate chain; it now runs once the miners have stopped again (item 6);
   - the tie verdict was read without a wait, while a sibling head may still be arriving through the restart's sync session; it now follows a bounded wait (item 3).
   - The module docstring now describes the replacement instead of the removed clause.
+- **PR #143 review correction (2026-12-19).** The wait for one totalWork before the work re-check discarded its result, so on a timeout the per-head check could pass for unequal work. It is now enforced (item 6), with 6 new self-test cases (16 in all) and 9 further live runs, all PASS (`POST-MERGE-CI-2026-12-18.md` §8.5).
 
 ## 9. Decision
 

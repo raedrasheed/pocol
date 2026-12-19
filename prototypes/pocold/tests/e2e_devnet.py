@@ -46,7 +46,7 @@ Every wait is bounded, names what it waited for and prints how long it took. Exi
 every check passes. POCOLD selects the pocold binary; pocol-sign is taken from the same directory
 (or POCOL_SIGN).
 """
-import contextlib, io, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import ast, contextlib, inspect, io, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import devnet as dn
@@ -64,17 +64,18 @@ LEAD, PAUSE = 4, 120
 # D133 once one branch is extended first).
 CONFIRM = 6
 
-def waited(pred, timeout, what=None):
-    t = time.time(); met = False
-    while time.time() - t < timeout:
+def waited(pred, timeout, what=None, clock=time.time, sleep=time.sleep):
+    # clock/sleep: the real ones, except in --self-test, which drives a controlled clock (no real waiting).
+    t = clock(); met = False
+    while clock() - t < timeout:
         try:
             if pred(): met = True; break
         except Exception: pass
-        time.sleep(0.5)
-    if what: print(f"WAIT {what}: {'met' if met else 'NOT met'} after {time.time()-t:.1f}s (bound {timeout}s)", flush=True)
+        sleep(0.5)
+    if what: print(f"WAIT {what}: {'met' if met else 'NOT met'} after {clock()-t:.1f}s (bound {timeout}s)", flush=True)
     return met
-def wait(pred, timeout, what):
-    if not waited(pred, timeout, what): raise AssertionError(f"timeout waiting for {what}")
+def wait(pred, timeout, what, clock=time.time, sleep=time.sleep):
+    if not waited(pred, timeout, what, clock, sleep): raise AssertionError(f"timeout waiting for {what}")
 
 def st(i): return dn.rpc(8540 + i, "pocol_status")
 def h(i): return st(i)["head"]["height"]
@@ -207,6 +208,24 @@ def frozen_verdicts(heads, triple_at, stored, work_of):
             "prefix": (not mism, mism[:5]),
             "tie": (not missing, missing)}, split
 
+RESUMED_WORK_WAIT = 60  # seconds: the bound for one totalWork once mining has stopped again
+
+def resumed_work(tips, work_of, clock=time.time, sleep=time.sleep):
+    """The work re-check once mining has stopped again, independent of RPC (`--self-test` drives this same function
+    with synthetic nodes and a controlled clock). tips(): every node's head {"hash", "number", "work"}; work_of(i, top):
+    as in frozen_verdicts (pywork). One totalWork is REQUIRED first, through the enforcing wait (it raises on timeout),
+    so nodes whose own chains are internally consistent but whose totalWork differs can never reach the per-head check
+    below (PR #143 review: the bounded wait's result was ignored). Then each head's totalWork must be the W computed
+    here. Returns (heads, per-node (W, first bad height), verdict)."""
+    def works(ts): return [hex(t["work"]) for t in ts]
+    try: wait(lambda: len({t["work"] for t in tips()}) == 1, RESUMED_WORK_WAIT, "one totalWork once mining has stopped again", clock, sleep)
+    except AssertionError as e:
+        try: last = works(tips())
+        except Exception as r: last = f"unreadable: {r!r}"[:200]
+        raise AssertionError(f"{e}; totalWork a/b/c at the timeout: {last}") from None
+    now = tips(); pw = [work_of(i, now[i]["number"]) for i in range(len(now))]
+    return now, pw, all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw))
+
 def first_disagreement(n_max, triple_at, nodes):
     """The first height 1..n_max at which the nodes' canonical triples differ (or one is missing), or None."""
     for k in range(1, n_max + 1):
@@ -219,7 +238,10 @@ def self_test():
     checks (a legitimate equal-work tie five blocks deep passes; the replaced one-block tolerance rejected it; a chain
     converged after mining resumes passes) and 7 negative controls, each of which must fail exactly its own verdict:
     a missing head, a head's wrong work, a block off its committed target, unequal frozen work, a shared height with
-    another stateRoot, a disagreement that persists after mining resumes, a node short of H."""
+    another stateRoot, a disagreement that persists after mining resumes, a node short of H. Then the work re-check
+    once mining has stopped again (resumed_work, under a controlled clock): A persistently unequal totalWork fails at
+    the 60 s bound, B temporarily unequal passes, C immediately equal passes without waiting, D unequal fails although
+    each node's own work is consistent, E equal work with a block off its target fails, F the live run calls it."""
     W = 1000
     def chains(c_branch, top=106, fork=101, c_top=None):
         # a and b on branch A from fork+1, c on `c_branch` (A or B); the prefix 1..fork shared.
@@ -254,6 +276,55 @@ def self_test():
     checks["negative control 6: a disagreement that persists after mining resumes fails convergence"] = first_disagreement(H, chains("B", top=H), 3) == 102
     checks["negative control 7: a node that does not reach H fails convergence"] = first_disagreement(H, chains("A", top=H, c_top=H - 2), 3) == H - 1
     checks["a chain converged after mining resumes passes"] = first_disagreement(H, chains("A", top=H), 3) is None
+    # The work re-check once mining has stopped again (resumed_work, the function the live run calls), on synthetic
+    # nodes with a controlled clock: the real enforcing wait runs, but each 0.5 s poll advances the clock, not time.
+    class Clock:
+        def __init__(self): self.t = 0.0; self.sleeps = 0
+        def time(self): return self.t
+        def sleep(self, s): self.t += s; self.sleeps += 1
+    def node(work, number=118): return {"hash": f"0x{work:x}", "number": number, "work": work}
+    def run(tips_at, work_of):
+        """resumed_work on nodes whose heads depend on the controlled time; returns (outcome, clock, work_of calls,
+        printed diagnostics). outcome: ("pass"|"fail", verdict or the AssertionError text)."""
+        c, calls, out = Clock(), [], io.StringIO()
+        def counted(i, top): calls.append((i, top)); return work_of(i, top)
+        with contextlib.redirect_stdout(out):
+            try: _, _, verdict = resumed_work(lambda: tips_at(c.t), counted, c.time, c.sleep); res = ("pass", verdict)
+            except AssertionError as e: res = ("fail", str(e))
+        return res, c, calls, out.getvalue()
+    own = lambda ts: (lambda i, top: (ts[i]["work"], None))  # every node's own chain internally consistent
+    unequal = [node(5000), node(5000), node(5001)]
+    res, c, calls, out = run(lambda t: unequal, own(unequal))
+    checks["work A: persistently unequal totalWork fails when the 60 s wait expires, before any per-head check"] = (
+        res[0] == "fail" and "timeout waiting for one totalWork once mining has stopped again" in res[1] and "0x1389" in res[1]
+        and RESUMED_WORK_WAIT <= c.t < RESUMED_WORK_WAIT + 1 and calls == [] and "NOT met after 60.0s (bound 60s)" in out)
+    later = [node(5001), node(5001), node(5001)]
+    res, c, calls, out = run(lambda t: unequal if t < 20 else later, own(later))
+    checks["work B: temporarily unequal totalWork passes once equal within the wait"] = (
+        res == ("pass", True) and 20 <= c.t < 21 and sorted(calls) == [(0, 118), (1, 118), (2, 118)] and "met after 20.0s" in out)
+    res, c, calls, out = run(lambda t: later, own(later))
+    checks["work C: immediately equal totalWork passes with no waiting"] = res == ("pass", True) and c.t == 0 and c.sleeps == 0 and sorted(calls) == [(0, 118), (1, 118), (2, 118)]
+    # D: the odd node in every position (a, b, c), each node's own chain internally consistent.
+    odd = [[node(5001 if k == j else 5000) for k in range(3)] for j in range(3)]
+    alone = all(own(u)(i, t["number"]) == (t["work"], None) for u in odd for i, t in enumerate(u))  # the per-head check alone
+    rr = [run(lambda t, u=u: u, own(u)) for u in odd]
+    checks["work D: unequal totalWork fails although every node's own work is internally consistent (odd node a, b or c)"] = (
+        alone and all(r[0][0] == "fail" and r[2] == [] for r in rr))
+    # E: equal totalWork, but on one node (a, b or c) a block off its committed target, or W unequal to its totalWork.
+    ee = [run(lambda t: later, lambda i, top, j=j: (5001, 7 if i == j else None)) for j in range(3)]
+    ee += [run(lambda t: later, lambda i, top, j=j: (5000 if i == j else 5001, None)) for j in range(3)]
+    checks["work E: equal totalWork still fails the per-head check on any node off its target or its W"] = all(r[0] == ("pass", False) and r[1].t == 0 for r in ee)
+    # F: main's code (parsed, so comments do not count) calls resumed_work as a plain statement, and no longer holds
+    # the replaced inline wait.
+    try: tree = ast.parse(inspect.getsource(main))
+    except (OSError, TypeError, SyntaxError): tree = None
+    def guarded(n):  # inside an `if`/`while` whose test is a constant (e.g. `if False:`)
+        return any(isinstance(p, (ast.If, ast.While)) and isinstance(p.test, ast.Constant) and n in ast.walk(p) for p in ast.walk(tree))
+    calls_rw = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "resumed_work"] if tree else []
+    code = ast.unparse(tree) if tree else ""
+    checks["work F: the live run's work re-check goes through resumed_work"] = (
+        len(calls_rw) == 1 and not guarded(calls_rw[0]) and "resumed_work(lambda: [tip(i) for i in range(3)], pywork)" in code
+        and "one totalWork once mining has stopped again" not in code)
     ok = all(checks.values())
     print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains", "checks": checks}))
     return 0 if ok else 1
@@ -624,10 +695,10 @@ def main():
         # move while it runs, as for the frozen check above) and for the restart and replay checks below.
         stop_nodes(L)
         for l in L: run_node(l, miner=False)
-        waited(lambda: len({tip(i)["work"] for i in range(3)}) == 1, 60, "one totalWork once mining has stopped again")
-        now = [tip(i) for i in range(3)]; pw = [pywork(i, now[i]["number"]) for i in range(3)]
+        # Enforced: a timeout raises (the run fails with the three totalWork values) before the per-head check.
+        now, pw, work_ok = resumed_work(lambda: [tip(i) for i in range(3)], pywork)
         ok("mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain",
-           all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw)), f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
+           work_ok, f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
         # Full restart: deterministic replay. Each journal is replayed by a fresh process with no
         # peers and no miner; the replayed canonical chain must contain the live head observed
         # before the stop (a block imported between that read and SIGTERM may extend it), with the
