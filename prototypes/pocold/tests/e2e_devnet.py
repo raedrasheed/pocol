@@ -36,8 +36,11 @@ Gates exercised (LOCAL-DEVNET-PLAN.md LP5/LP7):
   * relay and Status refresh: a listening test peer receives every block a imported from the relay
     peer, and a second Hello on that connection claiming more work starts a session (review R4-2)
   * convergence: identical canonical hash, stateRoot and receiptsRoot at every confirmed height on
-    every node while mining; after the miners stop, the frozen tips have one totalWork and the
-    canonical chains agree up to at most one block below the heads; full restart replays to the
+    every node while mining; after the miners stop, the frozen tips have one totalWork, each the W
+    computed here, an identical canonical prefix at every shared height, and every node stores every
+    other node's head (an equal-work tie of any depth, consensus.md §9; the depth is printed as
+    FROZEN SPLIT); once mining resumes, one canonical hash/stateRoot/receiptsRoot at every height
+    1..H (H = highest frozen head + kSafe) and each head's W again; full restart replays to the
     same head
 Every wait is bounded, names what it waited for and prints how long it took. Exit status 0 only if
 every check passes. POCOLD selects the pocold binary; pocol-sign is taken from the same directory
@@ -584,6 +587,12 @@ def main():
         stop_nodes(L)
         for l in L: run_node(l, miner=False)
         same = waited(lambda: len({tip(i)["work"] for i in range(3)}) == 1, 60, "one totalWork on the frozen tips")
+        # A sibling head whose relay was cut by the stop reaches the other nodes only through the restart's sync
+        # session, which runs asynchronously: wait for it (bounded) before the tie verdict reads the stores.
+        def all_heads_stored():
+            hs = [tip(i)["hash"] for i in range(3)]
+            return all(hs[j] == hs[i] or blk(i, hs[j]) is not None for i in range(3) for j in range(3))
+        waited(all_heads_stored, 60, "every node storing every other node's frozen head")
         heads = [tip(i) for i in range(3)]
         v, frozen_split = frozen_verdicts(heads, triple, lambda i, hsh: blk(i, hsh) is not None, pywork)
         # The equal-work divergence depth, measured and kept (printed, and in the result line): how far below the lowest
@@ -611,12 +620,14 @@ def main():
         first = agree_to(H)
         ok(f"mining resumed: one canonical hash/stateRoot/receiptsRoot at every height 1..{H} on a, b and c (frozen heads {[short(t) for t in heads]})",
            grown and converged and first is None, f"first disagreement at h={first}; heads {[short(tip(i)) for i in range(3)]}")
-        now = [tip(i) for i in range(3)]; pw = [pywork(i, now[i]["number"]) for i in range(3)]
-        ok("mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain",
-           all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw)), f"first mismatch a/b/c: {[bad for _, bad in pw]}")
-        # The miners stop again for the restart and replay checks below (each node's live head, then its replay).
+        # The miners stop again, for the work re-check (pywork walks the chain block by block, so the chain must not
+        # move while it runs, as for the frozen check above) and for the restart and replay checks below.
         stop_nodes(L)
         for l in L: run_node(l, miner=False)
+        waited(lambda: len({tip(i)["work"] for i in range(3)}) == 1, 60, "one totalWork once mining has stopped again")
+        now = [tip(i) for i in range(3)]; pw = [pywork(i, now[i]["number"]) for i in range(3)]
+        ok("mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain",
+           all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw)), f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
         # Full restart: deterministic replay. Each journal is replayed by a fresh process with no
         # peers and no miner; the replayed canonical chain must contain the live head observed
         # before the stop (a block imported between that read and SIGTERM may extend it), with the

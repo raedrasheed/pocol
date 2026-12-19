@@ -1,0 +1,666 @@
+{
+ "suite": "e2e_devnet",
+ "work": "/tmp/pocol-e2e-rwvvzf5v",
+ "keptAt": "2026-12-18T180407980888Z",
+ "commit": "21ad7cec62fc5c75f8b296894d07e54a80659fcf",
+ "pocold": {
+  "path": "/home/user/pocol-main/prototypes/pocold/target/release/pocold",
+  "sha256": "efd8dc170c3d17abf968527c6e3667f55562d1a99f066627027630618bd66cd8"
+ },
+ "env": {
+  "POCOLD": "/home/user/pocol-main/prototypes/pocold/target/release/pocold",
+  "POCOL_E2E_KEEP": "/tmp/claude-0/s/669954231330/scratchpad/keep-main-6"
+ },
+ "files": [
+  {
+   "path": "e.log",
+   "bytes": 51855,
+   "sha256": "96e57c112a9125c0a3d9578c8795bb5d6abcadc4e52707a0ef416162d87979dd"
+  },
+  {
+   "path": "b.log",
+   "bytes": 163063,
+   "sha256": "5d4f1da13226db9aa10f25b6c5576369c0238f245efcc5f306f219101e6da840"
+  },
+  {
+   "path": "c.log",
+   "bytes": 187774,
+   "sha256": "40dfc532f785b7e29306b49f588420f95cb6716a3915be482197fda87864dde1"
+  },
+  {
+   "path": "d.log",
+   "bytes": 26128,
+   "sha256": "0b6a4c4be58f9aacc76e7c3942de3404f3aad49b6f04298245e6b74319923850"
+  },
+  {
+   "path": "a.log",
+   "bytes": 138876,
+   "sha256": "65f1054f1fa958d555362b4d26a50e79ff87f3a72b1dfddeec9f0cbf16b83654"
+  },
+  {
+   "path": "pids.json",
+   "bytes": 2,
+   "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  },
+  {
+   "path": "f.log",
+   "bytes": 25545,
+   "sha256": "37a70d0046232f276d73fba0d3cfe090cbf829e4441e7a7025bf3bf41cc16815"
+  },
+  {
+   "path": "net/alloc.json",
+   "bytes": 500,
+   "sha256": "75c162a90e0ddab83fff55d2453d2e2cf477cbc09626e0ef3f0988a54a9c17bb"
+  },
+  {
+   "path": "net/profile.json",
+   "bytes": 987,
+   "sha256": "0bc29ccd70e59ed194deb8bb63656bcba3c61c0f3a086102f15f6a60c564d5da"
+  },
+  {
+   "path": "net/devnet.json",
+   "bytes": 5848,
+   "sha256": "29a594b2638766e9b70812b73eda98f3b58b5c5efde8a8aafa549ef2f8079640"
+  },
+  {
+   "path": "net/genesis.spec.hex",
+   "bytes": 782,
+   "sha256": "fb299026035ef118c5fd8dcd4ec0469bb77c701ef7ee8a2c019cc72d95cced00"
+  },
+  {
+   "path": "data/b/blocks.commit",
+   "bytes": 4160,
+   "sha256": "f2dd7e88245f4d644c9e3163c9e4299892f9377ec27df3f37ac0bdfafd3f48b9"
+  },
+  {
+   "path": "data/b/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/b/signed-a0",
+   "bytes": 6163,
+   "sha256": "20767aea7e0d09f35e8e7c471e442793936666308a320abd6b914061a89e8439"
+  },
+  {
+   "path": "data/b/addrbook",
+   "bytes": 176,
+   "sha256": "74410e2b62696e8705eb9f49b5b13b03b90475fbeba209f7413dc89cde9d2b3f"
+  },
+  {
+   "path": "data/b/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/b/blocks.journal",
+   "bytes": 499866,
+   "sha256": "9b580e218c3b6f39e3bdfdad326507b140de8f8a2799602de2161c3c0bf3d148"
+  },
+  {
+   "path": "data/f/blocks.commit",
+   "bytes": 4160,
+   "sha256": "17d8ab39767c8fdd7e5463a91d5d795c780e23452c1f20127b26a5df88e43ef1"
+  },
+  {
+   "path": "data/f/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/f/signed-a0",
+   "bytes": 1368,
+   "sha256": "7d0c0c881909253b652162d2988f29736b92d541ee92ce264a70b38eab3b6160"
+  },
+  {
+   "path": "data/f/addrbook",
+   "bytes": 176,
+   "sha256": "9630fdc2d718ebb6fbfc68690586324fdae7963bdb106cac51a76b96403dd808"
+  },
+  {
+   "path": "data/f/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/f/blocks.journal",
+   "bytes": 96200,
+   "sha256": "ec31859ecee7b7a3e7a447f52873bfc79e25714324183530c7621405e0decef3"
+  },
+  {
+   "path": "data/c/blocks.commit",
+   "bytes": 4160,
+   "sha256": "aadea7ec591bfb4ece347e407ae8285e9fdf6bf15212448295518e5ce2f04afd"
+  },
+  {
+   "path": "data/c/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/c/signed-a0",
+   "bytes": 2741,
+   "sha256": "d60aef5406a2b884d5156f60e36a5dd7d9798e02f168ca5147f3cbb634918d52"
+  },
+  {
+   "path": "data/c/addrbook",
+   "bytes": 176,
+   "sha256": "b194db38419d1b11b50f1378c7d84946129d6dbc7f2a0a45d6fbfb555e62fbef"
+  },
+  {
+   "path": "data/c/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/c/blocks.journal",
+   "bytes": 481989,
+   "sha256": "6837122a0f48b02e27daf22b6fda1deed40cebd9159dccfa9ad938f2b7d7355a"
+  },
+  {
+   "path": "data/e/blocks.commit",
+   "bytes": 4160,
+   "sha256": "b5979bf9baa4a0db76faf196deaadcea94618e1b34df3a6591bbae3c4c1e01e3"
+  },
+  {
+   "path": "data/e/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/e/signed-a0",
+   "bytes": 409,
+   "sha256": "bcbf7721a716d3e1c1a66cdf029d65b28b437c7b1d26acc84c824b4fbb141332"
+  },
+  {
+   "path": "data/e/addrbook",
+   "bytes": 176,
+   "sha256": "db677092f6e0a2aaff5fa721bc2aa69a8b2c7d33f078cd3e25d75f6f08876a05"
+  },
+  {
+   "path": "data/e/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/e/blocks.journal",
+   "bytes": 106146,
+   "sha256": "f871993a52d75ff4883a8603b593a02e17516df5bbf7a4c658f7e99784cd860b"
+  },
+  {
+   "path": "data/a/blocks.commit",
+   "bytes": 4160,
+   "sha256": "1b87a94df555fb7a3a9cff7a3ec4191e97f18e75bbf566473522758d33c5ae39"
+  },
+  {
+   "path": "data/a/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/a/signed-a0",
+   "bytes": 5617,
+   "sha256": "d071a8ccd0e40812124ab27da5985c30a670e7075b8c733373af6e66aaaad17b"
+  },
+  {
+   "path": "data/a/addrbook",
+   "bytes": 176,
+   "sha256": "fe7433f74401ea1696592b79336599b662cc2ee122df0fa6dc00d526e904db5a"
+  },
+  {
+   "path": "data/a/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/a/blocks.journal",
+   "bytes": 499866,
+   "sha256": "f9c48890ac6f496ee45783a4136c5ffa7e0101c47a5f60f80b7e6f651939ca76"
+  },
+  {
+   "path": "data/d/blocks.commit",
+   "bytes": 4160,
+   "sha256": "14626f5907c668f7665315dc2a71e6798720e15973d2ccd41c39402770d72154"
+  },
+  {
+   "path": "data/d/retention.rkeep",
+   "bytes": 4,
+   "sha256": "bfa0ec8bdf2946547879d50a68687ea32e2fa628db187357415858b633d194d9"
+  },
+  {
+   "path": "data/d/signed-a0",
+   "bytes": 409,
+   "sha256": "bcbf7721a716d3e1c1a66cdf029d65b28b437c7b1d26acc84c824b4fbb141332"
+  },
+  {
+   "path": "data/d/addrbook",
+   "bytes": 176,
+   "sha256": "214749b53ab2a3f920de971afb65670e4db94fdcfb742dcaf4f720873bf6c9b6"
+  },
+  {
+   "path": "data/d/LOCK",
+   "bytes": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "path": "data/d/blocks.journal",
+   "bytes": 78323,
+   "sha256": "d2eaa242021ded0cb79b6f09ca5915e1a52d203bec1b6fcc57b59b49dda5aa51"
+  }
+ ],
+ "notCopied": [
+  {
+   "path": "data/b/canon.redb",
+   "bytes": 6164480
+  },
+  {
+   "path": "data/b/history.redb",
+   "bytes": 4386816
+  },
+  {
+   "path": "data/f/canon.redb",
+   "bytes": 4341760
+  },
+  {
+   "path": "data/f/history.redb",
+   "bytes": 4214784
+  },
+  {
+   "path": "data/c/canon.redb",
+   "bytes": 7581696
+  },
+  {
+   "path": "data/c/history.redb",
+   "bytes": 4390912
+  },
+  {
+   "path": "data/e/canon.redb",
+   "bytes": 4427776
+  },
+  {
+   "path": "data/e/history.redb",
+   "bytes": 4358144
+  },
+  {
+   "path": "data/a/canon.redb",
+   "bytes": 7516160
+  },
+  {
+   "path": "data/a/history.redb",
+   "bytes": 4345856
+  },
+  {
+   "path": "data/d/canon.redb",
+   "bytes": 4423680
+  },
+  {
+   "path": "data/d/history.redb",
+   "bytes": 4358144
+  }
+ ],
+ "extra": {
+  "error": "frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..104, at most one block below the lowest head",
+  "status": {
+   "a": {
+    "height": 106,
+    "hash": "0x4f426bb9661d",
+    "peers": 3,
+    "prod": "wait a=0",
+    "stats": {
+     "creditsBlock": 0,
+     "creditsShare": 0,
+     "creditsTemplate": 0,
+     "creditsTx": 0,
+     "evictRefused": 0,
+     "fallbackTemplates": 0,
+     "hashesInExhaustedRanges": 0,
+     "historyDamaged": false,
+     "historyRebuilt": false,
+     "historyRefilled": 0,
+     "imported": 201,
+     "inboundEvicted": 0,
+     "inboundEvictedInGroup": 0,
+     "inboundRefusedByGroup": 0,
+     "inboundRefusedFull": 0,
+     "inboundRefusedRate": 0,
+     "mined": 0,
+     "overdraftRefused": 0,
+     "parkedEvicted": 0,
+     "parkedFeeEvicted": 0,
+     "parkedRelayed": 0,
+     "peerShares": 0,
+     "poolBacklog": 0,
+     "poolEvicted": 0,
+     "poolReplaced": 0,
+     "poolSliceMaxMs": 0,
+     "poolSlices": 0,
+     "refetched": 0,
+     "reinsertedOffered": 0,
+     "reinsertedUnoffered": 0,
+     "relayedShares": 0,
+     "relayedTemplates": 0,
+     "reorgs": 0,
+     "replaceRefused": 0,
+     "replaceRelayed": 0,
+     "replaceUnrelayed": 0,
+     "replaySkipped": 0,
+     "restored": 29,
+     "senderQuotaRefused": 0,
+     "sharesSeen": 0,
+     "signedTemplates": 0,
+     "syncRounds": 0,
+     "syncSessions": 0,
+     "templateAppended": 0,
+     "templateBuilds": 0,
+     "templateGasFallbacks": 0,
+     "templateGasRecoveries": 0,
+     "templatePenalties": 0
+    }
+   },
+   "b": {
+    "height": 106,
+    "hash": "0xd064c561dc58",
+    "peers": 3,
+    "prod": "wait a=0",
+    "stats": {
+     "creditsBlock": 0,
+     "creditsShare": 0,
+     "creditsTemplate": 0,
+     "creditsTx": 0,
+     "evictRefused": 0,
+     "fallbackTemplates": 0,
+     "hashesInExhaustedRanges": 0,
+     "historyDamaged": false,
+     "historyRebuilt": false,
+     "historyRefilled": 0,
+     "imported": 201,
+     "inboundEvicted": 0,
+     "inboundEvictedInGroup": 0,
+     "inboundRefusedByGroup": 0,
+     "inboundRefusedFull": 0,
+     "inboundRefusedRate": 0,
+     "mined": 0,
+     "overdraftRefused": 0,
+     "parkedEvicted": 0,
+     "parkedFeeEvicted": 0,
+     "parkedRelayed": 0,
+     "peerShares": 0,
+     "poolBacklog": 0,
+     "poolEvicted": 0,
+     "poolReplaced": 0,
+     "poolSliceMaxMs": 0,
+     "poolSlices": 0,
+     "refetched": 0,
+     "reinsertedOffered": 0,
+     "reinsertedUnoffered": 0,
+     "relayedShares": 0,
+     "relayedTemplates": 0,
+     "reorgs": 0,
+     "replaceRefused": 0,
+     "replaceRelayed": 0,
+     "replaceUnrelayed": 0,
+     "replaySkipped": 0,
+     "restored": 37,
+     "senderQuotaRefused": 0,
+     "sharesSeen": 0,
+     "signedTemplates": 0,
+     "syncRounds": 0,
+     "syncSessions": 0,
+     "templateAppended": 0,
+     "templateBuilds": 0,
+     "templateGasFallbacks": 0,
+     "templateGasRecoveries": 0,
+     "templatePenalties": 0
+    }
+   },
+   "c": {
+    "height": 106,
+    "hash": "0xd064c561dc58",
+    "peers": 2,
+    "prod": "wait a=0",
+    "stats": {
+     "creditsBlock": 0,
+     "creditsShare": 0,
+     "creditsTemplate": 0,
+     "creditsTx": 0,
+     "evictRefused": 0,
+     "fallbackTemplates": 0,
+     "hashesInExhaustedRanges": 0,
+     "historyDamaged": false,
+     "historyRebuilt": false,
+     "historyRefilled": 0,
+     "imported": 193,
+     "inboundEvicted": 0,
+     "inboundEvictedInGroup": 0,
+     "inboundRefusedByGroup": 0,
+     "inboundRefusedFull": 0,
+     "inboundRefusedRate": 0,
+     "mined": 0,
+     "overdraftRefused": 0,
+     "parkedEvicted": 0,
+     "parkedFeeEvicted": 0,
+     "parkedRelayed": 0,
+     "peerShares": 0,
+     "poolBacklog": 0,
+     "poolEvicted": 0,
+     "poolReplaced": 0,
+     "poolSliceMaxMs": 0,
+     "poolSlices": 0,
+     "refetched": 0,
+     "reinsertedOffered": 0,
+     "reinsertedUnoffered": 0,
+     "relayedShares": 0,
+     "relayedTemplates": 0,
+     "reorgs": 0,
+     "replaceRefused": 0,
+     "replaceRelayed": 0,
+     "replaceUnrelayed": 0,
+     "replaySkipped": 0,
+     "restored": 52,
+     "senderQuotaRefused": 0,
+     "sharesSeen": 0,
+     "signedTemplates": 0,
+     "syncRounds": 0,
+     "syncSessions": 0,
+     "templateAppended": 0,
+     "templateBuilds": 0,
+     "templateGasFallbacks": 0,
+     "templateGasRecoveries": 0,
+     "templatePenalties": 0
+    }
+   }
+  },
+  "checks": [
+   {
+    "name": "two nodes produce blocks from fresh genesis",
+    "pass": true,
+    "detail": "a=15 b=15"
+   },
+   {
+    "name": "late-joining node c syncs to the head",
+    "pass": true,
+    "detail": "c=16"
+   },
+   {
+    "name": "every node runs in the requested state mode",
+    "pass": true,
+    "detail": "stateStore=[False, False, False]"
+   },
+   {
+    "name": "each node's R14/R19 timing covers the state mode it runs",
+    "pass": true,
+    "detail": "store timing=[False, False, False]"
+   },
+   {
+    "name": "user transactions included; receipts identical on all nodes",
+    "pass": true,
+    "detail": "0x11"
+   },
+   {
+    "name": "transfer value applied",
+    "pass": true,
+    "detail": "1000000000000000000005000"
+   },
+   {
+    "name": "malicious peer: a garbage frame and a wrong-network Hello close the connection; a well-formed Hello does not",
+    "pass": true,
+    "detail": "garbage closed=True wrong-network closed=True valid kept=True"
+   },
+   {
+    "name": "malicious peer: a corrupted block after a valid Hello is rejected and a keeps producing",
+    "pass": true,
+    "detail": "new rejects=[{'hash': '0x30f89681eade77f6f35546ea752271dbb0123804f65272381bc17faebe576cea', 'reason': '3 template signature'}] a 18->20"
+   },
+   {
+    "name": "partition: a and b lead isolated c by more than 4 c tip blocks of work",
+    "pass": true,
+    "detail": "a/b=['24:0x5c1bdc29cc:w=0xd19d7', '24:0x5c1bdc29cc:w=0xd19d7'] c=20:0xa6816bb405:w=0xa815a in 4s"
+   },
+   {
+    "name": "work: on a's and c's branches every block's difficulty and totalDifficulty equal W computed here from its committed target",
+    "pass": true,
+    "detail": "first mismatch a: None, c: None"
+   },
+   {
+    "name": "partition: a/b's tip is strictly heavier than c's tip (by the W computed here) and at least 2 blocks lower, both >= 2 blocks past the fork",
+    "pass": true,
+    "detail": "a/b=26:0xef5d16650f:w=0xe77c6 c=28:0xd135ff65cd:w=0xbfee2 fork=19; work above c0 in c tip blocks: a/b 6.66, late c 2.51; 8 late blocks, attempts [0, 1, 1, 0, 0, 0, 0, 0] in 20s"
+   },
+   {
+    "name": "heal: every node's head is a/b's tip (heavier, and lower than c's tip)",
+    "pass": true,
+    "detail": "heads a/b/c=['26:0xef5d16650f:w=0xe77c6', '26:0xef5d16650f:w=0xe77c6', '26:0xef5d16650f:w=0xe77c6'] a/b tip=26:0xef5d16650f:w=0xe77c6 in 0s"
+   },
+   {
+    "name": "heal: on every node the canonical block at a/b's tip height is a/b's tip",
+    "pass": true,
+    "detail": ""
+   },
+   {
+    "name": "heal: c's tip is not canonical on any node",
+    "pass": true,
+    "detail": "c tip=28:0xd135ff65cd:w=0xbfee2"
+   },
+   {
+    "name": "heal: c reorganized exactly once (one head switch, nothing mined)",
+    "pass": true,
+    "detail": "c reorgs 0 -> 1"
+   },
+   {
+    "name": "heal: a and b neither reorganized nor started a sync session",
+    "pass": true,
+    "detail": "a/b counters [{'reorgs': 0, 'syncSessions': 0}, {'reorgs': 0, 'syncSessions': 0}] -> [{'reorgs': 0, 'syncSessions': 0}, {'reorgs': 0, 'syncSessions': 0}]"
+   },
+   {
+    "name": "heal without a session: d (c's pre-heal store), sent a/b's branch tip first by a peer claiming genesis, adopts a/b's tip through the orphan pool, reorganizing once",
+    "pass": true,
+    "detail": "7 blocks h=20..26 sent tip first; d head 28->26 reorgs 0->1 sessions 0"
+   },
+   {
+    "name": "heal without a session: every Status d sent the test peer names c's tip or a head with at least its work, the first c's tip, the last a/b's tip",
+    "pass": true,
+    "detail": "5 Status (head, work above c's tip in c tip blocks) [('0xd135ff65cd', 0.0), ('0x523a3deb46', 0.71), ('0x5c1bdc29cc', 1.86), ('0x676e7d69e5', 3.05), ('0xef5d16650f', 4.16)]"
+   },
+   {
+    "name": "heal without a session, lighter branch: f (b's store: head a/b's tip, none of c's late blocks), sent c's branch tip first by a peer claiming genesis, stores c's tip through the orphan pool and keeps a/b's tip, c's tip not canonical, no reorganization, no session",
+    "pass": true,
+    "detail": "9 blocks h=20..28 sent tip first; f held 0/8 late blocks; stored=True f head 26:0xef5d16650f:w=0xe77c6 reorgs 0->0 sessions 0->0"
+   },
+   {
+    "name": "heal without a session, lighter branch: every Status f sent the test peer names a/b's tip",
+    "pass": true,
+    "detail": "1 Status heads ['0xef5d16650f']"
+   },
+   {
+    "name": "relay: a holds none of c's late blocks",
+    "pass": true,
+    "detail": "8 blocks h=21..28"
+   },
+   {
+    "name": "relay: a forwards every block it imported from the relay peer to its other peers (a listening test peer receives each one)",
+    "pass": true,
+    "detail": "7/7 blocks new to a received by the listening peer"
+   },
+   {
+    "name": "relay: a stores c's lighter branch below c's tip (higher than a's head), keeps its head, the branch is not canonical (head = maximum of \u227b, consensus.md:215), no reorganization and no session",
+    "pass": true,
+    "detail": "stored=True up to h=27 a head=26:0xef5d16650f:w=0xe77c6 a counters {'reorgs': 0, 'syncSessions': 0} -> {'reorgs': 0, 'syncSessions': 0}"
+   },
+   {
+    "name": "relay: every Status a sent the relay peer names a/b's tip (no head change, not even one reverted later)",
+    "pass": true,
+    "detail": "1 Status heads ['0xef5d16650f'] a/b tip=0xef5d16650f"
+   },
+   {
+    "name": "relay: a Status refresh (a second Hello on the same connection) claiming more work starts a session: a asks with GetFrom",
+    "pass": true,
+    "detail": "GetFrom after 0.1s"
+   },
+   {
+    "name": "relay: a syncs c's tip in one session from a peer claiming more work, keeps its head, c's tip is not canonical, no reorganization",
+    "pass": true,
+    "detail": "GetFrom=True stored=True a counters {'reorgs': 0, 'syncSessions': 0} -> {'reorgs': 0, 'syncSessions': 1} a head=26:0xef5d16650f:w=0xe77c6"
+   },
+   {
+    "name": "relay: every Status a sent the session peer on that connection (the connect Status of step 5 and any later one) names a/b's tip",
+    "pass": true,
+    "detail": "1 Status heads ['0xef5d16650f']"
+   },
+   {
+    "name": "replay after the relay: a's head is a/b's tip; c's tip is stored and not canonical",
+    "pass": true,
+    "detail": "a head=26:0xef5d16650f:w=0xe77c6"
+   },
+   {
+    "name": "heal while mining: e (c's pre-heal store) joins the mining nodes and follows their chain: its block CONFIRM below its head is a's, c's tip is not canonical, e reorganized",
+    "pass": true,
+    "detail": "e head 28:0xd135ff65cd:w=0xbfee2 -> 36:0x5720776dea:w=0x1006fd in 6s, reorgs 1 sessions 1 imported 50; a/b/c at [36, 36, 36]"
+   },
+   {
+    "name": "SIGKILL crash: b replays its journal alone to at least its pre-kill height less one, holds the pre-kill head's parent, and keeps its canonical block CONFIRM below the pre-kill head",
+    "pass": true,
+    "detail": "pre-kill head 36:0x5720776dea:w=0x1006fd, replayed head 36:0x5720776dea:w=0x1006fd; pre-kill parent canonical after replay: True"
+   },
+   {
+    "name": "SIGKILL crash: b rejoins",
+    "pass": true,
+    "detail": "b=37"
+   },
+   {
+    "name": "identical canonical hash/stateRoot/receiptsRoot at heights 1..100 on 3 nodes",
+    "pass": true,
+    "detail": "[]"
+   },
+   {
+    "name": "every miner produced blocks",
+    "pass": true,
+    "detail": "{\"a\": 81, \"b\": 68, \"c\": 52}"
+   },
+   {
+    "name": "every miner won blocks: a and b canonical ones, c every block of its isolated late branch",
+    "pass": true,
+    "detail": "{\"canonical\": {\"a\": 54, \"b\": 35, \"c\": 11}, \"c late\": \"8/8\"}"
+   },
+   {
+    "name": "signed and fallback templates both occur",
+    "pass": true,
+    "detail": "signed=83/100"
+   },
+   {
+    "name": "frozen tips: a, b and c reach the same totalWork",
+    "pass": true,
+    "detail": "heads a/b/c=['106:0x4f426bb966:w=0x10fce0', '106:0xd064c561dc:w=0x10fce0', '106:0xd064c561dc:w=0x10fce0']"
+   },
+   {
+    "name": "frozen tips: each head's totalWork is the W computed here from the committed targets of its canonical chain",
+    "pass": true,
+    "detail": "first mismatch a/b/c: [None, None, None]"
+   },
+   {
+    "name": "frozen tips: identical canonical hash/stateRoot/receiptsRoot at heights 1..104, at most one block below the lowest head",
+    "pass": false,
+    "detail": "lowest head h=106; heads equal-work siblings; []"
+   }
+  ]
+ }
+}

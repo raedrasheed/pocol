@@ -1,22 +1,24 @@
-# The frozen-tips proposal — draft PR for independent review (2026-12-13)
+# The frozen-tips replacement assertion (proposed 2026-12-13, approved 2026-12-18)
 
-Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no PR #139 commit.
+Branch `claude/frozen-tips-convergence`. It was written on main `adc74c60`. Main `21ad7cec` (PR #139) was merged into it on 2026-12-18 without conflicts, and the diff against that main is the three proposal commits, two robustness fixes found in review (§8.1), this update, `POST-MERGE-CI-2026-12-18.md` and the sanitized evidence directory.
 
-**Not merged.** It changes no production source, fork choice or consensus rule. The underlying equal-work convergence risk stays **open** (§7).
+**Status.** The owner approved implementing it on 2026-12-18 (§9), after post-merge CI on main failed on the assertion it replaces (`POST-MERGE-CI-2026-12-18.md`). That includes removing the one-block tolerance. It is not merged.
+
+**Scope.** It changes no production source, fork choice or consensus rule. The underlying equal-work convergence behaviour stays **open** under P0, Issue #141 (§7).
 
 ## 1. What it changes
 
-**Two commits, test and CI only.**
+**Test, CI and reports only.**
 - `prototypes/pocold/tests/e2e_devnet.py`.
 - One CI step in `.github/workflows/public-mainnet-e2e.yml`.
-- This note.
+- This note, `POST-MERGE-CI-2026-12-18.md` and the sanitized evidence of the reproduction on main (`evidence-2026-12-18-frozen-split-main/`).
 
 **Commit 1: the proposal as reviewed earlier.** `62a79156`, cherry-picked onto main unchanged as `15fee7e1`. It replaces the frozen-tips one-block tolerance with:
 - a tie check;
 - convergence at every height to a fixed H after mining resumes;
 - a work re-check.
 
-**Commit 2: this review's additions.**
+**Commits 2 and 3: the 2026-12-13 review's additions** (`501ed10c`, `7a67c779`).
 - **Pure verdict functions.** The frozen-state verdicts (`frozen_verdicts`) and the convergence check (`first_disagreement`) are now pure functions of the nodes' answers. The live test calls them, so what runs on the devnet is what the self-test checks.
 - **The divergence depth is measured and kept.** It is printed as a `FROZEN SPLIT` line (lowest head, highest head, last shared height, depth, siblings or not) and included in the result line (`frozenSplit`).
 - **`e2e_devnet.py --self-test`, deterministic on synthetic chains, run in CI before the e2e.**
@@ -41,7 +43,7 @@ Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no P
     - prefix disabled → 5;
     - convergence disabled → 6 and 7.
 
-**Unchanged by either commit.**
+**Unchanged by any commit.**
 - `node.rs`, `chain.rs` and fork choice (`Chain::better` / `Chain::key`).
 - Validity, the wire, genesis and identity.
 - The consensus lock, `Cargo.toml`, `Cargo.lock`, `lp1-node` and `lp4-execution`.
@@ -67,7 +69,7 @@ Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no P
 **At the frozen state.**
 1. One totalWork on the three tips, and each head's work equal to the W the test computes itself from the committed targets of its canonical chain (`pywork`). Kept.
 2. Identical canonical (hash, stateRoot, receiptsRoot) at **every** height all three share. Kept, without the depth condition.
-3. **New:** every node stores every other node's head. A split must be an equal-work **tie**, never a missing branch. A node that lacks another's tip fails.
+3. **New:** every node stores every other node's head. A split must be an equal-work **tie**, never a missing branch. A node that lacks another's tip fails. The verdict is read after a bounded wait (60 s) for the stores to hold every head, because a sibling cut off by the stop reaches the others only through the restart's asynchronous sync session.
 
 **After mining resumes (new).**
 4. One target height is fixed once: H = highest frozen head + kSafe (the nodes' own local confirmation depth, consensus.md §12; not finality). It is never moved.
@@ -75,9 +77,9 @@ Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no P
    - 240 s for every node to be kSafe blocks above H;
    - then 120 s for agreement.
    Every node must report the same (hash, stateRoot, receiptsRoot) at **every height 1..H**, the heights where the frozen tips differed included.
-6. Each head's totalWork is again the independently computed W.
+6. Each head's totalWork is again the independently computed W. This is checked after the miners stop again and the nodes report one totalWork (bounded wait, 60 s), so the chain cannot move while the re-check walks it block by block.
 
-**Then the existing checks.** The miners stop again, and the existing restart and deterministic-replay checks run unchanged.
+**Then the existing checks.** With the miners stopped, the existing restart and deterministic-replay checks run unchanged.
 
 ## 4. Is it weaker or stronger?
 
@@ -123,16 +125,34 @@ Branch `claude/frozen-tips-convergence`, based on main `adc74c60`. It holds no P
 ## 8. Validation so far
 
 - **Self-test:** PASS, all 10 checks (7 negative controls), and every control caught its mutant.
-- **Earlier round:** run against a kept run whose frozen tips split five blocks deep (shared prefix to height 101, heads at 106). All 47 checks of `e2e_devnet.py` passed, convergence after mining included.
+- **Earlier round (2026-12-10, branch `claude/frozen-tips-proposal`):** a live run froze a five-block equal-work split (shared prefix to height 101, heads at 106) and passed all 47 checks of `e2e_devnet.py`, convergence after mining included.
 - **This branch, full live run:** PASS, all 47 checks, in 311 s, on PR #139's node build.
   - The run froze a real equal-work split: `FROZEN SPLIT {"lowestHead": 106, "highestHead": 106, "shared": 105, "depth": 1, "siblings": true}`. Heads `0x481d…` (a, c) and `0xd4a3…` (b) had equal work.
   - Every node stored both heads.
   - After mining resumed, all three agreed at every height 1..112 (heads at 118), with the work re-check passing.
 - **CI evidence of the problem.** PR #139's Mainnet E2E at `fc25fdfc` (job 151085166484) failed on the current assertion with a legitimate equal-work split two blocks deep: "identical canonical hash/stateRoot/receiptsRoot at heights 1..104, at most one block below the lowest head — lowest head h=106; heads equal-work siblings". PR #138's run failed the same way.
-- **Base note.** On main's node, `e2e_devnet.py` section 4c can fail on the orphan-release defect that PR #139 fixes. Such a failure is not this proposal's, and its self-test is independent of the node.
+- **Base note (historical).** Before PR #139, on main's node, `e2e_devnet.py` section 4c could fail on the orphan-release defect that PR #139 fixed. Main now contains that fix.
 
-## 9. Decision needed
+### 8.1 On main `21ad7cec` (2026-12-18)
 
-Whether to adopt the replacement assertion. It is prepared as this separate draft PR, independent of PR #138 and PR #139.
-- **If adopted:** it needs one CI round.
-- **If not:** the current one-block-tolerance assertion stays, and it can still fail on legitimate equal-work splits.
+- **Post-merge CI.** The Mainnet E2E on main (run 50141061928, job 154613313239) failed on the replaced assertion with equal-work siblings.
+- **Reproduced on unmodified main.**
+  - 1 of 8 local runs failed exactly so: heads at 106, a `0x4f426b…` against b and c `0xd064c5…`, equal work `0x10fce0`, shared prefix to 104 (depth 2).
+  - 5 of the 8 froze on equal-work siblings (4 one block deep, run 6 two blocks deep); the other 3 froze on identical heads.
+  - Its sanitized logs are in `evidence-2026-12-18-frozen-split-main/`.
+- **That split, resumed** (`scripts/split_resume.py`, 3 trials):
+  - Reconnected without miners, it persisted in every trial, with every node storing every other node's blocks at 105 and 106 (a tie).
+  - Once mining resumed, all three nodes agreed at 105 and 106 from the first sample, and down to the lowest head − kSafe. a's branch won twice and b and c's once.
+- **This branch after merging main.**
+  - Self-test: 10/10.
+  - Live runs: 12, all PASS with 47 checks. 4 froze two or more blocks deep (depths 5, 3, 2, 2), and all converged at every height 1..112 once mining resumed. The table is in `POST-MERGE-CI-2026-12-18.md` §8.
+- **Review fixes (2026-12-18).** An independent review of this branch found two robustness gaps in the new checks, fixed without changing any assertion:
+  - the work re-check after resuming ran while the miners were still mining, so a reorganization during its block-by-block walk could fail it on a legitimate chain; it now runs once the miners have stopped again (item 6);
+  - the tie verdict was read without a wait, while a sibling head may still be arriving through the restart's sync session; it now follows a bounded wait (item 3).
+  - The module docstring now describes the replacement instead of the removed clause.
+
+## 9. Decision
+
+**2026-12-18: the owner approved implementing the replacement**, with the one-block tolerance removed, together with the Windows test fix W1 (`POST-MERGE-CI-2026-12-18.md` §5).
+- It needs one CI round, and merging remains the owner's decision.
+- Issue #141 stays open. This change makes CI assert what the protocol guarantees, and it records the frozen depth of every run (`frozenSplit`) as evidence for #141. It does not resolve the behaviour.
