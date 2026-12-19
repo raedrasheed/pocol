@@ -1,0 +1,236 @@
+{
+ "included": [
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/manifest.json",
+   "bytes": 20333,
+   "sourceBytes": 20333,
+   "truncated": false,
+   "redacted": false,
+   "sha256": "1b39b40ea635b3ebb80142f38d50260ffab90e833bdcea9ed63456d831a0df10"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/a.log",
+   "bytes": 139621,
+   "sourceBytes": 138876,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "abe2c1ca48d96a0f190872c98eaaf848837bee47adcc80783019cc2103286bbb"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/b.log",
+   "bytes": 163957,
+   "sourceBytes": 163063,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "7abd7c0f9104dcd78ef1b3249291dc90722d32c47d7356c9b8fb7ce310262f9f"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/c.log",
+   "bytes": 188817,
+   "sourceBytes": 187774,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "ae32e066b623c57925b9ad8b13906b503cd59a7505458c7bcecc06335de73d71"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/d.log",
+   "bytes": 26277,
+   "sourceBytes": 26128,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "a5b9519cd28d775d4d8fc4a5bd9f8309e6e8329e3ddf0e1ce32f2b8ac0fd3973"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/e.log",
+   "bytes": 52153,
+   "sourceBytes": 51855,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "3ec540d22e9cb756e56705252f00badcd8b3d0947edc8db8ffb007e4777e1b97"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/f.log",
+   "bytes": 25694,
+   "sourceBytes": 25545,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "2a9b1b5452d73aa0e57b2423d9ac2831af6cd7421edbbe1bced7b263af923a07"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/net/devnet.json",
+   "bytes": 5857,
+   "sourceBytes": 5848,
+   "truncated": false,
+   "redacted": true,
+   "sha256": "f70014deed22d0d209124a06b3cc7a038498a9aa1d55502a95bd5615682a3fad"
+  }
+ ],
+ "excluded": [
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/pids.json",
+   "reason": "not on the evidence allowlist"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/a/LOCK",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/a/addrbook",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/a/blocks.commit",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/a/blocks.journal",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/a/retention.rkeep",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/a/signed-a0",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/b/LOCK",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/b/addrbook",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/b/blocks.commit",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/b/blocks.journal",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/b/retention.rkeep",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/b/signed-a0",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/c/LOCK",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/c/addrbook",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/c/blocks.commit",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/c/blocks.journal",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/c/retention.rkeep",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/c/signed-a0",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/d/LOCK",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/d/addrbook",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/d/blocks.commit",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/d/blocks.journal",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/d/retention.rkeep",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/d/signed-a0",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/e/LOCK",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/e/addrbook",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/e/blocks.commit",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/e/blocks.journal",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/e/retention.rkeep",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/e/signed-a0",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/f/LOCK",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/f/addrbook",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/f/blocks.commit",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/f/blocks.journal",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/f/retention.rkeep",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/data/f/signed-a0",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/net/alloc.json",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/net/genesis.spec.hex",
+   "reason": "secret, key, journal, data store or network description"
+  },
+  {
+   "path": "e2e_devnet-2026-12-18T180407980888Z-27495/work/net/profile.json",
+   "reason": "secret, key, journal, data store or network description"
+  }
+ ],
+ "bounds": {
+  "maxFileBytes": 1048576,
+  "maxTotalBytes": 41943040,
+  "maxFiles": 400
+ },
+ "totalBytes": 622709
+}
