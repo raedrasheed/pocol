@@ -340,3 +340,40 @@ Live runs of this branch on the binaries built from `21ad7cec` (the node sources
 - Run 21 froze a split that the removed one-block clause would have failed.
 - No genuine convergence failure occurred. Together with §8.2 there are 21 live runs of this branch, all passing.
 - GitHub CI on the pushed commit cannot be read from the environment where this was prepared; the PR shows it.
+
+### 8.6 Second PR #143 review correction (2026-12-19): the per-head check judges the snapshot that met the wait
+
+**Finding** (Codex, at `1bec1827`; GitHub CI on that commit was green, 11 of 11 workflows):
+- `resumed_work` waited for one totalWork on one `tips()` snapshot, then read a fresh snapshot for the per-head check without enforcing equality on it.
+- If the heads changed between the two reads (first [1180, 1180, 1180], then [1180, 1180, 1190]), each node's work was still its own W, and the verdict was True over unequal totals.
+- **Reproduced at `1bec1827`** with the odd node a, b or c: `verdict True, per-head totals [1190, 1180, 1180]`, `[1180, 1190, 1180]`, `[1180, 1180, 1190]`.
+
+**Change** (`prototypes/pocold/tests/e2e_devnet.py` only, test code):
+- The wait's predicate records each snapshot it judges, and the per-head check runs on the last one: the snapshot that met the wait.
+- A successful verdict therefore always holds equal totalWork.
+- The 60 s bound, the timeout diagnostics and the independent per-head check are unchanged.
+- **After the change:** the same input gives `verdict True, per-head totals [1180, 1180, 1180]` for every position. That is the snapshot that met the wait, checked node by node against its own W.
+
+**New self-test case G** (17 cases in all; the 16 earlier ones are unchanged). The heads change between reads, with the odd node a, b or c, and each node's own chain is consistent (W = 10 × height). Two sequences:
+- **G1:** equal, then one node higher (Codex's case).
+- **G2:** unequal, then equal one block higher, then one node higher again. This checks that the retained snapshot is the one that met the wait.
+- The verdict must be True on exactly the equal snapshot, at the expected controlled time.
+
+**Mutation controls:** all 19 were caught.
+- Reverting this correction (a fresh `tips()` read after the wait, as at `1bec1827`) fails only G.
+- Keeping the first snapshot instead of the one that met the wait fails B and G.
+- The other 17 are the controls of §8.5, adapted to the new code.
+- An independent review found no defects. It probed exceptions inside `tips()`, a poll that records a snapshot and then raises, both timeout edges, and six further mutants of its own; all were caught.
+
+**Live runs on the final file** (the same binaries; the node sources are unchanged):
+
+| Run | Frozen depth (shared) | Tie | Frozen W and roots | Converged 1..H after resuming | One totalWork, then each W | Receipts | Replay | Result |
+|---|---|---|---|---|---|---|---|---|
+| 22 | 0 (106) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 23 | 0 (106) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 24 | 1 (105) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+| 25 | 0 (106) | pass | pass | 1..112 | met 0.0 s; pass | identical | 6/6 | PASS, 47 |
+
+- The 47 check names are the same as before both corrections.
+- No genuine convergence failure occurred. There are 25 live runs of this branch, all passing.
+- GitHub CI on the pushed commit is shown on the PR.

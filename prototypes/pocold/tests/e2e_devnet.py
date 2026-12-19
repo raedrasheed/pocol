@@ -216,14 +216,19 @@ def resumed_work(tips, work_of, clock=time.time, sleep=time.sleep):
     as in frozen_verdicts (pywork). One totalWork is REQUIRED first, through the enforcing wait (it raises on timeout),
     so nodes whose own chains are internally consistent but whose totalWork differs can never reach the per-head check
     below (PR #143 review: the bounded wait's result was ignored). Then each head's totalWork must be the W computed
-    here. Returns (heads, per-node (W, first bad height), verdict)."""
+    here, on the very snapshot that satisfied the wait (PR #143 review: a fresh read after the wait could hold unequal
+    totalWork again). Returns (heads, per-node (W, first bad height), verdict)."""
     def works(ts): return [hex(t["work"]) for t in ts]
-    try: wait(lambda: len({t["work"] for t in tips()}) == 1, RESUMED_WORK_WAIT, "one totalWork once mining has stopped again", clock, sleep)
+    seen = {}
+    def one_work():
+        ts = tips(); seen["heads"] = ts  # the snapshot this poll judged; the last one is the one that met the wait
+        return len({t["work"] for t in ts}) == 1
+    try: wait(one_work, RESUMED_WORK_WAIT, "one totalWork once mining has stopped again", clock, sleep)
     except AssertionError as e:
         try: last = works(tips())
         except Exception as r: last = f"unreadable: {r!r}"[:200]
         raise AssertionError(f"{e}; totalWork a/b/c at the timeout: {last}") from None
-    now = tips(); pw = [work_of(i, now[i]["number"]) for i in range(len(now))]
+    now = seen["heads"]; pw = [work_of(i, now[i]["number"]) for i in range(len(now))]
     return now, pw, all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw))
 
 def first_disagreement(n_max, triple_at, nodes):
@@ -241,7 +246,8 @@ def self_test():
     another stateRoot, a disagreement that persists after mining resumes, a node short of H. Then the work re-check
     once mining has stopped again (resumed_work, under a controlled clock): A persistently unequal totalWork fails at
     the 60 s bound, B temporarily unequal passes, C immediately equal passes without waiting, D unequal fails although
-    each node's own work is consistent, E equal work with a block off its target fails, F the live run calls it."""
+    each node's own work is consistent, E equal work with a block off its target fails, F the live run calls it,
+    G heads changing between reads never yield a passing verdict over unequal totalWork."""
     W = 1000
     def chains(c_branch, top=106, fork=101, c_top=None):
         # a and b on branch A from fork+1, c on `c_branch` (A or B); the prefix 1..fork shared.
@@ -289,7 +295,7 @@ def self_test():
         c, calls, out = Clock(), [], io.StringIO()
         def counted(i, top): calls.append((i, top)); return work_of(i, top)
         with contextlib.redirect_stdout(out):
-            try: _, _, verdict = resumed_work(lambda: tips_at(c.t), counted, c.time, c.sleep); res = ("pass", verdict)
+            try: c.heads, _, verdict = resumed_work(lambda: tips_at(c.t), counted, c.time, c.sleep); res = ("pass", verdict)
             except AssertionError as e: res = ("fail", str(e))
         return res, c, calls, out.getvalue()
     own = lambda ts: (lambda i, top: (ts[i]["work"], None))  # every node's own chain internally consistent
@@ -325,6 +331,23 @@ def self_test():
     checks["work F: the live run's work re-check goes through resumed_work"] = (
         len(calls_rw) == 1 and not guarded(calls_rw[0]) and "resumed_work(lambda: [tip(i) for i in range(3)], pywork)" in code
         and "one totalWork once mining has stopped again" not in code)
+    # G: the heads change between successive reads (odd node a, b or c; each node's own chain internally consistent,
+    # W = 10 x height). The per-head check must judge the very snapshot that met the wait, so a successful verdict
+    # never holds unequal totalWork. G1: equal, then one node higher (1180 x3, then 1190 on the odd node). G2: unequal,
+    # then equal one block higher, then one node higher again: the retained snapshot is the one that met the wait.
+    hn = lambda n: {"hash": f"0x{n}", "number": n, "work": n * 10}
+    def seq(snaps):
+        k = [0]
+        def at(t): k[0] += 1; return snaps[min(k[0], len(snaps)) - 1]
+        return at
+    hw = lambda i, top: (top * 10, None)
+    g = []
+    for j in range(3):
+        odd = lambda base: [hn(base + 1 if k == j else base) for k in range(3)]
+        g.append((run(seq([[hn(118)] * 3, odd(118)]), hw), [1180] * 3, 0))
+        g.append((run(seq([odd(117), [hn(118)] * 3, odd(118)]), hw), [1180] * 3, 0.5))
+    checks["work G: heads changing between reads never give a passing verdict with unequal totalWork (odd node a, b or c)"] = all(
+        r[0] == ("pass", True) and [t["work"] for t in r[1].heads] == want and r[1].t == t0 for r, want, t0 in g)
     ok = all(checks.values())
     print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains", "checks": checks}))
     return 0 if ok else 1
