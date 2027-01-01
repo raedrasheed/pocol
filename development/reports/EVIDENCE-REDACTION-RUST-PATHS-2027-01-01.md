@@ -116,18 +116,20 @@ Found while reviewing the fix above; main `d4dd6e53` has it too. An address writ
 
 ## 7. Independent review follow-up (2027-01-01)
 
-An independent review re-ran this branch's evidence and tried to break it. Each confirmed finding was fixed test first:
-the cases went in failing (`ec17fe80`: e2e_evidence 20/24, e2e_devnet 20/21; `c332942f`: e2e_evidence 23/24), and
-the fixes made them pass (`3e4a9a68`, `95db9c8c`).
+Two independent reviews re-ran this branch's evidence and tried to break it. Each confirmed finding was fixed test
+first: the cases went in failing (`ec17fe80`: e2e_evidence 20/24, e2e_devnet 20/21; `c332942f`: e2e_evidence 23/24;
+`a6e032c6`: e2e_devnet 21/22), and the fixes made them pass (`3e4a9a68`, `95db9c8c`, `1e5c3ad3`).
 
 | Finding | Before | Now |
 |---|---|---|
-| An address glued to an identifier stayed in the clear, although main redacted it | `id_fe80::beef`, `peer_fd00::beef:30303`, `conn_2001::beef`, `fd00::beefx`, `fe80::abcd_peer`, `x_fd00::`, `ip6_::beef`, `addr:fe80::beefx` kept | redacted |
+| An address glued to an identifier stayed in the clear, although main redacted it | `id_fe80::beef`, `peer_fd00::beef:30303`, `conn_2001::beef`, `fd00::beefx`, `fe80::abcd_peer`, `x_fd00::`, `ip6_::beef` kept | redacted |
+| An address after a label colon with a letter after it (main too: it never handled labels) | `addr:fe80::beefx` kept | redacted |
 | An address after `.`, `..` or `...` (main too) | `failed.192.168.1.7`, `dialing...10.0.0.1:30303`, `host.fe80::1`, `retry.fe80::1:2:3:4` kept | redacted; `1.2.3.4.5` is still no address |
 | A label colon right before `::` | `addr:::abcd`, `addr:::ffff:a00:1` kept | redacted; `loop:::1` stays (loopback) |
 | Three clause mutants survived (§3) | "every mutant caught" was false | new cases; see the mutant run below |
 | F1 accepted `main` rebinding the checker, its `ok` or its inputs just before the live call | e.g. `ok = lambda *a, **k: None` passed F1 | refused |
-| The secret-pair pattern was quadratic on long word runs (main too; found while timing this fix) | 16,000 characters: about 5 s, 4x per doubling | linear |
+| F1 accepted `main` leaving early or with status 0, patching a module attribute, or an `ok` that cannot fail (second review) | a bare `return`, `return` in the `finally` or handler, `os._exit(0)`, `sys.exit(0)`, a signal handler, `dn.rpc = ...`, `__main__.resumed_work = ...`, `global st`, an `ok` that skips a check or never raises | refused |
+| The secret-pair pattern was quadratic on long word runs (main too; found while timing this fix) | 16,000 characters: about 5 s, 4x per doubling | linear for word runs and hex blobs |
 
 **The Rust-path rule now** (`rust_path(address, text, start, end)`): a candidate `L::R` (no other `:`, no `.` or `%`,
 R empty or letter-led) is a path only if the identifiers it would belong to carry it: the left one (L with the ASCII
@@ -138,39 +140,60 @@ identifier characters before it) and the right one (R with those after it) each 
 - Trade-off, privacy first: names made of hex letters and digits only are redacted (`cafe::Facet`, `dead::beef_t`,
   `Abc::define`, `B256::ZERO`, `f::raw`). The self-test's "hex-letter names" line moved from kept to redacted, all
   but `link_fe80::scope`, and the copied-log check uses `Sha256::digest` in place of `cafe::Facet`.
-- Residual, documented: an address glued on both sides to identifier text that holds g–z letters
-  (`link_fe80::abcscope`) reads as a path. Node logs do not print addresses that way.
+- Residual, stated exactly (second review): the rule still reads as a path a one-group address `L::` or `::R` glued
+  on its group's side to identifier text that holds g–z letters (`peerfd00:: up`, `dial to2001::, ok`,
+  `via ::beefy`), and `L::R` glued on both sides to such text (`link_fe80::abcscope`). Main redacted these. A one-group
+  `L::` is a /16 prefix with every other bit zero and `::R` lies in the reserved ::/96 block, so neither is a host
+  address as node logs print them; closing this would redact `Vec::<u8>`, `std::{io}`, `latency::` and `::core` again.
+  In the corpus below, every one of the 3,044 distinct tokens the rule keeps is a Rust path.
+- A run with leading dots, a short hex label and 8 or 9 `:` groups (`...a:2001:db8:0:1:2:3:4:5`) is now read as a
+  whole address with a `:port`, so its last group stays visible, as it does without the dots on main and on
+  `ff8f1feb`. At most one 16-bit group; the previous head redacted all of it. Not in the corpus.
 - The IPv4 candidate may now follow a `.` that follows no digit, and a run's leading dots are punctuation.
 - The secret-pair pattern's `\w*`-led names (`secret`, `private key`, `token`) start at a word boundary. A match inside a
   word also matches from the word's start, so the matches are unchanged: identical output on 598,862 distinct lines of
   the repository (364 with a pair) and on 300,000 random strings built around the key words.
 
+**F1 now** (still a static check of `main`'s own code; module-level code and the functions `main` calls are not
+read): besides the rules of §5, nothing in `main` may rebind a name the live call reads, call globals(), locals(),
+vars(), setattr(), delattr(), exec(), eval(), compile() or __import__(), touch __dict__, __globals__ or __builtins__,
+return anything but an integer constant, call an exit or signal function (os._exit, sys.exit, exit, quit, os.abort,
+signal.signal, signal.alarm, signal.setitimer, atexit.register), import, set or delete an attribute, or declare a name
+`global` or `nonlocal`; and its `def ok` must end in `if not cond: raise AssertionError(name)` with no return, try or
+yield in it and no store to its parameters. `main` as it is passes with no reason given.
+
 **Checks** (temporary copies only; nothing committed was rewritten):
 - Differential on 71,756 distinct lines of the repository's source, documents and committed evidence that hold `::`, a
-  dotted quad or a hex colon pair:
-  - against the previous head `ff8f1feb`: 0 lines redacted less, 553 more;
-  - against main `d4dd6e53`: 18,510 lines keep Rust paths main broke, and 13 are redacted more than main. Those 13 are
-    hex-only names after a label colon, such as `prevrandao:B256::ZERO`: false markers, no text revealed.
-- Mutants of the new redaction code: 15 of 15 non-equivalent ones caught. Two survivors are equivalent: `':::'`
-  widened to `'::'`, because `run[limit + 1:]` then starts with a lone `:`, which no address does; and a non-ASCII glue
-  letter, because the identifier scan is ASCII. A third equivalent condition was simplified out of the code. Dropping
-  any one of the pattern's three `\b` fails the self-test.
-- F1: 19 rebinding mutants are refused: assignment, `+=`, `del`, a `for`, `with` or `except` target, an import alias,
-  a nested `def` (and a second `def ok`), an attribute set on the module or `builtins`, `globals()`, `vars()`,
-  `setattr()`, `exec()`, `pywork.__code__`. `main` as it is still passes, with no reason given. All 11 mutants of the
-  new check are caught. A `global` or `nonlocal` name is caught where it is assigned.
+  dotted quad or a hex colon pair, counted by redacted position:
+  - against the previous head `ff8f1feb`: 0 lines where the previous head redacts text this head keeps; 501 lines
+    where this head redacts more;
+  - against main `d4dd6e53`: 17,351 lines where main broke Rust paths this head keeps, and 66 lines where this head
+    redacts text main keeps. All 66 are hex-only names, such as `prevrandao:B256::ZERO`: false markers, no text
+    revealed. (Counted by markers per line instead, as the first version of this section did: 0 and 553 against
+    `ff8f1feb`, 18,510 and 13 against main.)
+- Mutants, on temporary copies, of the code both reviews changed: 33 in all, 32 caught. Redaction code: 16 of 16
+  non-equivalent caught, including the non-ASCII glue letter, which the second review showed is not equivalent (now
+  pinned by `\u00e9::cafe_id`). The one survivor is equivalent: `':::'` widened to `'::'`, because `run[limit + 1:]`
+  then starts with a lone `:`, which no address does. F1: 16 of 16. Dropping any one of the pattern's three `\b` fails
+  the self-test.
+- F1 mutants in the self-test: 19 rebinding edits (assignment, `+=`, `del`, a `for`, `with` or `except` target, an
+  import alias, a nested `def` and a second `def ok`, an attribute set on the module or `builtins`, `globals()`,
+  `vars()`, `setattr()`, `exec()`, `pywork.__code__`) and 15 exit, patching and `ok` edits, all refused.
 - Linear: 100,000-character runs of dots, `:::`, labels, paths and `_` take under 0.4 s each; a 1,000,000-character
   word run 0.15 s and a 1,000,000-digit hex blob 0.17 s (both were quadratic before); a 40,000-character word run and
-  hex blob are in the self-test. Residual, documented: one word made of the key word `passwd` repeated (120,000
-  characters) still takes about 41 s, because each occurrence rescans the rest of the word; making that linear would
-  need possessive quantifiers (Python 3.11 or later) or a different matcher, and node logs do not print such words.
-- Correction: the commit message of `3e4a9a68` counted "22" mutants; the figures above are the right ones (`c332942f`
-  says so too).
+  hex blob are in the self-test. Residual, documented: one word made of a key word repeated stays quadratic, for
+  `secret`, `private key`, `api key` and `passw(or)d` (200,000 characters of `secret`: about 160 s; of `passwd`,
+  120,000: 40 to 55 s, host-dependent), because each occurrence rescans the rest of the word. Making that linear would
+  need possessive quantifiers (Python 3.11 or later) or a different matcher; node logs do not print such words, and a
+  hex blob cannot hold them.
+- Corrections to earlier statements: the commit message of `3e4a9a68` counted "22" mutants and `c332942f` "15 of 15
+  plus 2 equivalent"; `ec17fe80` listed `addr:fe80::beefx` among the addresses main redacted, which main does not. The
+  figures above are the right ones.
 
-| Self-test (5 runs each, interleaved, same host) | main `d4dd6e53`, median | this branch `95db9c8c`, median | Cases |
+| Self-test (5 runs each, interleaved, same host) | main `d4dd6e53`, median | this branch `1e5c3ad3`, median | Cases |
 |---|---|---|---|
-| `e2e_devnet.py --self-test` | 0.116 s | 1.566 s | 17 → 21 |
-| `e2e_evidence.py --self-test` | 0.223 s | 0.242 s | 14 → 24 |
+| `e2e_devnet.py --self-test` | 0.120 s | 3.375 s | 17 → 22 |
+| `e2e_evidence.py --self-test` | 0.254 s | 0.253 s | 14 → 24 |
 
-The `e2e_devnet` self-test is slower because each of the 19 F1 mutants re-parses `main`. The raw runs are in the
+The `e2e_devnet` self-test is slower because each of the 34 F1 mutants re-parses `main`. The raw runs are in the
 delivered `selftest-times-after-review.json`. The live `e2e_devnet.py` run is unchanged by these commits.
