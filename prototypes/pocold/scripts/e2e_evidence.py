@@ -106,6 +106,19 @@ def ipv6_in(run):
     return None
 
 
+def ipv6_after_label(run):
+    """For a run that holds no address as a whole: the address that starts after one of its first two single ':'
+    (a label such as 'addr:' or 'id:' runs into the candidate: 'addr:fe80::1' gives the run ':fe80::1', 'id:fe80::1'
+    the run 'd:fe80::1'), as (the text before it, the address, the text after it), or None. Only tried when the whole run
+    is no address, so everything redacted before is redacted the same way (2027-01-01: such addresses were kept)."""
+    starts = [i + 1 for i, c in enumerate(run[:run.find('::') if '::' in run else len(run)]) if c == ':'][:2]
+    for k in starts:
+        hit = ipv6_in(run[k:])
+        if hit:
+            return (run[:k],) + hit
+    return None
+
+
 def rust_path(address, before, after):
     """Whether an address form `ipv6_in` found is a piece of a Rust `a::b` path, not an address: `before` and `after`
     are the characters around it ('' at the text's ends). It is one only if an identifier continues past it (a word
@@ -141,11 +154,17 @@ def redact(text, secrets):
 
     def address6(m):
         hit = ipv6_in(m.group(0))
+        lead = ''
+        if not hit:
+            labelled = ipv6_after_label(m.group(0))
+            if labelled:
+                lead, hit = labelled[0], labelled[1:]
         if hit and is_address(hit[0]):
-            before, after = m.string[max(0, m.start() - 1):m.start()], (hit[1] or m.string[m.end():m.end() + 1])[:1]
+            before = lead[-1:] if lead else m.string[max(0, m.start() - 1):m.start()]
+            after = (hit[1] or m.string[m.end():m.end() + 1])[:1]
             if not rust_path(hit[0], before, after):
                 found.append(1)
-                return '[REDACTED-IP]' + hit[1]
+                return lead + '[REDACTED-IP]' + hit[1]
         return m.group(0)
     text = IPV6_CANDIDATE.sub(address6, text)
     text = IPV4_CANDIDATE.sub(address, text)
@@ -302,6 +321,12 @@ def self_test():
         'IPv4 with ports redacted, loopback and the unspecified address kept': [
             ('peer 198.51.100.23:30300 self 192.0.2.7:9 at 203.0.113.87.', f'peer {R}:30300 self {R}:9 at {R}.'),
             ('loop 127.0.0.1:8540 [::1]:8545 ::1 :: any 0.0.0.0 [::]:30300',) * 2,
+        ],
+        'an address right after a colon-terminated label is redacted (the candidate starts at that colon)': [
+            ('addr:fe80::1 peer:2001:db8::8a2e:370:7334 x ip:2001:db8::1, v4:198.51.100.7', f'addr:{R} peer:{R} x ip:{R}, v4:{R}'),
+            ('to:[2001:db8::1]:30303 from:2001:db8::5:30300', f'to:[{R}]:30303 from:{R}:30300'),
+            # 'd:fe80::1' is itself a valid address, so the run is redacted whole (privacy first), as before.
+            ('id:fe80::1%eth0', f'i{R}'),
         ],
         'an ambiguous token that is an address on its own is redacted': [
             ('abc::def dead::beef cafe::Face (fe80::) =abc::def; abc::def.x dead::beef:y', f'{R} {R} {R} ({R}) ={R}; {R}.x {R}:y'),
