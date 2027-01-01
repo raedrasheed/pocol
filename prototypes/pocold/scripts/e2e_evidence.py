@@ -316,7 +316,10 @@ def self_test():
     # PR #139 review: runs that backtracked cubically (about 6 s at 1,600 characters, 8x per doubling) take milliseconds.
     import time
     t = time.monotonic()
-    for adversarial in ('a:' * 50_000 + 'g', ':' * 100_000 + 'g', '1.' * 50_000 + 'x', ('ab:' * 30 + ' ') * 3000):
+    # 2027-01-01: a long run of word characters (a hex blob such as raw transaction data) made the secret-pair
+    # pattern quadratic (about 5 s at 16,000 characters, 4x per doubling), on main too.
+    for adversarial in ('a:' * 50_000 + 'g', ':' * 100_000 + 'g', '1.' * 50_000 + 'x', ('ab:' * 30 + ' ') * 3000,
+                        'x' * 40_000, '0x' + 'ab' * 20_000):
         redact(adversarial, set())
     linear = time.monotonic() - t < 5.0
     with open(os.path.join(small, 'out', 'run-s', 'n.log'), 'rb') as f:
@@ -405,7 +408,7 @@ def self_test():
         'status snapshot kept': 'run-1/status-f1.json' in copied,
         'a copied log keeps its Rust paths and redacts the address beside them':
             b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: Sha256::digest to [[REDACTED-IP]]:30303\n' in blob,
-        'linear on long colon and hex runs': linear,
+        'linear on long colon, hex and word runs': linear,
         **line_checks,
     }
     shutil.rmtree(root, ignore_errors=True)
