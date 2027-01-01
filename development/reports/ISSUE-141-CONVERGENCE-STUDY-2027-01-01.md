@@ -5,7 +5,7 @@
 | Date | 2027-01-01 |
 | Scope | Test tooling and documentation only. The node binary is unmodified; no consensus, fork-choice, tie-break, work, validation, finality, mining or reward rule changed. Issue #141 stays open. |
 | Binary | `pocold` built from `21ad7cec`; its node sources are identical to main `d4dd6e53` (`git diff --quiet 21ad7cec d4dd6e53 -- prototypes/pocold/src prototypes/lp1-node prototypes/lp4-execution …`). SHA-256 `efd8dc170c3d17abf968527c6e3667f55562d1a99f066627027630618bd66cd8`, recorded in every trial. |
-| Harness | `prototypes/pocold/scripts/convergence_study.py` (self-test 8/8) and `convergence_study_summary.py`, this branch. Some of the 43 records came from earlier in-session versions of the harness (§3, Pre-registration and harness versions); its known limitations are in §10. |
+| Harness | `prototypes/pocold/scripts/convergence_study.py` (self-test 8/8) and `convergence_study_summary.py`, this branch. 27 of the 43 records came from earlier in-session versions of the harness file (§3, Pre-registration and harness versions); its known limitations are in §10. |
 | Network | Throwaway loopback devnet, 3 miners a, b, c and an observer d without a miner; `init-devnet` with the `e2e_devnet.py` parameters; disposable keys. No Mainnet, real account or production key. |
 | Evidence | `evidence-2027-01-01-issue-141-study/`: the pre-registered `PLAN.json`, and one row per trial in `summary.csv` and `summary.json` (split, per-step verdicts, times, reorg counters, restart and resume results, choices, flags). The full per-trial records (`results.jsonl`: every node's state per step and the event timeline) are delivered with the study but not committed, as the repository ignores `*.jsonl`; the work directories (journals, keys, node logs) stay local. |
 
@@ -67,24 +67,29 @@ not; `rpc.rs` 1101-1105, through `view_by_hash`); the orphan pool is separate. "
   with d. So from the second attach d relays between the sides: the lighter side converges through d during the order
   phase, and the later reconnection step of those trials measures nothing new. d's own choice, the quantity the case
   tests, is unaffected.
-- **Reconnection cycles** reconnect at once (`convergence_study.py` restarts the nodes with their peers back), so each
-  is in effect two more restarts with the network whole, not a period spent partitioned.
+- **Reconnection cycles.** Each cycle restarts every node isolated (no peers, no listener) and then at once restarts
+  them with their peers back, with no wait and no miner in between. So each is in effect two more restarts rather than a
+  period spent partitioned.
 - **Pre-registration and harness versions.** `PLAN.json` fixes the matrix, seeds, bounds and the counting rule: a trial
   counts for the tie case only if the frozen sides carried equal totalWork and every node stored both tips; otherwise
   it is reported under the split it produced. After the main matrix, an extension (same bounds and counting rule) was
   registered in `PLAN.json` because ties are probabilistic: more seeds for `skew` and `order` at depth 1 and for `tie`
   at depths 2 and 5. What the artifacts can and cannot show:
-  - The plan was written in the session before the main matrix ran, but the only copy kept is the one rewritten when
-    the extension was registered (11:29:42 UTC, after the main matrix had run from 10:58:50), so the main-matrix
-    version is not preserved on its own. The committed copy's `binary` field was edited afterwards, to replace a local
-    path with the build's commit and hash.
+  - By the session's own account the plan was written before the main matrix ran; no artifact shows it, because the
+    only copy kept is the one rewritten when
+    the extension was registered (11:29:42 UTC, after the main matrix had run from 10:58:50), and it says
+    `registered_before_runs: true`. The committed copy's `binary` field was edited afterwards, to replace a local path
+    with the build's commit and hash.
   - The `order` expectation changed during the study, although `PLAN.json` says the extension kept the same rules. The
     main-matrix order trials (`order-d1-s1`, `-s2`, `order-d2-s1`, `-s2`) ran a version that expected "the first
     imported child is kept" and did not record the fork children; `order-d1-s2` failed that pre-registered expectation
     (`UNEXPECTED` in summary.json, kept as it was). The extension's order trials (`order-d1-s3` to `-s6`) ran a
     flag-aware expectation and record the fork children (§4, Delivery order).
-  - The harness file was last edited at 11:30:48 UTC, a minute after the extension's first trial (`skew-d1-s3`, 11:29:43)
-    started, so the 4 `skew-d1` extension trials also ran a version before the committed one. No record stores a
+  - The harness file was last edited at 11:30:48 UTC, after the whole main matrix (10:58:50 to 11:25:06) and a minute
+    after the extension's first trial (`skew-d1-s3`, 11:29:43) started. So 27 of the 43 records ran an earlier
+    in-session version of the file: all 23 main-matrix trials and the 4 `skew-d1` extension trials. Only the 16 later
+    extension records (`order-d1-s3` to `-s6`, `tie` at depths 2 and 5 with seeds 4 to 9) ran the committed one. What
+    the earlier versions differed in, beyond the `order` expectation, is not recoverable, and no record stores a
     harness hash. The committed harness reproduces the method and the matrix (§9), not those records byte for byte.
 
 ## 4. Results (43 trials, 54 minutes, no harness error)
@@ -96,16 +101,18 @@ not; `rpc.rs` 1101-1105, through `view_by_hash`); the orphan pool is separate. "
 | Near-equal work (one branch heavier) | 27 (tie 17, diff 4, order 2, skew 2, resume 2) | equal height with a small work difference, or one block deeper; difference 2,232 to 43,093 work units (median 4,579) | every node already on the heavier tip at the first check once every node stored it (the timer, ≤ 0.01 s, starts there; from the end of the reconnection step, 0.03–0.05 s by the events; the bound was 60 s); restart: same heads in the 23 trials that had one (not in the order-d2 and resume trials) |
 | Tie broken by new work (overtake) | 8 | one block in 7 trials, two in `tie-d1-s3` (the miner made a second block before it was stopped) | every node already on the new heavier tip at the first check after the miner's restart (≤ 0.01 s; 0.02–0.03 s from the overtake block event); reorganization depth 1 (7 trials) or 2 (1) |
 | Resumed mining (#143 criterion) | 43 checks in 41 trials (all but the 2 references; each `resume` trial checks after one side resumes and again after all do) | — | 43/43: every node identical at every height 1..H, one totalWork on one snapshot, W equal for every head |
-| Restart | 39 checks in 31 trials | — | 39/39 the same head before and after: 31 restarts once the reconnection had converged, and 8 after an overtake (`tie-d1-s1` to `-s3`, `tie-d2-s1`, `skew-d1-s3` to `-s6`). summary.csv and summary.json carry only the first restart of a trial, so they count 31 |
+| Restart | 39 checks in 31 trials | — | 39/39 the same head before and after: 27 after the reconnection step (19 once the nodes had converged on the heavier tip, 8 while an equal-work tie held, in `tie-d1-s1` to `-s3`, `tie-d2-s1`, `skew-d1-s3` to `-s6`) and 12 later (8 after the overtake in those same 8 ties, 4 in the `diff` trials after convergence). summary.csv and summary.json carry only the first restart of a trial, so they count 31 |
 
 No trial ended with a node on a lighter tip after storing the heavier one (0 of 35 that had one), and no tie showed a
-head change during its 30 s observation window. The 27 near-equal trials had no observation window after converging,
-only the comparisons at restarts and cycles; a scan of the local node logs found no node returning to a head it had
-left across its 3,244 head changes (0 oscillations). The deepest reorganization recorded was 5 blocks (a depth-5
+head change during its 30 s observation window. The 27 near-equal trials had no observation window after converging:
+23 of them had a restart and 19 reconnection cycles, and the 4 `order-d2` and `resume` trials had neither. A scan of
+the local node logs found no node returning to a head it had left, across the 3,244 head changes in all 137 node logs
+(nearly all of them ordinary extensions; 0 oscillations). The deepest reorganization recorded was 5 blocks (a depth-5
 near-equal split resolving on reconnection), but the nodes' reorg counters reset at every restart and the harness
-restarts nodes at every step, so that figure covers only the reconnection and overtake windows. Branch switches in the
-order phase and during resumed mining are not counted by it: the same log scan found 57 same-height head replacements
-in 29 trials, several during resumed mining, as the #143 criterion allows before mining stops.
+restarts nodes at every step, so that figure covers only the reconnection and overtake windows. The same log scan found
+57 same-height head replacements in 29 trials: 28 at or below the split tip in the tie, diff and skew trials (the
+reconnection windows, which the counters cover), and 29 in the order phase, in the resume trials and above the split
+tip during resumed mining (which they do not cover, and which the #143 criterion allows before mining stops).
 
 **Which branch each node kept in a tie.** `signed` is read from each node's own `head … signed=` and `lock … FB` log
 lines for the fork point's children (for the depth-2 tie `tie-d2-s1`, the blocks at h=11, both fallbacks; the
@@ -154,7 +161,8 @@ ties plain first-import order would give the same choices, and only `order-d1-s2
     `tie` trials at depth 2 came out unequal (of the 15 trials aimed at an equal depth-2 split, the 2 `diff` trials
     excluded, 14). A likely cause, not measured here: the side that holds the slot's proposer produces a signed block
     with a wall-clock timestamp while the other side produces a fallback at a fixed one, so their targets (and work)
-    diverge. Deeper
+    diverge. The one equal depth-2 tie (`tie-d2-s1`) is a partial counterexample: its frozen tips were one signed and
+    one fallback (`frozen_tip_signed` in summary.csv), and the work was still equal. Deeper
     frozen ties do occur in `e2e_devnet.py` (depths up to 5 in the PR #143 runs), where they resolved once mining
     resumed, by the same #143 criterion;
   - out-of-order and tip-first block delivery. This harness delivers branches through ordinary sync; the tip-first
@@ -218,8 +226,11 @@ directory holds node data and disposable keys: keep it out of the repository.
 
 ## 10. Known limitations of the harness (independent review, 2027-01-01)
 
-None of these changed a verdict in this data: every overtake grew, no RPC error occurred, and every check passed. They
-are follow-ups, not fixed on this branch, so the committed harness still matches the method the records came from.
+None of these changed a verdict in this data: every overtake grew, no trial aborted with an error, and every
+convergence, restart and resume check passed (the one expectation that failed, `order-d1-s2`'s, is discussed in §4).
+RPC errors inside `observe()` and `wait_for()` are swallowed and not counted, so "no RPC error" cannot be claimed.
+These are follow-ups, not fixed on this branch, so the committed harness stays the version that produced the last 16
+records (§3).
 
 - `overtake()` does not check that every node stored the new tip, nor use whether the miner grew: a delivery timeout
   or a miner that never produced a block would be labelled "lighter kept after heavier stored", a false failure, never
