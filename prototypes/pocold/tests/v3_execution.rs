@@ -488,6 +488,8 @@ mod on_chain {
             assert_eq!(e["message"],"The node is still checking pending transactions after a new block. Try again in a moment.","{e}");
         }
         node.requeue_for_revalidation(Vec::new());assert!(!node.pool_pending(),"settled");
+        // The test hook keeps the pool's byte cap, as relay_tx does: more than POOL_MAX_BYTES is not queued.
+        node.requeue_unsettled(vec![0;pocold::node::POOL_MAX_BYTES+1]);assert!(!node.pool_pending(),"over the pool cap: not queued");
         // Recipients: the send screen's rule (full address, not zero, precompile, system program or contract).
         let contract=alice.address().create(2);
         let deploy=Tx{chain_id:777938,nonce:2,max_priority:U256::from(7),max_fee:next_base(&node)*U256::from(2)+U256::from(7),gas:200_000,to:None,value:U256::ZERO,
