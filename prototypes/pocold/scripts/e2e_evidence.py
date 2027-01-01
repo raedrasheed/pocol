@@ -53,7 +53,10 @@ SECRET_VALUE = re.compile(r'(?:0x)?[0-9a-fA-F]{32,}|[A-Za-z0-9+/_-]{40,}={0,2}')
 # were kept in the clear before the 2027-01-01 review.
 IPV4_CANDIDATE = re.compile(r'(?<!\d)(?<!\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)')
 IPV6_CANDIDATE = re.compile(r'(?<![0-9A-Fa-f:.])[0-9A-Fa-f:.]+(?:%[\w.-]+)?')
-PAIR = re.compile(r'(?i)((?:\w*secret\w*|\w*private[ _-]?key\w*|passw(?:or)?d\w*|passphrase|mnemonic|\w*token|api[ _-]?key\w*)["\']?[ \t]*[:=][ \t]*)("[^"\n]*"|\'[^\'\n]*\'|[^\s"\',}]+)')
+# PAIR: the `\w*`-led names start at a word boundary. A match of one inside a word also matches from the word's start
+# (`\w*` takes the letters before it), so the matches are the same; without the `\b` each position inside a long word run
+# rescanned it, quadratic (2027-01-01).
+PAIR = re.compile(r'(?i)((?:\b\w*secret\w*|\b\w*private[ _-]?key\w*|passw(?:or)?d\w*|passphrase|mnemonic|\b\w*token|api[ _-]?key\w*)["\']?[ \t]*[:=][ \t]*)("[^"\n]*"|\'[^\'\n]*\'|[^\s"\',}]+)')
 BEARER = re.compile(r'(?i)\b((?:bearer|basic)[ \t]+)([A-Za-z0-9._~+/=-]+)')
 COOKIE = re.compile(r'(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)')
 USERINFO = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@:]+:[^/\s@]+@')
