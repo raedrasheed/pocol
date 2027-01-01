@@ -2325,7 +2325,9 @@ machine fields or any consensus-pinned file.
 2. **Typed or pasted amounts (UX-01).** The Send amount is accepted in exactly two forms and sent canonical: plain
    digits (`1000.5`) or thousands grouped by commas only, a first group of 1 to 3 digits without a leading zero and then
    groups of three (`1,000.5`), with at most 18 decimals. Anything else (`1,00`, `1.000,5`, `0,001`, spaces, apostrophes,
-   signs, exponents, a bare point, other digits) is refused in the dialog with the reason, never guessed or stripped.
+   signs, exponents, a bare point, other digits) is refused in the dialog with the reason, never guessed or stripped;
+   only ASCII space, tab, CR and LF around the amount are dropped, identically on both apps (other whitespace such as
+   U+00A0 is refused).
    Where the device (Android locale) or Windows culture writes decimals with a comma, "1,500" could mean 1.5, so there
    no comma is accepted at all: plain digits with a point only, with that reason.
    The Android field shows the numeric keyboard without its key filter, so a pasted value reaches this check unchanged.
@@ -2350,7 +2352,9 @@ machine fields or any consensus-pinned file.
    never reduced or increased. The explicit Confirm & sign is unchanged.
 5. **MAX in the apps (UX-02).** A MAX button sits directly beside the amount field (at least 48 dp / the field's
    height), disabled unless the engine is connected and the recipient is a full 0x address; a note explains that the
-   maximum network fee stays reserved and the amount stays editable. A MAX answer fills the field (grouped) and shows the
+   maximum network fee stays reserved and the amount stays editable. A MAX answer fills the field in the form the same
+   dialog's Review accepts (grouped; where the device or culture writes decimals with a comma, the canonical digits, as
+   item 2 refuses every comma there: wallet UX review 2027-01, `WalletText.maxField` / `Wallet.MaxField`) and shows the
    reserved fee; an error (insufficient funds, invalid recipient, offline) is shown in the dialog. Stale answers never
    fill it: Android sends MAX with its own kind over the C2 request ids (`SendMax` maps each accepted id to the press;
    only the open dialog's latest press counts, and only while its recipient, amount text and account are those of the

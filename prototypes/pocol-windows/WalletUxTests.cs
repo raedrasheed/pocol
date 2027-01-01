@@ -57,6 +57,14 @@ internal static class WalletUxTests {
    Check(Wallet.Typed(bad)==null,"accepted "+bad);
   Check(Wallet.Typed(null)==null,"null input");
   Check(Wallet.Typed("1000.5",true)=="1000.5"&&Wallet.Typed("1,500",true)==null&&Wallet.Typed("1,000.5",true)==null&&Wallet.Typed("1,500",false)=="1500","a comma-decimal culture takes no comma");
+  // UX-02: what MAX writes into the box passes the same window's Review unchanged, in both kinds of culture.
+  foreach(string x in new[]{"999","1000","12500.5","1234566.123456789012345678","0.000000000000000001","115792089237316195423570985008687907853269984665640564039457.584007913129639935"})
+   foreach(bool cd in new[]{false,true})Check(Wallet.Typed(Wallet.MaxField(x,cd),cd)==x,"MAX fill "+x+" (commaDecimal "+cd+"): "+Wallet.MaxField(x,cd));
+  Check(Wallet.MaxField("1234566.5",false)=="1,234,566.5"&&Wallet.MaxField("1234566.5",true)=="1234566.5","MAX fill form");
+  // The same trimming as Android: only space, tab, CR and LF around the amount; other whitespace is refused.
+  Check(Wallet.Typed(" 1000.5\t")=="1000.5"&&Wallet.Typed("\r\n1,000\n")=="1000","ASCII whitespace around an amount");
+  foreach(string bad in new[]{"\u00a01000.5","1000.5\u00a0","\u20071,000","\u000b1000","1000\f","\u00001000","\u30001000"})
+   Check(Wallet.Typed(bad)==null,"accepted whitespace U+"+((int)bad[0]).ToString("X4")+"/U+"+((int)bad[bad.Length-1]).ToString("X4"));
   Check(Wallet.MaxFilled("1234.5")=="Maximum fee reserved: 1,234.5 PCOL. Review checks the amount and fee again before signing.","max filled");
   Check(Wallet.FullAddress(R1)&&!Wallet.FullAddress("0x123")&&!Wallet.FullAddress("0x"+Repeat("g",40))&&!Wallet.FullAddress(R1+"\n0")&&!Wallet.FullAddress(null),"address");
  }
@@ -129,6 +137,19 @@ internal static class WalletUxTests {
   amount2.Text="1,000.5";Pump();Click(review2);
   Check(sent.Count==n+1&&Last=="{\"method\":\"quote_send\",\"to\":\""+R2+"\",\"amount\":\"1000.5\"}"&&!send2.IsVisible,"Review command: "+Last);
   Set("pending",false);
+  // Wallet UX-02 review (2027-01): where the culture writes decimals with a comma, Review takes no comma, so MAX fills the
+  // canonical digits there and Review sends them unchanged (it was grouped, and refused by the same window).
+  var culture=System.Threading.Thread.CurrentThread.CurrentCulture;
+  try{
+   System.Threading.Thread.CurrentThread.CurrentCulture=new System.Globalization.CultureInfo("de-DE");
+   var send3=w.SendWindow();send3.Show();Pump();
+   var to3=Tagged<TextBox>(send3,"send-to");var amount3=Tagged<TextBox>(send3,"send-amount");var max3=Tagged<Button>(send3,"send-max");var review3=Tagged<Button>(send3,"send-review");
+   to3.Text=R2;Pump();Click(max3);Response(MaxReply(R2,"1234566.123456789012345678"));
+   Check(amount3.Text=="1234566.123456789012345678","MAX in a comma-decimal culture: "+amount3.Text);
+   n=sent.Count;Click(review3);
+   Check(sent.Count==n+1&&Last=="{\"method\":\"quote_send\",\"to\":\""+R2+"\",\"amount\":\"1234566.123456789012345678\"}"&&!send3.IsVisible,"Review after MAX in a comma-decimal culture: "+Last);
+   Set("pending",false);
+  }finally{System.Threading.Thread.CurrentThread.CurrentCulture=culture;}
   // The review shows every amount grouped and waits for the explicit confirmation.
   var q=D("type","quote","quoteId","0xq1","kind","transfer","to",R2,"from",Me,"amount","1000.5","maximumFee","0.0000577775625","maximumTotal","1000.5000577775625","chainId",31337,"expiresInSeconds",60);
   bool confirmed=false;var rv=w.ReviewWindow(q,()=>confirmed=true);rv.Show();Pump();

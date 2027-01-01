@@ -138,11 +138,20 @@ final class WalletText {
     /** As above; `commaDecimal`: the device writes decimals with a comma, so "1,500" could mean 1.5 there and any comma is
      *  refused (plain digits with a point only). */
     static String typedAmount(String typed,boolean commaDecimal){
-        if(typed==null)return null;String t=typed.trim();
+        if(typed==null)return null;String t=trimmed(typed);
         if(t.matches("[0-9]+(\\.[0-9]{1,18})?"))return t;
         if(!commaDecimal&&t.matches("[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]{1,18})?"))return t.replace(",","");
         return null;
     }
+    /** Wallet UX-01/02: whether `locale` writes decimals with a comma (then no comma is accepted at all). */
+    static boolean commaDecimal(java.util.Locale locale){return new java.text.DecimalFormatSymbols(locale).getDecimalSeparator()==',';}
+    /** Wallet UX-02: the text MAX puts in the amount field for the engine's canonical `amount`: grouped, except where
+     *  the locale writes decimals with a comma, whose Review takes no comma (UX-01), so the canonical digits there. What
+     *  MAX writes must pass the same dialog's Review unchanged. */
+    static String maxField(String amount,boolean commaDecimal){return commaDecimal?amount:grouped(amount);}
+    /** Only space, tab, CR and LF around a typed or pasted amount are dropped, as on Windows (String.trim() would also
+     *  drop other control characters, .NET Trim() other Unicode spaces such as U+00A0): anything else stays and is refused. */
+    static String trimmed(String s){int a=0,b=s.length();while(a<b&&" \t\r\n".indexOf(s.charAt(a))>=0)a++;while(b>a&&" \t\r\n".indexOf(s.charAt(b-1))>=0)b--;return s.substring(a,b);}
     static final String AMOUNT_FORMAT_PLAIN="Enter the amount in digits with a point for decimals (up to 18 decimal places) and no thousands separators.";
     static final String AMOUNT_FORMAT="Enter the amount in digits with up to 18 decimal places. Separate thousands only with commas, for example 1,000.5.";
     /** Wallet UX-02: the Send dialog's MAX button. */

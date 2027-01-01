@@ -154,11 +154,18 @@ internal sealed partial class Wallet {
  internal static string Typed(string typed){return Typed(typed,false);}
  // commaDecimal: Windows writes decimals with a comma here, so "1,500" could mean 1.5 and any comma is refused.
  internal static string Typed(string typed,bool commaDecimal){
-  if(typed==null)return null;string t=typed.Trim();
+  // Only space, tab, CR and LF around it are dropped, as on Android (Trim() would also drop U+00A0 and other spaces).
+  if(typed==null)return null;string t=typed.Trim(' ','\t','\r','\n');
   if(Regex.IsMatch(t,"^(?:"+"[0-9]+(\\.[0-9]{1,18})?"+")\\z",RegexOptions.CultureInvariant))return t;
   if(!commaDecimal&&Regex.IsMatch(t,"^(?:"+"[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]{1,18})?"+")\\z",RegexOptions.CultureInvariant))return t.Replace(",","");
   return null;
  }
+ // Wallet UX-01/02: whether the current culture writes decimals with a comma (then no comma is accepted at all).
+ internal static bool CommaDecimal(){return System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator==",";}
+ // Wallet UX-02: the text MAX puts in the amount box for the engine's canonical amount: grouped, except where the
+ // culture writes decimals with a comma, whose Review takes no comma (UX-01), so the canonical digits there. What MAX
+ // writes must pass the same window's Review unchanged.
+ internal static string MaxField(string amount,bool commaDecimal){return commaDecimal?amount:Group(amount);}
  internal const string AmountFormatPlain="Enter the amount in digits with a point for decimals (up to 18 decimal places) and no thousands separators.";
  internal static bool FullAddress(string to){return to!=null&&Regex.IsMatch(to.Trim(),"^(?:"+"0x[0-9a-fA-F]{40}"+")\\z",RegexOptions.CultureInvariant);}
  internal const string AmountFormat="Enter the amount in digits with up to 18 decimal places. Separate thousands only with commas, for example 1,000.5.";
@@ -197,7 +204,7 @@ internal sealed partial class Wallet {
    if(pending){maxCurrent=seq;maxInFlight=seq;}
   };
   review.Click+=(s,e)=>{
-   bool commaDecimal=System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator==",";
+   bool commaDecimal=CommaDecimal();
    string canonical=Typed(amount.Text,commaDecimal);if(canonical==null){note.Text=commaDecimal?AmountFormatPlain:AmountFormat;return;}
    bool before=pending;Command(Cmd("method","quote_send","to",to.Text.Trim(),"amount",canonical));
    // Not sent (no engine, or a request still pending): the reason in the window too, which stays open.
@@ -213,7 +220,8 @@ internal sealed partial class Wallet {
   string amount=Text(d,"amount");
   if(Typed(amount)!=amount)return;
   if(sendTo.Text.Trim()!=maxTo||sendAmount.Text!=maxAmount||address!=maxAccount||engine!=maxEngine||!string.Equals(Text(d,"to"),maxTo,StringComparison.OrdinalIgnoreCase))return;
-  filling=true;try{sendAmount.Text=Group(amount);sendAmount.CaretIndex=sendAmount.Text.Length;}finally{filling=false;}
+  // In the form this window's Review accepts (UX-01: a comma-decimal culture takes no comma), so MAX reaches Review unchanged.
+  filling=true;try{sendAmount.Text=MaxField(amount,CommaDecimal());sendAmount.CaretIndex=sendAmount.Text.Length;}finally{filling=false;}
   sendNote.Text=MaxFilled(Text(d,"maximumFee"));
  }
  // Activity rows: the engine's transaction kinds (a registration by replacement is a "registration").

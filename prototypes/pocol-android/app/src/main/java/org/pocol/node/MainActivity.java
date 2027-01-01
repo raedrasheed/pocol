@@ -221,7 +221,7 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(d->{if(sendDialog==dialog){sendDialog=null;sendTo=null;sendAmount=null;sendNote=null;sendRefresh=null;sendMax.invalidate();}});
         dialog.setOnShowListener(v->{styleDialog(dialog);enableMax.run();dialog.getButton(-1).setOnClickListener(b->{
             // A device that writes decimals with a comma takes no comma at all (UX-01: "1,500" could mean 1.5 there).
-            boolean commaDecimal=new java.text.DecimalFormatSymbols(java.util.Locale.getDefault()).getDecimalSeparator()==',';
+            boolean commaDecimal=WalletText.commaDecimal(java.util.Locale.getDefault());
             String canonical=WalletText.typedAmount(amount.getText().toString(),commaDecimal);
             if(canonical==null){note.setText(commaDecimal?WalletText.AMOUNT_FORMAT_PLAIN:WalletText.AMOUNT_FORMAT);return;}
             if(command(object("method","quote_send","to",to.getText().toString().trim(),"amount",canonical),"general"))dialog.dismiss();});});
@@ -240,7 +240,8 @@ public final class MainActivity extends Activity {
         String amount=Json.str(a.response,"amount");
         if(WalletText.typedAmount(amount)==null||!amount.equals(WalletText.typedAmount(amount)))return;
         if(!sendMax.unchanged(sendTo.getText().toString().trim(),sendAmount.getText().toString(),snapshot.optString("address"),Json.str(a.response,"to")))return;
-        filling=true;try{sendAmount.setText(WalletText.grouped(amount));sendAmount.setSelection(sendAmount.length());}finally{filling=false;}
+        // In the form this dialog's Review accepts (UX-01: a comma-decimal locale takes no comma), so MAX reaches Review unchanged.
+        filling=true;try{sendAmount.setText(WalletText.maxField(amount,WalletText.commaDecimal(java.util.Locale.getDefault())));sendAmount.setSelection(sendAmount.length());}finally{filling=false;}
         sendNote.setText(WalletText.maxFilled(Json.str(a.response,"maximumFee")));
     }
     private void receive(){

@@ -175,6 +175,16 @@ public final class JniBoundaryTest {
                 equal(WalletText.typedAmount("1000.5",true),"1000.5");
                 for(String bad:new String[]{"1,500","1,000.5","1,5"})if(WalletText.typedAmount(bad,true)!=null)throw new AssertionError("comma accepted in a comma-decimal locale: "+bad);
                 equal(WalletText.typedAmount("1,500",false),"1500");
+                // UX-02: what MAX writes into the field passes the same dialog's Review unchanged, in both kinds of locale.
+                for(String x:new String[]{"999","1000","12500.5","1234566.123456789012345678","0.000000000000000001",
+                        "115792089237316195423570985008687907853269984665640564039457.584007913129639935"})
+                    for(boolean cd:new boolean[]{false,true})equal(WalletText.typedAmount(WalletText.maxField(x,cd),cd),x);
+                equal(WalletText.maxField("1234566.5",false),"1,234,566.5");equal(WalletText.maxField("1234566.5",true),"1234566.5");
+                if(!WalletText.commaDecimal(java.util.Locale.GERMANY)||WalletText.commaDecimal(java.util.Locale.US))throw new AssertionError("commaDecimal");
+                // The same trimming as Windows: only space, tab, CR and LF around the amount; other whitespace is refused.
+                equal(WalletText.typedAmount(" 1000.5\t"),"1000.5");equal(WalletText.typedAmount("\r\n1,000\n"),"1000");
+                for(String bad:new String[]{"\u00a01000.5","1000.5\u00a0","\u20071,000","\u000b1000","1000\f","\u00001000","\u30001000"})
+                    if(WalletText.typedAmount(bad)!=null)throw new AssertionError("accepted whitespace "+(int)bad.charAt(0)+"/"+(int)bad.charAt(bad.length()-1));
                 equal(WalletText.maxFilled("0.0000577775625"),"Maximum fee reserved: 0.0000577775625 PCOL. Review checks the amount and fee again before signing.");
                 equal(WalletText.maxFilled("1234.5"),"Maximum fee reserved: 1,234.5 PCOL. Review checks the amount and fee again before signing.");
                 if(!WalletText.fullAddress("0x"+"aB".repeat(20))||WalletText.fullAddress("0x"+"a".repeat(39))||WalletText.fullAddress("0x"+"g".repeat(40))||WalletText.fullAddress(null))throw new AssertionError("address");
@@ -308,6 +318,17 @@ class AndroidRoleWiring(unittest.TestCase):
         self.assertEqual(defaults, [''], 'one cached role, defaulting to not miner')
         self.assertIn('private String appMode="";', self.src)
         self.assertIn('private boolean miner(){return WalletText.minerMode(appMode);}', self.src)
+
+    def test_max_fills_the_form_review_accepts(self):
+        # Wallet UX-02 review (2027-01): MAX must write what the same dialog's Review accepts; in a comma-decimal locale
+        # Review takes no comma, so MAX fills the canonical digits there (WalletText.maxField, tested in 'amounts').
+        answer = self.src[self.src.index('private void maxAnswer('):]
+        answer = answer[:answer.index('\n    private ')]
+        self.assertIn('sendAmount.setText(WalletText.maxField(amount,WalletText.commaDecimal(java.util.Locale.getDefault())))', answer)
+        self.assertNotIn('WalletText.grouped(amount)', answer)
+        self.assertEqual(len(re.findall(r'WalletText\.commaDecimal\(java\.util\.Locale\.getDefault\(\)\)', self.src)), 2,
+                         'Review and the MAX fill use one comma-decimal rule')
+        self.assertNotIn('DecimalFormatSymbols', self.src, 'no second copy of the locale rule')
 
     def test_the_tabs_follow_the_role(self):
         render = self.method('render')

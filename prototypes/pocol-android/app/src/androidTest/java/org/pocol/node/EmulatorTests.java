@@ -717,6 +717,24 @@ public final class EmulatorTests extends Instrumentation {
             for (String[] c : fake.commands) check(!c[0].contains("\"confirm\""), "confirmed without the user");
             screenshot("review-transfer", root, rr);
             onMain(() -> { rv.dismiss(); return null; }); waitForIdleSync();
+            // Wallet UX-02 review (2027-01): a comma-decimal locale's Review takes no comma, so MAX fills the canonical digits
+            // there and Review sends them unchanged (the fill was grouped, and the same dialog then refused it).
+            java.util.Locale locale = java.util.Locale.getDefault();
+            try {
+                java.util.Locale.setDefault(java.util.Locale.GERMANY);
+                onMain(() -> { send.performClick(); return null; }); waitForIdleSync();
+                AlertDialog d3 = onMain(() -> getField(a, "sendDialog")); check(d3 != null && d3 != d2 && onMain(d3::isShowing), "the Send dialog did not open (de-DE)");
+                View dr3 = d3.getWindow().getDecorView(); EditText to3 = (EditText) tagged(dr3, "send-to"), amount3 = (EditText) tagged(dr3, "send-amount"); Button max3 = (Button) tagged(dr3, "send-max");
+                onMain(() -> { to3.setText(R2); return null; });
+                long id3 = pressMax(fake, max3, R2);
+                deliver(a, uxStatus("wallet", "ux2", ME, id3, none(), answer(id3, "max_send", maxReply(R2, "1234566.123456789012345678"))));
+                check(text(amount3).equals("1234566.123456789012345678"), "MAX in a comma-decimal locale: " + text(amount3));
+                int c3 = fake.count();
+                onMain(() -> { d3.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                String[] q3 = fake.last(); Map<String, Object> qc3 = Json.object(q3[0]);
+                check(fake.count() == c3 + 1 && qc3 != null && "quote_send".equals(qc3.get("method")) && R2.equals(qc3.get("to"))
+                        && "1234566.123456789012345678".equals(qc3.get("amount")) && !onMain(d3::isShowing), "Review after MAX in a comma-decimal locale: " + q3[0]);
+            } finally { java.util.Locale.setDefault(locale); }
             // UX-03 in the miner role (four tabs).
             deliver(a, uxStatus("miner", "ux2", ME, qid, none(), none()));
             navChecks(a, "miner");
