@@ -425,6 +425,27 @@ def self_test():
                                        + main_src[at:])[0] for m in rebinds}
     checks["work F1 mutants: main rebinding the checker, its ok or its inputs before the live call is refused"] = (
         f1 and not any(f1_mutants.values()))
+    # F1 mutants, second review (2027-01-01): main leaving before the call or with status 0 after a failure, patching
+    # what the checker reaches through a module attribute, or an ok that no longer raises. Each is a (text, its
+    # replacement) edit of main's source; each must be refused.
+    call_at = indent + live
+    exits = [(call_at, indent + "return\n" + call_at), (call_at, indent + "return None\n" + call_at),
+             (call_at, indent + "os._exit(0)\n" + call_at), (call_at, indent + "sys.exit(0)\n" + call_at),
+             (call_at, indent + "signal.signal(signal.SIGALRM, lambda *a: os._exit(0)); signal.alarm(1)\n" + call_at),
+             (call_at, indent + "dn.rpc = lambda *a, **k: None\n" + call_at),
+             (call_at, indent + "import __main__; __main__.resumed_work = lambda *a: ([], [], True)\n" + call_at),
+             (call_at, indent + "global st\n" + indent + "st = lambda i: {}\n" + call_at),
+             ("        dn.stop(work)", "        dn.stop(work)\n        return"),
+             ("        error = e", "        error = e\n        return"),
+             ("        if not cond: raise AssertionError(name)", '        if not cond and "W computed" not in name: raise AssertionError(name)'),
+             ("        if not cond: raise AssertionError(name)", "        if not cond: pass"),
+             ("        if not cond: raise AssertionError(name)", "        cond = True\n        if not cond: raise AssertionError(name)")]
+    f1_exits = {}
+    for old, new in exits:
+        assert main_src.count(old) == 1, old
+        f1_exits[new.strip()] = live_call_verdict(main, live, src=main_src.replace(old, new))[0]
+    checks["work F1 mutants: main leaving early or with status 0, patching a module attribute, or an ok that cannot fail, is refused"] = (
+        f1 and not any(f1_exits.values()))
     # G: the heads change between successive reads (odd node a, b or c; each node's own chain internally consistent,
     # W = 10 x height). The per-head check must judge the very snapshot that met the wait, so a successful verdict
     # never holds unequal totalWork. G1: equal, then one node higher (1180 x3, then 1190 on the odd node). G2: unequal,
