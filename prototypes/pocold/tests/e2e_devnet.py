@@ -243,7 +243,8 @@ def check_resumed_work(ok, tips, work_of, clock=time.time, sleep=time.sleep):
     ok(RESUMED_WORK_CHECK, work_ok, f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
 
 def live_call_verdict(fn, call, forbidden=(), forbidden_names=(), src=None):
-    """Work F1, on fn's parsed code (so comments do not count): (whether `call`, one exact statement, runs on every
+    """Work F1, a static check of fn's own parsed code (so comments do not count; module-level code and the functions
+    fn calls are not read): (whether `call`, one exact statement, runs on every
     path that can return 0 and nothing can swallow its AssertionError, the reasons it does not). It must be the only
     reference to its function, a plain statement directly in the body of fn's one top-level `try` (so not under an
     `if`, a loop, a `with` or a nested `try`), before that body's last statement, `return 0`, the only `return 0` in
@@ -277,10 +278,10 @@ def live_call_verdict(fn, call, forbidden=(), forbidden_names=(), src=None):
     # Nothing in fn may rebind what the call reads (review 2027-01-01: `ok = lambda *a, **k: None` or a rebound input
     # just before the call neutered the re-check while the statement stayed as it was). The names it reads, less those
     # it binds itself (its lambdas' parameters and comprehension targets), have no binding in fn but one `def ok`
-    # directly in its body: no assignment, loop, `with`, `except` or import target, `del`, nested `def` or `class`,
-    # and no attribute of that name is set or deleted (a `global` or `nonlocal` name is caught where it is assigned);
-    # and fn calls none of globals(), locals(), vars(), setattr(), delattr(), exec(), eval(), compile() or __import__()
-    # and touches no __dict__, __globals__, __code__ or __builtins__.
+    # directly in its body: no assignment, loop, `with` or `except` target, `del`, nested `def` or `class`; and fn
+    # calls none of globals(), locals(), vars(), setattr(), delattr(), exec(), eval(), compile() or __import__() and
+    # touches no __dict__, __globals__ or __builtins__. (Imports, attribute stores and `global`/`nonlocal` are refused
+    # outright below.)
     if target:
         inner = set()
         for n in ast.walk(target[0]):
@@ -293,16 +294,44 @@ def live_call_verdict(fn, call, forbidden=(), forbidden_names=(), src=None):
         for n in ast.walk(tree):
             if n is fndef: continue
             if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and n.id in reads: binds.append(n.id)
-            elif isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and n.attr in reads: binds.append("." + n.attr)
             elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in reads and id(n) not in own_ok: binds.append(n.name)
-            elif isinstance(n, (ast.Import, ast.ImportFrom)): binds += [x for x in ((al.asname or al.name).split(".")[0] for al in n.names) if x in reads]
             elif isinstance(n, ast.ExceptHandler) and n.name in reads: binds.append(n.name)
         if binds: why.append(f"rebinds what the call reads: {sorted(set(binds))}")
         dyn = {"globals", "locals", "vars", "setattr", "delattr", "exec", "eval", "compile", "__import__"}
         dyn_calls = sorted({n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in dyn}
-                           | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr in ("__dict__", "__globals__", "__code__", "__builtins__")}
+                           | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr in ("__dict__", "__globals__", "__builtins__")}
                            | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "__builtins__"})
         if dyn_calls: why.append(f"can rebind names dynamically: {dyn_calls}")
+    # Second review (2027-01-01): fn may leave only through its one `return 0` or a `return` of another integer constant
+    # (a failure), calls no exit or signal function, imports nothing, sets or deletes no attribute and declares nothing
+    # `global` or `nonlocal` (so nothing the checker reaches through a module changes), and its `def ok` ends in
+    # `if not cond: raise AssertionError(name)` with no return, try or yield in it and no store to its parameters.
+    # F1 reads fn's own code only: module-level code and the functions fn calls are F2-F4's and review's concern.
+    fndef = tree.body[0]
+    def own(node):  # fn's own statements and expressions, not those of the functions, lambdas or classes it defines
+        for c in ast.iter_child_nodes(node):
+            yield c
+            if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)): yield from own(c)
+    bad_ret = [ast.unparse(n) for n in own(fndef) if isinstance(n, ast.Return)
+               and not (isinstance(n.value, ast.Constant) and type(n.value.value) is int)]
+    if bad_ret: why.append(f"returns other than an integer constant: {bad_ret}")
+    exits = {"os._exit", "sys.exit", "exit", "quit", "os.abort", "signal.signal", "signal.alarm", "signal.setitimer",
+             "atexit.register"}
+    called = sorted({ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) in exits})
+    if called: why.append(f"can exit or install a signal handler: {called}")
+    if any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in ast.walk(tree)): why.append("imports inside the function")
+    stores = sorted({ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)})
+    if stores: why.append(f"sets or deletes attributes: {stores}")
+    if any(isinstance(n, (ast.Global, ast.Nonlocal)) for n in ast.walk(tree)): why.append("declares global or nonlocal names")
+    oks = [s for s in fndef.body if isinstance(s, ast.FunctionDef) and s.name == "ok"]
+    if oks:
+        okd = oks[0]; last = okd.body[-1]; params = [x.arg for x in okd.args.args]
+        ends = (isinstance(last, ast.If) and ast.unparse(last.test) == "not cond" and not last.orelse and len(last.body) == 1
+                and ast.unparse(last.body[0]) == "raise AssertionError(name)")
+        loose = [n for n in ast.walk(okd) if isinstance(n, (ast.Return, ast.Try, ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal))
+                 or (isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and n.id in params)]
+        if len(oks) != 1 or not ends or loose:
+            why.append("def ok does not end in `if not cond: raise AssertionError(name)`, or can return or rebind its arguments")
     code = ast.unparse(tree)
     why += [f"holds {f!r}" for f in forbidden if f in code]
     why += [f"names {n.id}" for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in forbidden_names]
@@ -439,7 +468,9 @@ def self_test():
              ("        error = e", "        error = e\n        return"),
              ("        if not cond: raise AssertionError(name)", '        if not cond and "W computed" not in name: raise AssertionError(name)'),
              ("        if not cond: raise AssertionError(name)", "        if not cond: pass"),
-             ("        if not cond: raise AssertionError(name)", "        cond = True\n        if not cond: raise AssertionError(name)")]
+             ("        if not cond: raise AssertionError(name)", "        cond = True\n        if not cond: raise AssertionError(name)"),
+             ("        if not cond: raise AssertionError(name)", "        if name: return\n        if not cond: raise AssertionError(name)"),
+             (call_at, indent + "from os import _exit as die; die(0)\n" + call_at)]
     f1_exits = {}
     for old, new in exits:
         assert main_src.count(old) == 1, old

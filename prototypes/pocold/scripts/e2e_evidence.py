@@ -144,9 +144,13 @@ def rust_path(address, text, start, end):
     `tests::a_store`, `secp256k1::ec_recover`, `bls12_381::map_fp`, `Vec::<u8>`, `std::{io}`, `<T as ::core::fmt>`. Addresses, privacy first (review 2027-01-01: the rule before it kept an address next to any
     word character, which main had redacted): `id_fe80::beef`, `peer_fd00::beef:30303`, `fd00::beefx`, `x_fd00::`,
     `ip6_::beef`, `addrfe80::cafe`, and so are names made of hex letters only, such as `cafe::Facet`, `dead::beef_t`,
-    `B256::ZERO` or `f::raw`. Left as a path: an address glued on both sides to identifier text that holds g-z letters
-    (`link_fe80::abcscope`), which node logs do not print. Each scan stops at the first non-identifier character, and
-    the texts between candidates are disjoint, so the collector stays linear."""
+    `B256::ZERO` or `f::raw`. What the rule still reads as a path (the residual, second review 2027-01-01): a one-group
+    address `L::` or `::R` glued on its group's side to identifier text that holds g-z letters (`peerfd00::`,
+    `via ::beefy`), and `L::R` glued on both sides to such text (`link_fe80::abcscope`). A one-group `L::` is a /16
+    prefix with every other bit zero and `::R` lies in the reserved ::/96 block, so neither is a host address as node
+    logs print them; closing this would redact `Vec::<u8>`, `std::{io}`, `latency::` and `<T as ::core` again. Each
+    scan stops at the first non-identifier character, and the texts between candidates are disjoint, so the collector
+    stays linear."""
     if any(c in address for c in '.%') or address.count(':') != 2 or '::' not in address:
         return False
     left, right = address.split('::')
@@ -387,6 +391,8 @@ def self_test():
             ('host.fe80::1 dialing...2001:db8:0:1:2:3:4:5 retry.fe80::1:2:3:4 v1.2.3.4.5', f'host.{R} dialing...{R} retry.{R} v1.2.3.4.5'),
             # dots, then a label the address runs into; a non-ASCII letter is no identifier letter here
             ('retry..12345:fe80::1 \u00f1fe80::beef\u00f1', f'retry..12345:{R} \u00f1{R}\u00f1'),
+            # a non-ASCII letter before an empty left side glues nothing (second review, 2027-01-01)
+            ('\u00e9::cafe_id peer \u00f1::ab_z end', f'\u00e9{R}_id peer \u00f1{R}_z end'),
         ],
         'an address after a label colon right before "::", or after the second label colon, is redacted': [
             ('addr:::abcd addr:::ffff:a00:1 ae:12345:fe80::1 loop:::1', f'addr:{R} addr:{R} ae:12345:{R} loop:::1'),
