@@ -48,7 +48,10 @@ SECRET_VALUE = re.compile(r'(?:0x)?[0-9a-fA-F]{32,}|[A-Za-z0-9+/_-]{40,}={0,2}')
 # quad); node logs print whole addresses. A run that parses but is a piece of a Rust path next to an identifier
 # (`Key::devnet` holds the run '::de', `pocold::wallet` 'd::') is kept: see `rust_path` (before 2027-01-01 such pieces
 # were redacted, so evidence collected before then, e.g. evidence-2026-12-18-frozen-split-main, has false markers).
-IPV4_CANDIDATE = re.compile(r'(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)')
+# A run's leading '.' characters are punctuation ('failed.fe80::1', 'dialing...2001:db8::1'), and an IPv4 candidate may
+# follow a '.' that follows no digit ('failed.192.0.2.1'), though not a digit and '.' ('1.2.3.4.5' is no address); both
+# were kept in the clear before the 2027-01-01 review.
+IPV4_CANDIDATE = re.compile(r'(?<!\d)(?<!\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)')
 IPV6_CANDIDATE = re.compile(r'(?<![0-9A-Fa-f:.])[0-9A-Fa-f:.]+(?:%[\w.-]+)?')
 PAIR = re.compile(r'(?i)((?:\w*secret\w*|\w*private[ _-]?key\w*|passw(?:or)?d\w*|passphrase|mnemonic|\w*token|api[ _-]?key\w*)["\']?[ \t]*[:=][ \t]*)("[^"\n]*"|\'[^\'\n]*\'|[^\s"\',}]+)')
 BEARER = re.compile(r'(?i)\b((?:bearer|basic)[ \t]+)([A-Za-z0-9._~+/=-]+)')
@@ -110,8 +113,13 @@ def ipv6_after_label(run):
     """For a run that holds no address as a whole: the address that starts after one of its first two single ':'
     (a label such as 'addr:' or 'id:' runs into the candidate: 'addr:fe80::1' gives the run ':fe80::1', 'id:fe80::1'
     the run 'd:fe80::1'), as (the text before it, the address, the text after it), or None. Only tried when the whole run
-    is no address, so everything redacted before is redacted the same way (2027-01-01: such addresses were kept)."""
-    starts = [i + 1 for i, c in enumerate(run[:run.find('::') if '::' in run else len(run)]) if c == ':'][:2]
+    is no address, so everything redacted before is redacted the same way (2027-01-01: such addresses were kept). A
+    label colon right before the run's first '::' counts too ('addr:::abcd' gives the run ':::abcd'; review 2027-01-01)."""
+    limit = run.find('::') if '::' in run else len(run)
+    starts = [i + 1 for i, c in enumerate(run[:limit]) if c == ':']
+    if run[limit:limit + 3] == ':::':
+        starts.append(limit + 1)
+    starts = starts[:2]
     for k in starts:
         hit = ipv6_in(run[k:])
         if hit:
@@ -119,19 +127,39 @@ def ipv6_after_label(run):
     return None
 
 
-def rust_path(address, before, after):
-    """Whether an address form `ipv6_in` found is a piece of a Rust `a::b` path, not an address: `before` and `after`
-    are the characters around it ('' at the text's ends). It is one only if an identifier continues past it (a word
-    character on at least one side, so a token that is an address on its own, delimited by non-word characters, stays
-    redacted) and it is `L::R` with no other ':' and no '.' or '%' (so no IPv4-embedded, zone-indexed or ':'-grouped
-    address), where R, and L unless it continues an identifier on its left, is empty or starts with a letter, as an
-    identifier does (so `id_fe80::1`, `id_2001:db8::8` and `2001::beef_x` stay redacted; `Key::devnet`, `Vec::<u8>`,
-    `std::{io}` and `cafe::Facet` are paths)."""
-    word = lambda c: bool(c) and (c.isalnum() or c == '_')
-    if not (word(before) or word(after)) or any(c in address for c in '.%') or address.count(':') != 2 or '::' not in address:
+IDENT = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_')
+NOT_HEX = frozenset('GHIJKLMNOPQRSTUVWXYZghijklmnopqrstuvwxyz')
+
+
+def rust_path(address, text, start, end):
+    """Whether an address form `ipv6_in` found at text[start:end] is a piece of a Rust `a::b` path, not an address. It
+    is one only if it is `L::R` with no other ':' and no '.' or '%' (so no IPv4-embedded, zone-indexed or ':'-grouped
+    address), R is empty or starts with a letter, and the identifiers the path would be made of carry it: the left one
+    (L with the ASCII identifier characters before it) and the right one (R with those after it) each hold a letter
+    that no IPv6 group can hold (g-z), unless empty, and an ASCII letter touches the candidate on one side at least,
+    so an identifier runs on past it. Paths: `Key::devnet`, `u8::MAX`, `Sha256::digest`, `Node::fee_ranks`,
+    `tests::a_store`, `secp256k1::ec_recover`, `bls12_381::map_fp`, `Vec::<u8>`, `std::{io}`, `<T as ::core::fmt>`. Addresses, privacy first (review 2027-01-01: the rule before it kept an address next to any
+    word character, which main had redacted): `id_fe80::beef`, `peer_fd00::beef:30303`, `fd00::beefx`, `x_fd00::`,
+    `ip6_::beef`, `addrfe80::cafe`, and so are names made of hex letters only, such as `cafe::Facet`, `dead::beef_t`,
+    `B256::ZERO` or `f::raw`. Left as a path: an address glued on both sides to identifier text that holds g-z letters
+    (`link_fe80::abcscope`), which node logs do not print. Each scan stops at the first non-identifier character, and
+    the texts between candidates are disjoint, so the collector stays linear."""
+    if any(c in address for c in '.%') or address.count(':') != 2 or '::' not in address:
         return False
     left, right = address.split('::')
-    return (word(before) or not left or left[0].isalpha()) and (not right or right[0].isalpha())
+    if right and not right[0].isalpha():
+        return False
+    i = start
+    while i and text[i - 1] in IDENT:
+        i -= 1
+    j = end
+    while j < len(text) and text[j] in IDENT:
+        j += 1
+    fl, fr = text[i:start] + left, right + text[end:j]
+    safe = lambda s: not s or any(c in NOT_HEX for c in s)
+    letter = lambda c: c.isascii() and c.isalpha()
+    glued = (start and letter(text[start - 1])) or (end < len(text) and letter(text[end]))  # such a letter is in fl or fr
+    return safe(fl) and safe(fr) and bool(glued)
 
 
 def redact(text, secrets):
@@ -153,16 +181,17 @@ def redact(text, secrets):
         return m.group(0)
 
     def address6(m):
-        hit = ipv6_in(m.group(0))
-        lead = ''
+        run = m.group(0)
+        body = run.lstrip('.')  # leading dots are punctuation: 'failed.fe80::1', 'dialing...2001:db8::1'
+        lead = run[:len(run) - len(body)]
+        hit = ipv6_in(body)
         if not hit:
-            labelled = ipv6_after_label(m.group(0))
+            labelled = ipv6_after_label(body)
             if labelled:
-                lead, hit = labelled[0], labelled[1:]
+                lead, hit = lead + labelled[0], labelled[1:]
         if hit and is_address(hit[0]):
-            before = lead[-1:] if lead else m.string[max(0, m.start() - 1):m.start()]
-            after = (hit[1] or m.string[m.end():m.end() + 1])[:1]
-            if not rust_path(hit[0], before, after):
+            start = m.start() + len(lead)
+            if not rust_path(hit[0], m.string, start, start + len(hit[0])):
                 found.append(1)
                 return lead + '[REDACTED-IP]' + hit[1]
         return m.group(0)
@@ -302,6 +331,8 @@ def self_test():
             ('(state_store::CACHE_ENTRY, Node::resident_bytes) receipts::encode chain::checkedOwners Limits::disk Node::open',) * 2,
             ('whole paths: crate::abc::def::run Self::cafe::Face::new <T as ::core::fmt::Debug>',) * 2,
             ('generics and groups: Vec::<u8> HashMap::<Key, u8>::new std::{io, fmt} see Node::, or Vec::new',) * 2,
+            # identifiers that run on past their hex letters through '_' or a digit (review 2027-01-01)
+            ('Node::fee_ranks tests::a_store super::F_OFF secp256k1::ec_recover bls12_381::map_fp',) * 2,
         ],
         'a Rust path and an address on one line: the address redacted, the path kept': [
             ('pocold::wallet::register dialing 2001:db8::8a2e:370:7334 failed: std::io::Error',
@@ -328,10 +359,11 @@ def self_test():
             ('id:fe80::1%eth0', f'i{R}'),
         ],
         'an ambiguous token that is an address on its own is redacted': [
-            # review 2027-01-01: hex-letter names with no letter touching the address on the side that needs one are
-            # redacted, privacy first (before the review the branch kept these, so an address glued to '_' leaked)
+            # review 2027-01-01: a name whose left or right identifier holds no letter beyond a-f is redacted, privacy
+            # first (before the review the branch kept these, and so an address glued to '_' leaked);
+            # `link_fe80::scope` stays a path: 'link' and 'scope' hold letters no address group can
             ('hex-letter names: Abc::define dead::beef_t my_dead::beef cafe::Facet x_cafe::Face link_fe80::scope fe80::Thing',
-             f'hex-letter names: {R}ine {R}_t my_{R} {R}t x_{R} link_{R}scope {R}Thing'),
+             f'hex-letter names: {R}ine {R}_t my_{R} {R}t x_{R} link_fe80::scope {R}Thing'),
             ('abc::def dead::beef cafe::Face (fe80::) =abc::def; abc::def.x dead::beef:y', f'{R} {R} {R} ({R}) ={R}; {R}.x {R}:y'),
         ],
     }
@@ -341,10 +373,14 @@ def self_test():
         'an address glued to an identifier by "_" or a trailing letter is redacted': [
             ('id_fe80::beef peer_fd00::beef:30303 conn_2001::beef eth0_fe80::a', f'id_{R} peer_{R}:30303 conn_{R} eth0_{R}'),
             ('fd00::beefx fe80::abcd_peer x_fd00:: ip6_::beef addr:fe80::beefx', f'{R}x {R}_peer x_{R} ip6_{R} addr:{R}x'),
+            # a letter on one side only, where the other side holds a group; a digit-led right group
+            ('addrfe80::cafe peerfd00::beef, xfe80::1abcy', f'addr{R} peer{R}, x{R}y'),
         ],
         'an address after ".", ".." or "..." is redacted, IPv4 and IPv6; a dotted version is not an address': [
             ('failed.192.168.1.7 dialing...10.0.0.1:30303 retry..203.0.113.9, end', f'failed.{R} dialing...{R}:30303 retry..{R}, end'),
             ('host.fe80::1 dialing...2001:db8:0:1:2:3:4:5 retry.fe80::1:2:3:4 v1.2.3.4.5', f'host.{R} dialing...{R} retry.{R} v1.2.3.4.5'),
+            # dots, then a label the address runs into; a non-ASCII letter is no identifier letter here
+            ('retry..12345:fe80::1 \u00f1fe80::beef\u00f1', f'retry..12345:{R} \u00f1{R}\u00f1'),
         ],
         'an address after a label colon right before "::", or after the second label colon, is redacted': [
             ('addr:::abcd addr:::ffff:a00:1 ae:12345:fe80::1 loop:::1', f'addr:{R} addr:{R} ae:12345:{R} loop:::1'),

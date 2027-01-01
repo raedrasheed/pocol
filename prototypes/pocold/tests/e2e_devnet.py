@@ -248,7 +248,8 @@ def live_call_verdict(fn, call, forbidden=(), forbidden_names=(), src=None):
     reference to its function, a plain statement directly in the body of fn's one top-level `try` (so not under an
     `if`, a loop, a `with` or a nested `try`), before that body's last statement, `return 0`, the only `return 0` in
     fn; no `try` around it may catch AssertionError, Exception, BaseException or everything, except that top-level one,
-    whose handlers then cannot reach `return 0`; none of the `forbidden` texts and no name in `forbidden_names` may
+    whose handlers then cannot reach `return 0`; nothing in fn may rebind a name the call reads (below); none of the
+    `forbidden` texts and no name in `forbidden_names` may
     appear in fn's code. `src`, when given, is judged in place of fn's own source (the self-test's mutants)."""
     try: tree = ast.parse(textwrap.dedent(src if src is not None else inspect.getsource(fn)))
     except (OSError, TypeError, SyntaxError) as e: return False, [f"source unreadable: {e!r}"]
@@ -273,6 +274,35 @@ def live_call_verdict(fn, call, forbidden=(), forbidden_names=(), src=None):
     swallow = [t for t in ast.walk(tree) if isinstance(t, ast.Try) and t is not top and any(catches(h) for h in t.handlers)
                and any(c in ast.walk(t) for c in target)]
     if swallow: why.append(f"{len(swallow)} try statements around the call catch AssertionError")
+    # Nothing in fn may rebind what the call reads (review 2027-01-01: `ok = lambda *a, **k: None` or a rebound input
+    # just before the call neutered the re-check while the statement stayed as it was). The names it reads, less those
+    # it binds itself (its lambdas' parameters and comprehension targets), have no binding in fn but one `def ok`
+    # directly in its body: no assignment, loop, `with`, `except` or import target, `del`, nested `def` or `class`,
+    # and no attribute of that name is set or deleted (a `global` or `nonlocal` name is caught where it is assigned);
+    # and fn calls none of globals(), locals(), vars(), setattr(), delattr(), exec(), eval(), compile() or __import__()
+    # and touches no __dict__, __globals__, __code__ or __builtins__.
+    if target:
+        inner = set()
+        for n in ast.walk(target[0]):
+            if isinstance(n, ast.comprehension): inner |= {x.id for x in ast.walk(n.target) if isinstance(x, ast.Name)}
+            if isinstance(n, ast.Lambda):
+                a = n.args; inner |= {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}
+        reads = {n.id for n in ast.walk(target[0]) if isinstance(n, ast.Name)} - inner
+        fndef = tree.body[0]; own_ok = {id(s) for s in fndef.body if isinstance(s, ast.FunctionDef) and s.name == "ok"}
+        binds = []
+        for n in ast.walk(tree):
+            if n is fndef: continue
+            if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and n.id in reads: binds.append(n.id)
+            elif isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) and n.attr in reads: binds.append("." + n.attr)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in reads and id(n) not in own_ok: binds.append(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)): binds += [x for x in ((al.asname or al.name).split(".")[0] for al in n.names) if x in reads]
+            elif isinstance(n, ast.ExceptHandler) and n.name in reads: binds.append(n.name)
+        if binds: why.append(f"rebinds what the call reads: {sorted(set(binds))}")
+        dyn = {"globals", "locals", "vars", "setattr", "delattr", "exec", "eval", "compile", "__import__"}
+        dyn_calls = sorted({n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in dyn}
+                           | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr in ("__dict__", "__globals__", "__code__", "__builtins__")}
+                           | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "__builtins__"})
+        if dyn_calls: why.append(f"can rebind names dynamically: {dyn_calls}")
     code = ast.unparse(tree)
     why += [f"holds {f!r}" for f in forbidden if f in code]
     why += [f"names {n.id}" for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in forbidden_names]
@@ -387,8 +417,12 @@ def self_test():
     rebinds = ["ok = lambda *a, **k: None", 'pywork = lambda i, n: (tip(i)["work"], None)', "range = lambda n: []",
                'tip = lambda i: {"hash": "0x0", "number": 0, "work": 0}', "globals()['check_resumed_work'] = print",
                "setattr(sys.modules[__name__], 'check_resumed_work', print)", "exec('check_resumed_work = print')",
-               "for ok in [print]: pass", "import builtins as pywork"]
-    f1_mutants = {m: live_call_verdict(main, live, src=main_src[:at] + m + "\n" + indent + main_src[at:])[0] for m in rebinds}
+               "for ok in [print]: pass", "import builtins as pywork", "sys.modules[__name__].check_resumed_work = print",
+               "builtins.range = lambda n: []", "def tip(i): return {}", "def ok(*a, **k): pass", "ok += 0", "del tip",
+               "with open(os.devnull) as ok: pass", "try: pass\nexcept Exception as ok: pass", "vars()['ok'] = print",
+               "pywork.__code__ = (lambda i, n: (0, None)).__code__"]
+    f1_mutants = {m: live_call_verdict(main, live, src=main_src[:at] + m.replace("\n", "\n" + indent) + "\n" + indent
+                                       + main_src[at:])[0] for m in rebinds}
     checks["work F1 mutants: main rebinding the checker, its ok or its inputs before the live call is refused"] = (
         f1 and not any(f1_mutants.values()))
     # G: the heads change between successive reads (odd node a, b or c; each node's own chain internally consistent,
