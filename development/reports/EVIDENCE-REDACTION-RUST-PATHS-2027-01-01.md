@@ -49,3 +49,61 @@ The self-test cases were committed first, and three checks failed on the old cod
 - A copied log, run through `collect`, keeps its paths and redacts the address beside them.
 
 Each clause of `rust_path` was mutated in turn, and every mutant fails at least one of these checks.
+
+## 5. A second, older gap: an address right after a colon-terminated label (fixed)
+
+Found while reviewing the fix above; main `d4dd6e53` has it too. An address written straight after a label that ends in
+`:` was kept in the clear, because the candidate run starts at that colon and the run `:fe80::1` parses as no address.
+
+| Text (main `d4dd6e53` and `decf4051`) | Written before | Written now |
+|---|---|---|
+| `addr:fe80::1` | `addr:fe80::1` | `addr:[REDACTED-IP]` |
+| `peer:2001:db8::8a2e:370:7334 x` | unchanged | `peer:[REDACTED-IP] x` |
+| `ip:2001:db8::1,` | unchanged | `ip:[REDACTED-IP],` |
+| `from:2001:db8::5:30300` | unchanged | `from:[REDACTED-IP]:30300` |
+
+- Fix (`f507ea2e`): when a run holds no address as a whole, the address that starts after one of its first two single
+  colons is redacted and the label kept (`ipv6_after_label`). A run that parses whole is handled exactly as before.
+- `id:fe80::1%eth0` stays `i[REDACTED-IP]`: `d:fe80::1` is itself a valid address, so the run is redacted whole
+  (privacy first), as before.
+- Self-test: the new case failed before the fix (20/21) and passes after (21/21).
+- Differential on 20,000 random address-bearing lines against the previous collector (`decf4051`): 4,324 lines newly
+  redacted, no other difference, no address left in the clear.
+- Earlier evidence (`evidence-2026-12-09-frozen-split`, `evidence-2026-12-18-frozen-split-main`) holds no such
+  labelled address: its logs print peers as `127.0.0.1:port` and `[::1]:port` only.
+
+## 6. Check F in `e2e_devnet.py --self-test` (same branch)
+
+- The live work re-check after mining resumes moved verbatim into `check_resumed_work(ok, tips, work_of, clock, sleep)`,
+  which `main()` calls at the same place. The 47 live checks keep their names, conditions and order; the 60 s
+  `RESUMED_WORK_WAIT` and the three-node totalWork diagnostic are unchanged.
+- Self-test: 17 → 20 cases.
+
+  | Before | After |
+  |---|---|
+  | 10 frozen and convergence cases, work A–E, work G | unchanged |
+  | work F (structural: one unguarded call in `main`) | **F1**, stricter: the call is a plain statement directly in the body of main's top-level `try`, before `return 0`; no other `try` around it may catch AssertionError, Exception, BaseException or everything; no local redefinition; no inline wait text in `main` |
+  | — | **F2** a timeout fails the live fragment at the 60 s bound, with no check recorded |
+  | — | **F3** a per-head failure on node a, b or c records the check as failed and raises |
+  | — | **F4** it passes only on the snapshot that met the wait (reads before and after it are unequal and off their W; the recorded detail names exactly that snapshot) |
+
+- New mutants, run on temporary copies only: 18 of 18 caught, each by the check that targets it. Among them are the
+  call deleted, commented out or behind `if False:`/`while False:`, the exception caught (AssertionError, Exception,
+  bare, a tuple, `contextlib.suppress`) and success continued, a negative result ignored (`ok(..., True)`,
+  `work_ok or True`), the first or a later read used, and `waited` in place of `wait`. Three extra structural mutants
+  were caught too.
+- The historical 19-mutant battery (PR #143) was re-run unchanged on the base (19/19) and, with three anchors adapted to
+  the moved call, on the new code (19/19). It was not run unchanged on the new code.
+
+## 7. Runtime (same host, same binary, runs interleaved with the base)
+
+| Tree | Runs | Mainnet-style `e2e_devnet.py` total, median (range) | Sum of its bounded waits, median | 47 checks |
+|---|---|---|---|---|
+| main `d4dd6e53` | 3 | 312 s (290–324) | 174 s | 3/3 PASS |
+| this branch `f507ea2e` | 2 | 307 s (299–315) | 172 s | 2/2 PASS |
+
+- Every run performed the same 86 bounded waits; their sum varies with block timing (a wait ends when the condition
+  holds). No timeout was shortened and no step removed.
+- The self-tests (5 runs each, median): `e2e_devnet.py --self-test` 0.163 s → 0.175 s (17 → 20 cases);
+  `e2e_evidence.py --self-test` 0.226 s → 0.299 s (14 → 21 cases).
+- The node binary is unchanged by this branch (no Rust source changes), so it adds no build time.
