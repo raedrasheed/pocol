@@ -1794,9 +1794,13 @@ impl Node{
         self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Fresh(raw));
     }
     /// Tests only (Wallet UX-02): `raw` queued for revalidation as a new head leaves it, without settling the backlog,
-    /// so a test can see the wallet while revalidation is still to do.
+    /// so a test can see the wallet while revalidation is still to do. Held within POOL_MAX_BYTES, as relay_tx is:
+    /// anything that would pass the cap is not queued.
     #[doc(hidden)]
-    pub fn requeue_unsettled(&mut self,raw:Vec<u8>){self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Tx(raw,Relay::No));}
+    pub fn requeue_unsettled(&mut self,raw:Vec<u8>){
+        if self.pool.bytes+self.pool.backlog_bytes+self.pool.parked_bytes+raw.len()>POOL_MAX_BYTES{return}
+        self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Tx(raw,Relay::No));
+    }
     /// Whether a new head left pool revalidation to do (D-7).
     pub fn pool_pending(&self)->bool{!self.pool.backlog.is_empty()}
     /// D-6: a dropped checkpoint's nodes are still owed (store mode).

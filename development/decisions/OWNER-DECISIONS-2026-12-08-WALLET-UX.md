@@ -116,6 +116,8 @@ the baseline step's share of the run step's time (now bounded to about 11 minute
   advanced its simulated clock 13 h between passes, short of the longest approved wait (12 h + up to 10 % jitter =
   13.2 h), so it failed about one run in six (it did on PR #138's Windows run). Test-only correction: 14 h, as the
   Android port steps. Backoff bounds, assertions, security checks and the production downloader are unchanged.
+  The correction reached main separately, in PR #142 (commit `cf504093`). This refreshed branch starts from that main
+  and leaves `PresenceDownloaderTests.cs` as main has it, so it does not make this change itself.
 - **API 26 emulator network control (resolved, test harness only).** The energy test's no-network check failed on API 26
   because Wi-Fi never turned off, not because of DeviceEnergy.
   - First cause: without the emulator's Wi-Fi feature, the image's default network is an Ethernet one that nothing can
