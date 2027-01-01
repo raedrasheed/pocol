@@ -16,7 +16,8 @@ a secret or bulk data:
     keys as hex and base64), any `secret|private key|password|passphrase|mnemonic|token|api key = value` pair (a quoted
     value whole), `Bearer` or `Basic` credential, `Cookie:` value and URL user:password, and every IP address but
     loopback and the unspecified address (node logs print their peers' and their own addresses; each candidate is
-    checked with `ipaddress`; the forms below) replaced by [REDACTED]; it is then its LAST
+    checked with `ipaddress`; the forms below; a Rust `a::b` path piece is no address, `rust_path`) replaced by
+    [REDACTED]; it is then its LAST
     --max-file-bytes (1 MiB) of OUTPUT, cut at a line start so no value is split; nothing is cut from a file within
     the bound;
   * at most --max-files (400) files and --max-total-bytes (40 MiB) in all; what was left out is listed by path and reason.
@@ -44,7 +45,9 @@ SECRET_VALUE = re.compile(r'(?:0x)?[0-9a-fA-F]{32,}|[A-Za-z0-9+/_-]{40,}={0,2}')
 # ':port' (the IPv6 text forms: compressed, '::'-led, IPv4-embedded, bracketed or not). One run per start, no nested
 # repetition: linear in the text (the earlier three-star candidate backtracked cubically on a long ':' run, PR #139
 # review). Not covered: abbreviated forms that are no address (an address-group prefix such as '10.1', a leading-zero
-# quad); node logs print whole addresses.
+# quad); node logs print whole addresses. A run that parses but is a piece of a Rust path next to an identifier
+# (`Key::devnet` holds the run '::de', `pocold::wallet` 'd::') is kept: see `rust_path` (before 2027-01-01 such pieces
+# were redacted, so evidence collected before then, e.g. evidence-2026-12-18-frozen-split-main, has false markers).
 IPV4_CANDIDATE = re.compile(r'(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)')
 IPV6_CANDIDATE = re.compile(r'(?<![0-9A-Fa-f:.])[0-9A-Fa-f:.]+(?:%[\w.-]+)?')
 PAIR = re.compile(r'(?i)((?:\w*secret\w*|\w*private[ _-]?key\w*|passw(?:or)?d\w*|passphrase|mnemonic|\w*token|api[ _-]?key\w*)["\']?[ \t]*[:=][ \t]*)("[^"\n]*"|\'[^\'\n]*\'|[^\s"\',}]+)')
@@ -103,6 +106,21 @@ def ipv6_in(run):
     return None
 
 
+def rust_path(address, before, after):
+    """Whether an address form `ipv6_in` found is a piece of a Rust `a::b` path, not an address: `before` and `after`
+    are the characters around it ('' at the text's ends). It is one only if an identifier continues past it (a word
+    character on at least one side, so a token that is an address on its own, delimited by non-word characters, stays
+    redacted) and it is `L::R` with no other ':' and no '.' or '%' (so no IPv4-embedded, zone-indexed or ':'-grouped
+    address), where R, and L unless it continues an identifier on its left, is empty or starts with a letter, as an
+    identifier does (so `id_fe80::1`, `id_2001:db8::8` and `2001::beef_x` stay redacted; `Key::devnet`, `Vec::<u8>`,
+    `std::{io}` and `cafe::Facet` are paths)."""
+    word = lambda c: bool(c) and (c.isalnum() or c == '_')
+    if not (word(before) or word(after)) or any(c in address for c in '.%') or address.count(':') != 2 or '::' not in address:
+        return False
+    left, right = address.split('::')
+    return (word(before) or not left or left[0].isalpha()) and (not right or right[0].isalpha())
+
+
 def redact(text, secrets):
     hit = False
     for v in secrets:
@@ -124,8 +142,10 @@ def redact(text, secrets):
     def address6(m):
         hit = ipv6_in(m.group(0))
         if hit and is_address(hit[0]):
-            found.append(1)
-            return '[REDACTED-IP]' + hit[1]
+            before, after = m.string[max(0, m.start() - 1):m.start()], (hit[1] or m.string[m.end():m.end() + 1])[:1]
+            if not rust_path(hit[0], before, after):
+                found.append(1)
+                return '[REDACTED-IP]' + hit[1]
         return m.group(0)
     text = IPV6_CANDIDATE.sub(address6, text)
     text = IPV4_CANDIDATE.sub(address, text)
@@ -263,6 +283,7 @@ def self_test():
             ('(state_store::CACHE_ENTRY, Node::resident_bytes) receipts::encode chain::checkedOwners Limits::disk Node::open',) * 2,
             ('hex-letter names: Abc::define dead::beef_t my_dead::beef cafe::Facet x_cafe::Face link_fe80::scope fe80::Thing',) * 2,
             ('whole paths: crate::abc::def::run Self::cafe::Face::new <T as ::core::fmt::Debug>',) * 2,
+            ('generics and groups: Vec::<u8> HashMap::<Key, u8>::new std::{io, fmt} see Node::, or Vec::new',) * 2,
         ],
         'a Rust path and an address on one line: the address redacted, the path kept': [
             ('pocold::wallet::register dialing 2001:db8::8a2e:370:7334 failed: std::io::Error',
@@ -273,13 +294,17 @@ def self_test():
             ('fe80::1 fe80::1%eth0 2001:db8::8a2e:370:7334 [2001:db8::1]:30303', f'{R} {R} {R} [{R}]:30303'),
             ('to 2001:db8::1, then (2001:db8::1) and 2001:db8::1.', f'to {R}, then ({R}) and {R}.'),
             ('mapped ::ffff:192.0.2.1 nat64 64:ff9b::192.0.2.33 id_2001:db8::8 id_fe80::1', f'mapped {R} nat64 {R} id_{R} id_{R}'),
+            # next to a word character, but no `L::R` identifier pair: ':'-grouped, IPv4-embedded, zone-indexed
+            ('id_2001:db8::abcd peer_::ffff:192.0.2.1 id_fe80::abcd%eth0 id_64:ff9b::c000:221x', f'id_{R} peer_{R} id_{R} id_{R}x'),
+            # next to a word character, but no identifier before or after the '::' (a digit-led group)
+            ('2001::beef_x 2001::Thing fe80::1abc_x', f'{R}_x {R}Thing {R}_x'),
         ],
         'IPv4 with ports redacted, loopback and the unspecified address kept': [
             ('peer 198.51.100.23:30300 self 192.0.2.7:9 at 203.0.113.87.', f'peer {R}:30300 self {R}:9 at {R}.'),
             ('loop 127.0.0.1:8540 [::1]:8545 ::1 :: any 0.0.0.0 [::]:30300',) * 2,
         ],
         'an ambiguous token that is an address on its own is redacted': [
-            ('abc::def dead::beef cafe::Face (fe80::) =abc::def;', f'{R} {R} {R} ({R}) ={R};'),
+            ('abc::def dead::beef cafe::Face (fe80::) =abc::def; abc::def.x dead::beef:y', f'{R} {R} {R} ({R}) ={R}; {R}.x {R}:y'),
         ],
     }
     line_checks = {name: all(redact(a, set())[0] == b for a, b in cases) for name, cases in lines.items()}
