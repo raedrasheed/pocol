@@ -46,7 +46,7 @@ Every wait is bounded, names what it waited for and prints how long it took. Exi
 every check passes. POCOLD selects the pocold binary; pocol-sign is taken from the same directory
 (or POCOL_SIGN).
 """
-import ast, contextlib, inspect, io, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import ast, contextlib, inspect, io, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, textwrap, time
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import devnet as dn
@@ -231,6 +231,53 @@ def resumed_work(tips, work_of, clock=time.time, sleep=time.sleep):
     now = seen["heads"]; pw = [work_of(i, now[i]["number"]) for i in range(len(now))]
     return now, pw, all(bad is None and w == now[i]["work"] for i, (w, bad) in enumerate(pw))
 
+RESUMED_WORK_CHECK = "mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain"
+
+def check_resumed_work(ok, tips, work_of, clock=time.time, sleep=time.sleep):
+    """The live run's work re-check once mining has stopped again, verbatim: resumed_work, then main's check on its
+    verdict. ok(name, cond, detail) is main's (it records the check and raises AssertionError when cond is false);
+    tips, work_of, clock and sleep as in resumed_work. A timeout of the enforcing wait propagates as AssertionError
+    before ok is called. `--self-test` drives this same function with a recording ok, synthetic nodes and a
+    controlled clock (work F2-F4), and checks that main calls it unguarded (work F1)."""
+    now, pw, work_ok = resumed_work(tips, work_of, clock, sleep)
+    ok(RESUMED_WORK_CHECK, work_ok, f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
+
+def live_call_verdict(fn, call, forbidden=(), forbidden_names=()):
+    """Work F1, on fn's parsed code (so comments do not count): (whether `call`, one exact statement, runs on every
+    path that can return 0 and nothing can swallow its AssertionError, the reasons it does not). It must be the only
+    reference to its function, a plain statement directly in the body of fn's one top-level `try` (so not under an
+    `if`, a loop, a `with` or a nested `try`), before that body's last statement, `return 0`, the only `return 0` in
+    fn; no `try` around it may catch AssertionError, Exception, BaseException or everything, except that top-level one,
+    whose handlers then cannot reach `return 0`; none of the `forbidden` texts and no name in `forbidden_names` may
+    appear in fn's code."""
+    try: tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    except (OSError, TypeError, SyntaxError) as e: return False, [f"source unreadable: {e!r}"]
+    body = tree.body[0].body; name = call.split("(", 1)[0]; why = []
+    refs = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name]
+    defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name]
+    if len(refs) != 1 or defs: why.append(f"{len(refs)} references to {name}, {len(defs)} local definitions (want 1, 0)")
+    tries = [s for s in body if isinstance(s, ast.Try)]
+    top = tries[0] if len(tries) == 1 else None
+    if top is None: why.append(f"{len(tries)} top-level try statements (want 1)")
+    stmts = [k for k, s in enumerate(top.body) if isinstance(s, ast.Expr) and ast.unparse(s.value) == call] if top else []
+    if len(stmts) != 1: why.append(f"{len(stmts)} statements `{call}` directly in the top-level try body (want 1)")
+    def is_return0(s): return isinstance(s, ast.Return) and isinstance(s.value, ast.Constant) and s.value.value == 0
+    ret0 = [n for n in ast.walk(tree) if is_return0(n)]
+    if not (top and top.body and is_return0(top.body[-1]) and len(ret0) == 1):
+        why.append(f"`return 0` is not only the top-level try body's last statement ({len(ret0)} in all)")
+    elif stmts and stmts[0] >= len(top.body) - 1: why.append("the call is not before `return 0`")
+    def catches(h):
+        kinds = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+        return any(k is None or getattr(k, "id", None) in ("AssertionError", "Exception", "BaseException") for k in kinds)
+    target = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n) == call]
+    swallow = [t for t in ast.walk(tree) if isinstance(t, ast.Try) and t is not top and any(catches(h) for h in t.handlers)
+               and any(c in ast.walk(t) for c in target)]
+    if swallow: why.append(f"{len(swallow)} try statements around the call catch AssertionError")
+    code = ast.unparse(tree)
+    why += [f"holds {f!r}" for f in forbidden if f in code]
+    why += [f"names {n.id}" for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in forbidden_names]
+    return not why, why
+
 def first_disagreement(n_max, triple_at, nodes):
     """The first height 1..n_max at which the nodes' canonical triples differ (or one is missing), or None."""
     for k in range(1, n_max + 1):
@@ -246,8 +293,11 @@ def self_test():
     another stateRoot, a disagreement that persists after mining resumes, a node short of H. Then the work re-check
     once mining has stopped again (resumed_work, under a controlled clock): A persistently unequal totalWork fails at
     the 60 s bound, B temporarily unequal passes, C immediately equal passes without waiting, D unequal fails although
-    each node's own work is consistent, E equal work with a block off its target fails, F the live run calls it,
-    G heads changing between reads never yield a passing verdict over unequal totalWork."""
+    each node's own work is consistent, E equal work with a block off its target fails, G heads changing between reads
+    never yield a passing verdict over unequal totalWork. Then the live fragment, check_resumed_work (resumed_work and
+    main's check on its verdict): F1 main calls it as one plain statement nothing can swallow (structural), and, driven
+    with a recording ok that raises like main's, F2 a timeout of the wait fails it, F3 a per-head work failure fails it,
+    F4 it passes only on the verdict of the snapshot that met the wait."""
     W = 1000
     def chains(c_branch, top=106, fork=101, c_top=None):
         # a and b on branch A from fork+1, c on `c_branch` (A or B); the prefix 1..fork shared.
@@ -320,17 +370,14 @@ def self_test():
     ee = [run(lambda t: later, lambda i, top, j=j: (5001, 7 if i == j else None)) for j in range(3)]
     ee += [run(lambda t: later, lambda i, top, j=j: (5000 if i == j else 5001, None)) for j in range(3)]
     checks["work E: equal totalWork still fails the per-head check on any node off its target or its W"] = all(r[0] == ("pass", False) and r[1].t == 0 for r in ee)
-    # F: main's code (parsed, so comments do not count) calls resumed_work as a plain statement, and no longer holds
-    # the replaced inline wait.
-    try: tree = ast.parse(inspect.getsource(main))
-    except (OSError, TypeError, SyntaxError): tree = None
-    def guarded(n):  # inside an `if`/`while` whose test is a constant (e.g. `if False:`)
-        return any(isinstance(p, (ast.If, ast.While)) and isinstance(p.test, ast.Constant) and n in ast.walk(p) for p in ast.walk(tree))
-    calls_rw = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "resumed_work"] if tree else []
-    code = ast.unparse(tree) if tree else ""
-    checks["work F: the live run's work re-check goes through resumed_work"] = (
-        len(calls_rw) == 1 and not guarded(calls_rw[0]) and "resumed_work(lambda: [tip(i) for i in range(3)], pywork)" in code
-        and "one totalWork once mining has stopped again" not in code)
+    # F1 (structural): main's code (parsed, so comments do not count) runs the live work re-check through
+    # check_resumed_work, the fragment F2-F4 drive below, as one plain statement that nothing can swallow (no `if`,
+    # loop, `with` or nested `try` around it; the top-level try's handlers cannot reach `return 0`), and holds neither
+    # the replaced inline wait nor a call of resumed_work or a check of that name of its own.
+    f1, f1_why = live_call_verdict(main, "check_resumed_work(ok, lambda: [tip(i) for i in range(3)], pywork)",
+                                   ("one totalWork once mining has stopped again", "mining resumed: each head's totalWork"),
+                                   ("resumed_work", "RESUMED_WORK_CHECK", "RESUMED_WORK_WAIT"))
+    checks["work F1: the live run calls check_resumed_work unguarded, and nothing in main can swallow its failure"] = f1
     # G: the heads change between successive reads (odd node a, b or c; each node's own chain internally consistent,
     # W = 10 x height). The per-head check must judge the very snapshot that met the wait, so a successful verdict
     # never holds unequal totalWork. G1: equal, then one node higher (1180 x3, then 1190 on the odd node). G2: unequal,
@@ -348,8 +395,49 @@ def self_test():
         g.append((run(seq([odd(117), [hn(118)] * 3, odd(118)]), hw), [1180] * 3, 0.5))
     checks["work G: heads changing between reads never give a passing verdict with unequal totalWork (odd node a, b or c)"] = all(
         r[0] == ("pass", True) and [t["work"] for t in r[1].heads] == want and r[1].t == t0 for r, want, t0 in g)
+    # F2-F4 (behavioural): check_resumed_work, the live fragment itself (resumed_work, then main's check on its verdict),
+    # with a recording ok that raises AssertionError on a false condition as main's does, on synthetic nodes under the
+    # controlled clock. The outcome is the live run's: a raise fails the run, a return is a passing check.
+    def live(tips_at, work_of):
+        """(outcome "pass" or "fail: <AssertionError text>", the ok calls recorded, clock, printed diagnostics)."""
+        c, rec, out = Clock(), [], io.StringIO()
+        def rok(name, cond, detail=""):
+            rec.append((name, bool(cond), detail))
+            if not cond: raise AssertionError(name)
+        with contextlib.redirect_stdout(out):
+            try: check_resumed_work(rok, lambda: tips_at(c.t), work_of, c.time, c.sleep); res = "pass"
+            except AssertionError as e: res = f"fail: {e}"
+        return res, rec, c, out.getvalue()
+    def detail(ts, bads): return f"heads {[short(t) for t in ts]}; first mismatch a/b/c: {bads}"
+    # F2: the wait times out (the odd node a, b or c; each node's own chain internally consistent, so the per-head check
+    # alone would pass): the run fails at the 60 s bound with the timeout, and no check passes. Also when the heads
+    # reach one totalWork only after the bound.
+    odd3 = [[node(5001 if k == j else 5000) for k in range(3)] for j in range(3)]
+    f2 = [live(lambda t, u=u: u, own(u)) for u in odd3]
+    f2 += [live(lambda t, u=u: u if t < RESUMED_WORK_WAIT else later, own(later)) for u in odd3]
+    checks["work F2: a timeout of the wait fails the live work re-check, with no check recorded"] = all(
+        r[0].startswith("fail: timeout waiting for one totalWork once mining has stopped again") and r[1] == []
+        and RESUMED_WORK_WAIT <= r[2].t < RESUMED_WORK_WAIT + 1 for r in f2)
+    # F3: one totalWork at once, but on one node (a, b or c) a block off its committed target, or W unequal to its
+    # totalWork: the check is recorded as failed with that node's mismatch, and the run fails on it.
+    f3 = [(live(lambda t: later, lambda i, top, j=j: (5001, 7 if i == j else None)), [7 if i == j else None for i in range(3)]) for j in range(3)]
+    f3 += [(live(lambda t: later, lambda i, top, j=j: (5000 if i == j else 5001, None)), [None] * 3) for j in range(3)]
+    checks["work F3: a per-head work failure fails the live work re-check"] = all(
+        r[0] == f"fail: {RESUMED_WORK_CHECK}" and r[1] == [(RESUMED_WORK_CHECK, False, detail(later, bads))] and r[2].t == 0 for r, bads in f3)
+    # F4: success only from the snapshot that met the wait (W = 10 x height). The reads before it (40, then the one at
+    # 20 s) and every read after it hold one node (a, b or c) whose totalWork is neither equal nor its W, so the check
+    # passes only if the verdict is the met snapshot's: one passing check naming exactly that snapshot's heads.
+    f4 = []
+    for j in range(3):
+        skew = lambda w: [dict(hn(118), hash=f"0x{w}", work=w) if k == j else hn(118) for k in range(3)]
+        snaps = [skew(1179)] * 40 + [[hn(118)] * 3, skew(1181)]
+        f4.append(live(seq(snaps), hw))
+    checks["work F4: the live work re-check passes only on the verdict of the snapshot that met the wait"] = all(
+        r[0] == "pass" and r[1] == [(RESUMED_WORK_CHECK, True, detail([hn(118)] * 3, [None] * 3))] and r[2].t == 20 and "met after 20.0s" in r[3]
+        for r in f4)
     ok = all(checks.values())
-    print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains", "checks": checks}))
+    print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains",
+                      "checks": checks, "work F1 reasons": f1_why}))
     return 0 if ok else 1
 
 def main():
@@ -719,9 +807,7 @@ def main():
         stop_nodes(L)
         for l in L: run_node(l, miner=False)
         # Enforced: a timeout raises (the run fails with the three totalWork values) before the per-head check.
-        now, pw, work_ok = resumed_work(lambda: [tip(i) for i in range(3)], pywork)
-        ok("mining resumed: each head's totalWork is the W computed here from the committed targets of its canonical chain",
-           work_ok, f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
+        check_resumed_work(ok, lambda: [tip(i) for i in range(3)], pywork)
         # Full restart: deterministic replay. Each journal is replayed by a fresh process with no
         # peers and no miner; the replayed canonical chain must contain the live head observed
         # before the stop (a block imported between that read and SIGTERM may extend it), with the
