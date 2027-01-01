@@ -216,7 +216,8 @@ def self_test():
            + 'kept: mac 00:1a:2b:3c:4d:5e hash 0xfefefaafc711 time 12:34:56 v1.2.3\n'
            # PR #139 review: unbracketed with a port, before punctuation, after '_' or a letter; quoted and other credentials
            + 'v6 2001:db8::5:30300 then 2001:db8::6. and 2001:db8::7: refused id_2001:db8::8 peer_10.1.2.3 v10.1.2.4 10.1.2.5x\n'
-           + '{"token": "abc def"} Authorization: Basic dXNlcjpwYXNz Cookie: sid=c00k1e; x=y url http://usr:pw9@example.org/\n')
+           + '{"token": "abc def"} Authorization: Basic dXNlcjpwYXNz Cookie: sid=c00k1e; x=y url http://usr:pw9@example.org/\n'
+           + 'rust pocold::wallet::register: core::result::Result Key::devnet latency:: cafe::Facet to [2001:db8::9]:30303\n')
     with open(os.path.join(run, 'f1.log'), 'w') as f:
         f.write(log)
     with open(os.path.join(run, 'cut.log'), 'w') as f:  # the tail bound starts inside the key value
@@ -252,6 +253,37 @@ def self_test():
     linear = time.monotonic() - t < 5.0
     with open(os.path.join(small, 'out', 'run-s', 'n.log'), 'rb') as f:
         small_out = f.read()
+    # Rust `::` paths are no address (the 2026-12-18 evidence had 353 false markers such as `txsign::Key[REDACTED-IP]vnet`):
+    # each line must come out exactly as given. R = '[REDACTED-IP]'.
+    R = '[REDACTED-IP]'
+    lines = {
+        'Rust paths kept verbatim in error messages': [
+            ('error: pocold::wallet::register failed: core::result::Result<(), std::io::Error>',) * 2,
+            ('bounded by latency::BOUND_BYTES and latency:: at the end, pocol_lp4_execution::txsign::Key::devnet).',) * 2,
+            ('(state_store::CACHE_ENTRY, Node::resident_bytes) receipts::encode chain::checkedOwners Limits::disk Node::open',) * 2,
+            ('hex-letter names: Abc::define dead::beef_t my_dead::beef cafe::Facet x_cafe::Face link_fe80::scope fe80::Thing',) * 2,
+            ('whole paths: crate::abc::def::run Self::cafe::Face::new <T as ::core::fmt::Debug>',) * 2,
+        ],
+        'a Rust path and an address on one line: the address redacted, the path kept': [
+            ('pocold::wallet::register dialing 2001:db8::8a2e:370:7334 failed: std::io::Error',
+             f'pocold::wallet::register dialing {R} failed: std::io::Error'),
+            ('Key::devnet peer [2001:db8::1]:30303 core::result::Result fe80::1', f'Key::devnet peer [{R}]:30303 core::result::Result {R}'),
+        ],
+        'IPv6 forms redacted exactly: compressed, bracketed with a port, punctuation, embedded IPv4': [
+            ('fe80::1 fe80::1%eth0 2001:db8::8a2e:370:7334 [2001:db8::1]:30303', f'{R} {R} {R} [{R}]:30303'),
+            ('to 2001:db8::1, then (2001:db8::1) and 2001:db8::1.', f'to {R}, then ({R}) and {R}.'),
+            ('mapped ::ffff:192.0.2.1 nat64 64:ff9b::192.0.2.33 id_2001:db8::8 id_fe80::1', f'mapped {R} nat64 {R} id_{R} id_{R}'),
+        ],
+        'IPv4 with ports redacted, loopback and the unspecified address kept': [
+            ('peer 198.51.100.23:30300 self 192.0.2.7:9 at 203.0.113.87.', f'peer {R}:30300 self {R}:9 at {R}.'),
+            ('loop 127.0.0.1:8540 [::1]:8545 ::1 :: any 0.0.0.0 [::]:30300',) * 2,
+        ],
+        'an ambiguous token that is an address on its own is redacted': [
+            ('abc::def dead::beef cafe::Face (fe80::) =abc::def;', f'{R} {R} {R} ({R}) ={R};'),
+        ],
+    }
+    line_checks = {name: all(redact(a, set())[0] == b for a, b in cases) for name, cases in lines.items()}
+    line_misses = [(a, redact(a, set())[0]) for cases in lines.values() for a, b in cases if redact(a, set())[0] != b]
     checks = {
         'no key value, whole or in part': key[:16].encode() not in blob and key[-16:].encode() not in blob,
         'no raw binary key value, any case': raw_key.hex().encode() not in blob.lower(),
@@ -267,10 +299,14 @@ def self_test():
         'per-file bound on output bytes (invalid UTF-8 included)': all(len(v) <= bound for k, v in copied.items() if k != 'INDEX.json'),
         'the cut file kept its whole last line': copied.get('run-1/cut.log', b'').startswith(b'y'),
         'status snapshot kept': 'run-1/status-f1.json' in copied,
+        'a copied log keeps its Rust paths and redacts the address beside them':
+            b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: cafe::Facet to [[REDACTED-IP]]:30303\n' in blob,
         'linear on long colon and hex runs': linear,
+        **line_checks,
     }
     shutil.rmtree(root, ignore_errors=True)
-    print(json.dumps({'result': 'PASS' if all(checks.values()) else 'FAIL', 'checks': checks, 'included': len(index['included'])}))
+    print(json.dumps({'result': 'PASS' if all(checks.values()) else 'FAIL', 'checks': checks, 'included': len(index['included']),
+                      **({'lines not as expected': line_misses} if line_misses else {})}))
     return 0 if all(checks.values()) else 1
 
 
