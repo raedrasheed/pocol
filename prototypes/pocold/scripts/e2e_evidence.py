@@ -256,7 +256,7 @@ def self_test():
            # PR #139 review: unbracketed with a port, before punctuation, after '_' or a letter; quoted and other credentials
            + 'v6 2001:db8::5:30300 then 2001:db8::6. and 2001:db8::7: refused id_2001:db8::8 peer_10.1.2.3 v10.1.2.4 10.1.2.5x\n'
            + '{"token": "abc def"} Authorization: Basic dXNlcjpwYXNz Cookie: sid=c00k1e; x=y url http://usr:pw9@example.org/\n'
-           + 'rust pocold::wallet::register: core::result::Result Key::devnet latency:: cafe::Facet to [2001:db8::9]:30303\n')
+           + 'rust pocold::wallet::register: core::result::Result Key::devnet latency:: Sha256::digest to [2001:db8::9]:30303\n')
     with open(os.path.join(run, 'f1.log'), 'w') as f:
         f.write(log)
     with open(os.path.join(run, 'cut.log'), 'w') as f:  # the tail bound starts inside the key value
@@ -300,7 +300,6 @@ def self_test():
             ('error: pocold::wallet::register failed: core::result::Result<(), std::io::Error>',) * 2,
             ('bounded by latency::BOUND_BYTES and latency:: at the end, pocol_lp4_execution::txsign::Key::devnet).',) * 2,
             ('(state_store::CACHE_ENTRY, Node::resident_bytes) receipts::encode chain::checkedOwners Limits::disk Node::open',) * 2,
-            ('hex-letter names: Abc::define dead::beef_t my_dead::beef cafe::Facet x_cafe::Face link_fe80::scope fe80::Thing',) * 2,
             ('whole paths: crate::abc::def::run Self::cafe::Face::new <T as ::core::fmt::Debug>',) * 2,
             ('generics and groups: Vec::<u8> HashMap::<Key, u8>::new std::{io, fmt} see Node::, or Vec::new',) * 2,
         ],
@@ -329,9 +328,28 @@ def self_test():
             ('id:fe80::1%eth0', f'i{R}'),
         ],
         'an ambiguous token that is an address on its own is redacted': [
+            # review 2027-01-01: hex-letter names with no letter touching the address on the side that needs one are
+            # redacted, privacy first (before the review the branch kept these, so an address glued to '_' leaked)
+            ('hex-letter names: Abc::define dead::beef_t my_dead::beef cafe::Facet x_cafe::Face link_fe80::scope fe80::Thing',
+             f'hex-letter names: {R}ine {R}_t my_{R} {R}t x_{R} link_{R}scope {R}Thing'),
             ('abc::def dead::beef cafe::Face (fe80::) =abc::def; abc::def.x dead::beef:y', f'{R} {R} {R} ({R}) ={R}; {R}.x {R}:y'),
         ],
     }
+    # Independent review 2027-01-01: these addresses were left in the clear (the first two groups by this branch's
+    # Rust-path rule, which main redacted; the dotted forms on main too; the ':::' forms by the label rule).
+    lines.update({
+        'an address glued to an identifier by "_" or a trailing letter is redacted': [
+            ('id_fe80::beef peer_fd00::beef:30303 conn_2001::beef eth0_fe80::a', f'id_{R} peer_{R}:30303 conn_{R} eth0_{R}'),
+            ('fd00::beefx fe80::abcd_peer x_fd00:: ip6_::beef addr:fe80::beefx', f'{R}x {R}_peer x_{R} ip6_{R} addr:{R}x'),
+        ],
+        'an address after ".", ".." or "..." is redacted, IPv4 and IPv6; a dotted version is not an address': [
+            ('failed.192.168.1.7 dialing...10.0.0.1:30303 retry..203.0.113.9, end', f'failed.{R} dialing...{R}:30303 retry..{R}, end'),
+            ('host.fe80::1 dialing...2001:db8:0:1:2:3:4:5 retry.fe80::1:2:3:4 v1.2.3.4.5', f'host.{R} dialing...{R} retry.{R} v1.2.3.4.5'),
+        ],
+        'an address after a label colon right before "::", or after the second label colon, is redacted': [
+            ('addr:::abcd addr:::ffff:a00:1 ae:12345:fe80::1 loop:::1', f'addr:{R} addr:{R} ae:12345:{R} loop:::1'),
+        ],
+    })
     line_checks = {name: all(redact(a, set())[0] == b for a, b in cases) for name, cases in lines.items()}
     line_misses = [(a, redact(a, set())[0]) for cases in lines.values() for a, b in cases if redact(a, set())[0] != b]
     checks = {
@@ -350,7 +368,7 @@ def self_test():
         'the cut file kept its whole last line': copied.get('run-1/cut.log', b'').startswith(b'y'),
         'status snapshot kept': 'run-1/status-f1.json' in copied,
         'a copied log keeps its Rust paths and redacts the address beside them':
-            b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: cafe::Facet to [[REDACTED-IP]]:30303\n' in blob,
+            b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: Sha256::digest to [[REDACTED-IP]]:30303\n' in blob,
         'linear on long colon and hex runs': linear,
         **line_checks,
     }

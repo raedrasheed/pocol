@@ -242,15 +242,15 @@ def check_resumed_work(ok, tips, work_of, clock=time.time, sleep=time.sleep):
     now, pw, work_ok = resumed_work(tips, work_of, clock, sleep)
     ok(RESUMED_WORK_CHECK, work_ok, f"heads {[short(t) for t in now]}; first mismatch a/b/c: {[bad for _, bad in pw]}")
 
-def live_call_verdict(fn, call, forbidden=(), forbidden_names=()):
+def live_call_verdict(fn, call, forbidden=(), forbidden_names=(), src=None):
     """Work F1, on fn's parsed code (so comments do not count): (whether `call`, one exact statement, runs on every
     path that can return 0 and nothing can swallow its AssertionError, the reasons it does not). It must be the only
     reference to its function, a plain statement directly in the body of fn's one top-level `try` (so not under an
     `if`, a loop, a `with` or a nested `try`), before that body's last statement, `return 0`, the only `return 0` in
     fn; no `try` around it may catch AssertionError, Exception, BaseException or everything, except that top-level one,
     whose handlers then cannot reach `return 0`; none of the `forbidden` texts and no name in `forbidden_names` may
-    appear in fn's code."""
-    try: tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    appear in fn's code. `src`, when given, is judged in place of fn's own source (the self-test's mutants)."""
+    try: tree = ast.parse(textwrap.dedent(src if src is not None else inspect.getsource(fn)))
     except (OSError, TypeError, SyntaxError) as e: return False, [f"source unreadable: {e!r}"]
     body = tree.body[0].body; name = call.split("(", 1)[0]; why = []
     refs = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name]
@@ -378,6 +378,19 @@ def self_test():
                                    ("one totalWork once mining has stopped again", "mining resumed: each head's totalWork"),
                                    ("resumed_work", "RESUMED_WORK_CHECK", "RESUMED_WORK_WAIT"))
     checks["work F1: the live run calls check_resumed_work unguarded, and nothing in main can swallow its failure"] = f1
+    # F1 mutants (independent review 2027-01-01): main rebinding the checker, the ok it is given or the inputs it
+    # reads, just before the live call, neuters the re-check while the call statement itself stays as it was. Each
+    # must be refused; main as it is must still pass.
+    live = "check_resumed_work(ok, lambda: [tip(i) for i in range(3)], pywork)"
+    main_src = textwrap.dedent(inspect.getsource(main)); at = main_src.index(live)
+    indent = main_src[main_src.rindex("\n", 0, at) + 1:at]
+    rebinds = ["ok = lambda *a, **k: None", 'pywork = lambda i, n: (tip(i)["work"], None)', "range = lambda n: []",
+               'tip = lambda i: {"hash": "0x0", "number": 0, "work": 0}', "globals()['check_resumed_work'] = print",
+               "setattr(sys.modules[__name__], 'check_resumed_work', print)", "exec('check_resumed_work = print')",
+               "for ok in [print]: pass", "import builtins as pywork"]
+    f1_mutants = {m: live_call_verdict(main, live, src=main_src[:at] + m + "\n" + indent + main_src[at:])[0] for m in rebinds}
+    checks["work F1 mutants: main rebinding the checker, its ok or its inputs before the live call is refused"] = (
+        f1 and not any(f1_mutants.values()))
     # G: the heads change between successive reads (odd node a, b or c; each node's own chain internally consistent,
     # W = 10 x height). The per-head check must judge the very snapshot that met the wait, so a successful verdict
     # never holds unequal totalWork. G1: equal, then one node higher (1180 x3, then 1190 on the odd node). G2: unequal,
