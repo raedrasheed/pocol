@@ -2,7 +2,7 @@ name: Windows wallet UI
 on:
   pull_request:
     branches: [main]
-    paths: ['prototypes/pocol-windows/**', 'deploy/standalone/build-windows-wallet.ps1', 'deploy/standalone/test_windows_presence_text.py', 'prototypes/pocold/src/node/presence/client.rs', '.github/workflows/windows-wallet-ui.yml']
+    paths: ['prototypes/pocol-windows/**', 'deploy/standalone/build-windows-wallet.ps1', 'deploy/standalone/windows-wallet-shots.ps1', 'deploy/standalone/test_windows_presence_text.py', 'prototypes/pocold/src/node/presence/client.rs', '.github/workflows/windows-wallet-ui.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +30,23 @@ jobs:
       - name: Presence disclosure matches the engine
         shell: powershell
         run: python -B deploy/standalone/test_windows_presence_text.py -v
+      # Wallet UX before/after evidence (screenshots only; the WPF UI tests above hold the assertions): the same
+      # screens of this commit and of the pull request's base. The base set is evidence only and never fails the job.
+      - name: Wallet UX screenshots of this commit
+        shell: powershell
+        run: ./deploy/standalone/windows-wallet-shots.ps1 -Source . -Prefix after -Out wallet-ui-tests
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Wallet UX screenshots of the base commit (evidence only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: powershell
+        run: ./deploy/standalone/windows-wallet-shots.ps1 -Source baseline -Prefix before -Out wallet-ui-tests
       - name: Stage the GUI update and test evidence
         shell: powershell
         run: |
@@ -38,6 +55,9 @@ jobs:
           Copy-Item wallet-ui-tests/*.log dist/
           Copy-Item wallet-ui-tests/activity-fixture.png dist/
           Copy-Item wallet-ui-tests/presence-*.png dist/
+          Copy-Item wallet-ui-tests/wallet-ux-*.png dist/
+          Copy-Item wallet-ui-tests/after-*.png dist/
+          if (Test-Path wallet-ui-tests/before-*.png) { Copy-Item wallet-ui-tests/before-*.png dist/ }
           Copy-Item wallet-preview.png dist/PoCol-Wallet-preview.png
           $env:EXPECTED_COMMIT | Set-Content dist/UI-SOURCE-COMMIT.txt
           $hash=(Get-FileHash dist/PoCol-Wallet.exe -Algorithm SHA256).Hash.ToLowerInvariant()

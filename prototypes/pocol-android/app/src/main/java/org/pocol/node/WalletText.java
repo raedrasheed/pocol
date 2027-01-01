@@ -118,6 +118,40 @@ final class WalletText {
     static String walletNote(boolean miner,boolean miningOn){
         return miner?"Your device is validating blocks. Mining is "+(miningOn?"on.":"off."):"Your device is validating blocks. Wallet only: this device never mines.";
     }
+    /** Wallet UX-01: a PCOL amount for display, the whole part grouped by thousands with commas (12,500.6987765896).
+     *  Only the engine's canonical form (ASCII digits, optionally a point and 1 to 18 digits) is grouped, by string
+     *  operations alone: every digit is kept (no float, rounding, truncation or exponent). Anything else ("—", an empty
+     *  value) is shown as it is. */
+    static String grouped(String amount){
+        if(amount==null)return "";
+        if(!amount.matches("[0-9]+(\\.[0-9]{1,18})?"))return amount;
+        int dot=amount.indexOf('.');String whole=dot<0?amount:amount.substring(0,dot),rest=dot<0?"":amount.substring(dot);
+        StringBuilder out=new StringBuilder(amount.length()+whole.length()/3);
+        for(int i=0;i<whole.length();i++){if(i>0&&(whole.length()-i)%3==0)out.append(',');out.append(whole.charAt(i));}
+        return out.append(rest).toString();
+    }
+    /** Wallet UX-01: the canonical amount (no separators) the engine receives for what was typed or pasted, or null when
+     *  it is not one exact form: plain digits ("1000.5") or thousands grouped by commas only, three digits per group after
+     *  a first group of 1 to 3 without a leading zero ("1,000.5"); at most 18 decimals after a point. Anything else
+     *  (other separators, "1,00", "1.000,5", spaces inside, signs, exponents) is refused, never guessed. */
+    static String typedAmount(String typed){return typedAmount(typed,false);}
+    /** As above; `commaDecimal`: the device writes decimals with a comma, so "1,500" could mean 1.5 there and any comma is
+     *  refused (plain digits with a point only). */
+    static String typedAmount(String typed,boolean commaDecimal){
+        if(typed==null)return null;String t=typed.trim();
+        if(t.matches("[0-9]+(\\.[0-9]{1,18})?"))return t;
+        if(!commaDecimal&&t.matches("[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]{1,18})?"))return t.replace(",","");
+        return null;
+    }
+    static final String AMOUNT_FORMAT_PLAIN="Enter the amount in digits with a point for decimals (up to 18 decimal places) and no thousands separators.";
+    static final String AMOUNT_FORMAT="Enter the amount in digits with up to 18 decimal places. Separate thousands only with commas, for example 1,000.5.";
+    /** Wallet UX-02: the Send dialog's MAX button. */
+    static final String MAX_LABEL="MAX";
+    static final String MAX_NOTE="MAX fills in your spendable balance less the maximum network fee, which stays reserved. You can still edit the amount; Review checks it again.";
+    static final String MAX_UNAVAILABLE="Connect your wallet and enter a full 0x recipient address to use MAX.";
+    static String maxFilled(String fee){return "Maximum fee reserved: "+grouped(fee)+" PCOL. Review checks the amount and fee again before signing.";}
+    /** A full 0x address (the engine checks the rest: zero, reserved, contracts). */
+    static boolean fullAddress(String to){return to!=null&&to.trim().matches("0x[0-9a-fA-F]{40}");}
     /** A role button's label: the selected role is marked. */
     static String modeButton(String label,boolean selected){return selected?"\u2713  "+label:label;}
     private WalletText(){}

@@ -58,6 +58,9 @@ pub enum Command {
     Status,
     Mining { enabled:bool },
     QuoteSend { to:String, amount:String },
+    /// Wallet UX-02: the largest amount an ordinary account transfer to `to` can carry now (the spendable balance less
+    /// the maximum fee at 21,000 gas), computed and returned only: no quote is created or replaced, nothing is signed.
+    MaxSend { to:String },
     /// `bond`: the PCOL locked now: 0..B (default 0: the rest is earned from rewards).
     QuoteRegister { #[serde(default)] bond:Option<String> },
     QuoteRejoin,
@@ -412,7 +415,7 @@ impl ReplacePlan{
         json!({"replacing":{"victim":format!("{v:#x}"),"removable":self.candidates,"refundAfterBlocks":self.u},
             "steps":[format!("All {} seats are taken. The member {v:#x} has no credited share in the last {} blocks, so the registry can remove it (chosen at random among {} such members).",self.m_max,self.theta_inact,self.candidates),
                 format!("It leaves the active set; its bond is refunded after {} blocks (no penalty), and it may register again.",self.u),
-                format!("You take its seat with a {} PCOL bond{}.",coins(self.value),if self.value<self.full{format!(", filled from your rewards up to {} PCOL",coins(self.full))}else{String::new()})],
+                format!("You take its seat with a {} PCOL bond{}.",grouped(self.value),if self.value<self.full{format!(", filled from your rewards up to {} PCOL",grouped(self.full))}else{String::new()})],
             "note":"Checked against the current head. The registry judges the member again when the transaction is included; if it has mined or another newcomer replaced it first, the transaction reverts and only the fee is spent."})
     }
 }
@@ -431,7 +434,7 @@ fn random_index(n:usize)->usize{let mut b=[0u8;8];if getrandom::getrandom(&mut b
 /// for a live, active ACCRUING record (topUp's own condition; the v3 set has no deadline).
 pub fn v3_top_up_refusal(record:Option<&apply::MinerRecord>,full:U256)->Option<String>{
     let Some(r)=record.filter(|r|!r.tomb&&matches!(r.bond_state,1|4)) else{return Some("Top-up needs a registry record that is still earning its bond. Register first (the bond can start at 0 PCOL and is earned from your mining rewards).".into())};
-    if r.bond_state==1{return Some(format!("The bond is already held in full ({} PCOL): there is nothing to top up.",coins(full)))}
+    if r.bond_state==1{return Some(format!("The bond is already held in full ({} PCOL): there is nothing to top up.",grouped(full)))}
     if r.status!=1{return Some("This record has exited (by its own exit, or replaced at a full set), and the registry accepts a top-up only from an active record. Its earned bond is refunded at its due height; reactivate it first to keep filling it.".into())}
     None
 }
@@ -528,6 +531,16 @@ pub fn coins(wei:U256)->String{
     let s=format!("{:0>19}",wei.to_string());let at=s.len()-18;let frac=s[at..].trim_end_matches('0');
     if frac.is_empty(){s[..at].to_owned()}else{format!("{}.{}",&s[..at],frac)}
 }
+/// Wallet UX-01: `coins` for text a person reads (messages, notes): the whole part grouped by thousands with commas,
+/// every fraction digit kept. String operations only. Machine fields keep `coins` (canonical, no separators).
+pub fn grouped(wei:U256)->String{
+    let c=coins(wei);let (whole,rest)=c.split_at(c.find('.').unwrap_or(c.len()));
+    let mut out=String::with_capacity(c.len()+whole.len()/3);
+    for (i,d) in whole.chars().enumerate(){if i>0&&(whole.len()-i)%3==0{out.push(',')}out.push(d)}
+    out.push_str(rest);out
+}
+/// The ordinary-transfer gas the send screen uses (and the only one `max_send` computes for).
+const TRANSFER_GAS:u64=21_000;
 impl<'a> Wallet<'a>{
     /// The key comes first: `Home::key` finishes an interrupted restore, which moves another account's activity aside.
     pub fn new(home:&'a Home)->Result<Self,String>{
@@ -603,7 +616,7 @@ impl<'a> Wallet<'a>{
             Some(r) if r.status==1&&r.bond_state==apply::SystemPrograms::ACCRUING=>"probation",Some(r) if r.status==1=>"member",Some(r) if r.status==2=>"exited",Some(_)=>"closed"};
         // No deadline: the V3 set has none (FN-2b C3), so the bond fills from rewards without one.
         let mining_state=match probation{
-            Some(r) if self.rejoin.is_none()&&!wallet_only=>format!("{mining_state} · Bond {} of {} PCOL, earned from your mining rewards (no deadline)",coins(r.bond),coins(target)),
+            Some(r) if self.rejoin.is_none()&&!wallet_only=>format!("{mining_state} · Bond {} of {} PCOL, earned from your mining rewards (no deadline)",grouped(r.bond),grouped(target)),
             _=>mining_state,
         };
         let (seats_full,removable,replacing)=state.as_ref().map(|s|seat_flags(&n.chain,s.v(),head.height+1,record.is_some())).unwrap_or((false,0,false));
@@ -707,14 +720,10 @@ impl<'a> Wallet<'a>{
                 n.set_mining_key(if enabled{Some(self.home.key()?)}else{None});let mut v=self.status(n);v["type"]=json!("mining");Ok(v)
             },
             Command::QuoteSend{to,amount:a}=>{
-                if to.len()!=42||!to.starts_with("0x"){return Err("Enter the full 0x address (42 characters)".into())}
-                let to:Address=to.parse().map_err(|_|"Invalid recipient address")?;
-                let numeric=U256::from_be_slice(to.as_slice());
-                if to.is_zero()||numeric<=U256::from(0xffffu64)||(U256::from(0xc0c001u64)..=U256::from(0xc0c0ffu64)).contains(&numeric){return Err("Cannot send to zero, precompile or reserved system addresses".into())}
-                let pending=n.pool_view();
-                if pending.account(&to).is_some_and(|a|a.info.code_hash!=revm::primitives::KECCAK_EMPTY&&a.info.code_hash!=revm::primitives::B256::ZERO){return Err("This send screen supports account transfers only".into())}
-                self.quote(n,"transfer",to,amount(&a)?,Bytes::new(),21_000)
+                let to=transfer_recipient(n,&to)?;
+                self.quote(n,"transfer",to,amount(&a)?,Bytes::new(),TRANSFER_GAS)
             },
+            Command::MaxSend{to}=>{let to=transfer_recipient(n,&to)?;self.max_send(n,to)},
             Command::QuoteRegister{bond}=>{
                 if self.status(n)["registered"].as_bool().unwrap_or(false){return Err("This identity already has a registry record".into())}
                 let full=crate::chain::from_fixed_lp4(&n.chain.spec.cp().B_reg);
@@ -722,7 +731,7 @@ impl<'a> Wallet<'a>{
                     None|Some("0")=>U256::ZERO,
                     Some(text)=>amount(text)?,
                 };
-                if value>full{return Err(format!("The bond is at most {} PCOL",coins(full)))}
+                if value>full{return Err(format!("The bond is at most {} PCOL",grouped(full)))}
                 // The v3 Registry accepts a self reward address without a prior transaction (R9).
                 // FN-2b C4: at a full set, registerReplacing into the seat of a removable member chosen at random.
                 let pending=pending_victims(&n.chain,n.pool.txs.iter().map(|(_,raw)|raw.as_slice()));
@@ -748,12 +757,12 @@ impl<'a> Wallet<'a>{
                 let r=record.filter(|r|r.status==1&&!r.tomb&&r.bond_state==apply::SystemPrograms::ACCRUING).ok_or("Top-up needs an active probation record")?;
                 let remaining=full-r.bond;
                 let value=match requested.as_deref(){None=>remaining,Some(text)=>amount(text)?};
-                if value>remaining{return Err(format!("At most {} PCOL remains to fill the bond",coins(remaining)))}
+                if value>remaining{return Err(format!("At most {} PCOL remains to fill the bond",grouped(remaining)))}
                 let mut q=self.quote(n,"topup",apply::program_address(0),value,keccak256("topUp()")[..4].to_vec().into(),REGISTRY_CALL_GAS)?;
                 q["bondTarget"]=json!(coins(full));q["bondHeld"]=json!(coins(r.bond));
                 // V3-08: topUp is a maintenance operation, at most one per identity per block.
                 q["bondRemaining"]=json!(coins(remaining));
-                q["note"]=json!(format!("The bond becomes HELD once it reaches {} PCOL; the rest of this top-up returns to you if rewards fill part of it first. The registry takes one bond top-up or reward-address change per identity per block, and eight such operations per block across the network (REG_MAINT_MAX): if they are used up before this one, the top-up reverts and only the fee is spent.",coins(full)));
+                q["note"]=json!(format!("The bond becomes HELD once it reaches {} PCOL; the rest of this top-up returns to you if rewards fill part of it first. The registry takes one bond top-up or reward-address change per identity per block, and eight such operations per block across the network (REG_MAINT_MAX): if they are used up before this one, the top-up reverts and only the fee is spent.",grouped(full)));
                 Ok(q)
             },
             Command::QuoteRejoin=>self.quote_rejoin(n),
@@ -882,16 +891,63 @@ impl<'a> Wallet<'a>{
         let priority=U256::from(1_000_000_000u64);let max_fee=base.checked_mul(U256::from(2)).and_then(|b|b.checked_add(priority)).ok_or("Fee overflow")?;
         Ok(Fee{nonce,balance,priority,max_fee})
     }
+    /// Wallet UX-02 `max_send`: read only (`&self`: the quote slot is neither created, replaced nor cleared; nothing is
+    /// signed or queued). The same checks and fee rule as `quote_send` (connected and synchronized, the next base fee x2
+    /// + 1 gwei priority, 21,000 gas). The balance basis is conservative: the smaller of the pending-state balance (what
+    /// `quote_send` checks) and the node's head-state balance less every pooled and parked transaction of this account
+    /// at gas limit x max fee + value (what the pool's overdraft rule admits). Pending incoming funds are never counted;
+    /// bonds are held by the registry, never in this balance. Review revalidates with `quote_send`.
+    fn max_send(&self,n:&Node,to:Address)->Result<Value,String>{
+        let Fee{balance,max_fee,..}=self.fee(n)?;
+        settled(n)?;
+        let me=self.key.address();
+        let spendable=n.spendable(me).unwrap_or_default().min(balance);
+        let (value,cost)=max_transfer(spendable,max_fee,TRANSFER_GAS)?;
+        Ok(json!({"type":"max_send","to":format!("{to:#x}"),"amount":coins(value),"amountWei":value.to_string(),"maximumFee":coins(cost),"balance":coins(spendable),"basisHeight":n.chain.head().height}))
+    }
     fn quote(&mut self,n:&Node,kind:&'static str,to:Address,value:U256,data:Bytes,gas:u64)->Result<Value,String>{
         let Fee{nonce,balance,priority,max_fee:fee}=self.fee(n)?;
         let cost=fee.checked_mul(U256::from(gas)).ok_or("Fee overflow")?;
-        if value.checked_add(cost).ok_or("Total overflow")?>balance{return Err("Insufficient available balance for the amount and maximum fee".into())}
+        // Wallet UX-02 review: the same conservative basis as `max_send`, which is what the pool's overdraft rule admits a
+        // new submission against (the head-state balance less this account's pooled and parked transactions at gas limit
+        // x max fee + value): an amount resting on unconfirmed incoming funds is refused here, at review, instead of by
+        // the pool after signing. Never reduced: refused with the reason.
+        settled(n)?;
+        let available=n.spendable(self.key.address()).unwrap_or_default().min(balance);
+        if value.checked_add(cost).ok_or("Total overflow")?>available{return Err("Insufficient available balance for the amount and maximum fee".into())}
         let id=quote_id()?;
         let result=json!({"type":"quote","quoteId":id,"kind":kind,"to":format!("{to:#x}"),"from":format!("{:#x}",self.key.address()),"amount":coins(value),"maximumFee":coins(cost),"maximumTotal":coins(value+cost),"chainId":n.chain.spec.chain_id(),"expiresInSeconds":60});
         self.quote=Some(Quote{id,deadline:Instant::now()+Duration::from_secs(60),kind,rejoin:None,tx:Some(Tx{chain_id:n.chain.spec.chain_id(),nonce,max_priority:priority,max_fee:fee,gas,to:Some(to),value,data})});Ok(result)
     }
 }
 struct Fee { nonce:u64, balance:U256, priority:U256, max_fee:U256 }
+/// The send screen's recipient rule (shared by `quote_send` and `max_send`): a full 0x address, not zero, a precompile
+/// or a reserved system address, and not an account with code (ordinary account transfers only).
+fn transfer_recipient(n:&Node,to:&str)->Result<Address,String>{
+    if to.len()!=42||!to.starts_with("0x"){return Err("Enter the full 0x address (42 characters)".into())}
+    let to:Address=to.parse().map_err(|_|"Invalid recipient address")?;
+    let numeric=U256::from_be_slice(to.as_slice());
+    if to.is_zero()||numeric<=U256::from(0xffffu64)||(U256::from(0xc0c001u64)..=U256::from(0xc0c0ffu64)).contains(&numeric){return Err("Cannot send to zero, precompile or reserved system addresses".into())}
+    let pending=n.pool_view();
+    if pending.account(&to).is_some_and(|a|a.info.code_hash!=revm::primitives::KECCAK_EMPTY&&a.info.code_hash!=revm::primitives::B256::ZERO){return Err("This send screen supports account transfers only".into())}
+    Ok(to)
+}
+/// Wallet UX-02 review: after a new head the node revalidates its pending transactions in slices; until that is done
+/// this account's own unmined transactions may be in neither the pool nor the pending state, so no conservative basis
+/// exists yet. MAX and Review wait for it (a moment) instead of offering or accepting an amount that ignores them.
+fn settled(n:&Node)->Result<(),String>{
+    if n.pool_pending(){return Err("The node is still checking pending transactions after a new block. Try again in a moment.".into())}
+    Ok(())
+}
+/// Wallet UX-02 arithmetic, exact in wei: the largest value `v` with `v + gas x max_fee <= spendable`, or the reason
+/// there is none. `spendable` is already the conservative basis (see `Wallet::max_send`).
+fn max_transfer(spendable:U256,max_fee:U256,gas:u64)->Result<(U256,U256),String>{
+    let cost=max_fee.checked_mul(U256::from(gas)).ok_or("Fee overflow")?;
+    match spendable.checked_sub(cost){
+        Some(v) if !v.is_zero()=>Ok((v,cost)),
+        _=>Err(format!("Not enough PCOL to send: the maximum network fee ({} PCOL) uses all of the spendable balance ({} PCOL)",grouped(cost),grouped(spendable))),
+    }
+}
 fn quote_id()->Result<String,String>{let mut id=[0u8;16];getrandom::getrandom(&mut id).map_err(|_|"Secure randomness unavailable")?;Ok(types::hex(&id))}
 /// Replaces `path` atomically with `bytes`: a fresh owner-only temporary file named `<stem>-<random>.tmp`, synced,
 /// renamed over `path`, and the directory synced.
@@ -944,6 +1000,30 @@ pub fn stdio(home:&Home,stop:impl Fn()->bool)->Result<(),String>{
         assert_eq!(withdrawal_field(&Ok(Withdrawn::SavedPartly)),"partly");
         assert_eq!(withdrawal_field(&Ok(Withdrawn::Unconfirmed("x".into()))),"unconfirmed");
         assert_eq!(withdrawal_field(&Err("x".into())),"not-saved");
+    }
+    /// Wallet UX-01: thousands grouping for text a person reads keeps every digit (no float, rounding or truncation).
+    #[test] fn grouped_amounts_keep_every_digit(){
+        for (wei,text) in [("0","0"),("1","0.000000000000000001"),("999000000000000000000","999"),("1000000000000000000000","1,000"),
+            ("12500698776589600000000","12,500.6987765896"),("1000000123456789012345678","1,000,000.123456789012345678"),
+            ("100000000000000000000000","100,000")]{
+            assert_eq!(grouped(wei.parse().unwrap()),text,"{wei}");
+        }
+        let max=grouped(U256::MAX);let canonical=coins(U256::MAX);
+        assert_eq!(max.replace(',',""),canonical,"the largest value round-trips");
+        assert!(max.split('.').next().unwrap().split(',').skip(1).all(|g|g.len()==3));
+        assert_eq!(amount(&max.replace(',',"")),Ok(U256::MAX),"the largest amount round-trips exactly");
+        assert!(amount(&format!("{}0",coins(U256::MAX).split('.').next().unwrap())).is_err(),"one digit more is refused, never wrapped");
+    }
+    /// Wallet UX-02 arithmetic: the maximum is exact in wei, and none is offered when the fee uses everything.
+    #[test] fn max_transfer_reserves_exactly_the_maximum_fee(){
+        let fee=U256::from(2_000_000_007u64);let cost=fee*U256::from(21_000u64);
+        assert_eq!(max_transfer(U256::from(10u128.pow(18)),fee,21_000),Ok((U256::from(10u128.pow(18))-cost,cost)));
+        assert_eq!(max_transfer(cost+U256::from(1),fee,21_000),Ok((U256::from(1),cost)),"one wei above the fee");
+        for spendable in [cost,cost-U256::from(1),U256::ZERO]{
+            let e=max_transfer(spendable,fee,21_000).unwrap_err();assert!(e.starts_with("Not enough PCOL to send"),"{e}");
+        }
+        assert_eq!(max_transfer(U256::MAX,U256::MAX,21_000),Err("Fee overflow".into()),"overflow is refused, never wrapped");
+        let (v,c)=max_transfer(U256::MAX,U256::from(1),21_000).unwrap();assert_eq!(v+c,U256::MAX,"no underflow at the top");
     }
     #[test] fn decimal_amounts_never_use_floats(){
         for s in ["1","0.000000000000000001","123456789.012345678901234567"]{assert_eq!(coins(amount(s).unwrap()),s)}
@@ -1123,6 +1203,11 @@ pub fn stdio(home:&Home,stop:impl Fn()->bool)->Result<(),String>{
         // FN-2a: no creation burn, so no maximum-fee field; the contest's candidate list is gone with it (FN-2b).
         assert!(serde_json::from_str::<Command>(r#"{"method":"quote_send","to":"0x01","amount":"1","fee_bound":"0.01"}"#).is_err(),"no fee_bound");
         assert!(serde_json::from_str::<Command>(r#"{"method":"contest_candidates"}"#).is_err(),"no contest candidates");
+        // Wallet UX-02: max_send takes the recipient only.
+        assert!(matches!(serde_json::from_str::<Command>(r#"{"method":"max_send","to":"0x01"}"#),Ok(Command::MaxSend{to}) if to=="0x01"));
+        for raw in [r#"{"method":"max_send"}"#,r#"{"method":"max_send","to":"0x01","amount":"1"}"#,r#"{"method":"max_send","to":1}"#,r#"{"method":"max_send","to":"0x01","quote_id":"x"}"#]{
+            assert!(serde_json::from_str::<Command>(raw).is_err(),"{raw}");
+        }
         assert!(serde_json::from_str::<Command>(r#"{"method":"quote_register","bond":20}"#).is_err(),"amounts are decimal strings");
         assert!(serde_json::from_str::<Command>(r#"{"method":"quote_top_up","value":"1"}"#).is_err());
         assert!(serde_json::from_str::<Command>(r#"{"method":"reactivate"}"#).is_err());assert!(serde_json::from_str::<Command>(r#"{"method":"mining","enabled":true,"secret":"x"}"#).is_err());assert!(serde_json::from_str::<Command>(r#"{"method":"send","amount":1}"#).is_err());

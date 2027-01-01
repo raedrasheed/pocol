@@ -153,6 +153,9 @@ internal static class WalletUiTests {
    // Stage 4 PR C1: without a presence client (every snapshot above) the location-sharing card stays hidden.
    Check(Control<Border>("PresenceCard").Visibility==Visibility.Collapsed,"Location sharing shown without a presence client.");
    PresenceUiTests.Run(wallet,window,args.Length==1?Path.GetDirectoryName(Path.GetFullPath(args[0])):null);
+   // Wallet UX-01 and UX-02 (grouped amounts, strict pasted input, MAX in the Send window).
+   WalletUxTests.Run(wallet,window,args.Length==1?Path.GetDirectoryName(Path.GetFullPath(args[0])):null);
+   Response(state);
    transfer["state"]="Included";transfer["confirmations"]=2;state["type"]="status";Response(state);
    if(args.Length==1){
     Invoke("Page","Activity");window.Show();window.UpdateLayout();
