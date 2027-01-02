@@ -184,7 +184,12 @@ public final class JniBoundaryTest {
                     {"1.1234567890123456789","decimals",null},{"0.0000000000000000001","decimals",null},
                     {"0","zero",null},{"0.0","zero",null},{"000","zero",null},{"0.000000000000000000","zero",null},
                     {"","empty",null},{"   ","empty",null},
-                    {"115792089237316195423570985008687907853269984665640564039457.584007913129639936","large",null},{"1"+"0".repeat(60),"large",null},{"9".repeat(10000),"large",null}};
+                    {"115792089237316195423570985008687907853269984665640564039457.584007913129639936","large",null},{"1"+"0".repeat(60),"large",null},{"9".repeat(10000),"large",null},
+                    // The engine's wallet::amount refuses text longer than 80 characters (wallet.rs), and only zeros at the
+                    // start make an amount that long (60 whole digits, the point and 18 decimals are 79): refused here too,
+                    // with its own correction, before anything is sent. 80 characters are accepted by both.
+                    {"0".repeat(79)+"1",null,"1000000000000000000"},{"0"+big,null,WalletText.U256_MAX.toString()},
+                    {"0".repeat(80)+"1","length",null},{"00"+big,"length",null},{"0".repeat(81),"zero",null}};
                 for(java.util.Locale l:new java.util.Locale[]{java.util.Locale.US,java.util.Locale.GERMANY,java.util.Locale.FRANCE,new java.util.Locale("ar"),new java.util.Locale("ar","EG"),new java.util.Locale("fa","IR"),new java.util.Locale("hi","IN")}){
                     java.util.Locale.setDefault(l);
                     for(String[] r:rule){
@@ -212,7 +217,7 @@ public final class JniBoundaryTest {
                 equal(WalletText.typingProblem("1,"),"comma");equal(WalletText.typingProblem("1a"),"format");equal(WalletText.typingProblem("٥"),"digits");equal(WalletText.typingProblem("1.0000000000000000001"),"decimals");
                 // The corrections and the review's explanation, in English and Arabic.
                 java.util.Set<String> seen=new java.util.HashSet<>();
-                for(String p:new String[]{"empty","comma","digits","decimals","zero","large","format"})for(boolean ar:new boolean[]{false,true}){
+                for(String p:new String[]{"empty","comma","digits","decimals","zero","large","length","format"})for(boolean ar:new boolean[]{false,true}){
                     String m=WalletText.amountMessage(p,ar);if(!seen.add(m))throw new AssertionError("repeated message "+m);
                     if(ar!=m.codePoints().anyMatch(c->c>=0x0600&&c<=0x06ff))throw new AssertionError("not in the UI language: "+m);
                 }
@@ -220,7 +225,10 @@ public final class JniBoundaryTest {
                     if(!WalletText.amountMessage("comma",ar).contains("1,500")||!WalletText.amountMessage("comma",ar).contains("1234567.5"))throw new AssertionError("comma correction");
                     if(!WalletText.formatNote(ar).contains("1,234,567.5 PCOL")||!WalletText.formatNote(ar).contains("1234567.5 PCOL")||!WalletText.formatNote(ar).contains("','")||!WalletText.formatNote(ar).contains("'.'"))throw new AssertionError("format note");
                     if(!WalletText.inputRule(ar).contains("1234567.5")||WalletText.inputRule(ar).contains("1,"))throw new AssertionError("input rule");
+                    if(!WalletText.amountMessage("length",ar).contains("80")||!WalletText.amountMessage("length",ar).contains("0001.5"))throw new AssertionError("length correction");
                 }
+                equal(WalletText.typingProblem("0".repeat(80)+"1"),"length");
+                if(WalletText.MAX_AMOUNT_CHARS!=80)throw new AssertionError("the engine's limit");
                 equal(WalletText.maxFilled("0.0000577775625"),"Maximum fee reserved: 0.0000577775625 PCOL. Review checks the amount and fee again before signing.");
                 equal(WalletText.maxFilled("1234.5"),"Maximum fee reserved: 1,234.5 PCOL. Review checks the amount and fee again before signing.");
                 if(!WalletText.fullAddress("0x"+"aB".repeat(20))||WalletText.fullAddress("0x"+"a".repeat(39))||WalletText.fullAddress("0x"+"g".repeat(40))||WalletText.fullAddress(null))throw new AssertionError("address");
@@ -402,6 +410,17 @@ class AndroidRoleWiring(unittest.TestCase):
         self.assertLess(show.index('roleWarning'), show.index('if(service==null){headerStatus'), 'set before the offline return')
         self.assertIn('walletWarning=null;modeWarning=null;', self.method('render'))
 
+    def test_the_send_rule_and_correction_follow_the_current_language(self):
+        # Owner decision 5.1, the language changed while Send is open (the presence prompt has a language button): each
+        # correction also sets the input rule and the direction of both views from the current UI language, so the
+        # dialog never mixes an Arabic correction with an English rule or a left-to-right layout (emulator numberFormat).
+        show = self.method('showAmountProblem')
+        self.assertIn('boolean arabic=PresenceText.arabic();', show)
+        self.assertIn('rule.setText(WalletText.inputRule(arabic));rule.setLayoutDirection(dir);error.setLayoutDirection(dir);', show)
+        self.assertIn('WalletText.amountMessage(problem,arabic)', show)
+        send = self.src[self.src.index('    private void send(){'):self.src.index('    private void maxAnswer(')]
+        self.assertEqual(send.count('showAmountProblem(rule,error,'), 2, 'while typing and at Review')
+
 
 class WalletTexts(unittest.TestCase):
     def test_the_windows_wallet_shows_the_android_texts(self):
@@ -412,6 +431,20 @@ class WalletTexts(unittest.TestCase):
         self.assertGreaterEqual(len(texts), 7)
         for text in texts:
             self.assertIn(text, windows)
+
+    def test_the_windows_send_window_checks_pastes_whole_and_follows_the_language(self):
+        # WPF keeps only the first line of a paste into a single-line box; the amount box's paste handler checks the
+        # whole pasted text instead (Wallet.Pasted, tested in WalletUxTests.Amounts and NumberFormat).
+        windows = (ROOT / 'prototypes/pocol-windows/Wallet.cs').read_text(encoding='utf-8')
+        send = windows[windows.index(' internal Window SendWindow(){'):windows.index(' void MaxAnswer(')]
+        self.assertIn('DataObject.AddPastingHandler(amount,', send)
+        self.assertIn('Pasted(amount.Text,amount.SelectionStart,amount.SelectionLength,', send)
+        self.assertIn('e.CancelCommand();', send)
+        show = windows[windows.index(' static void ShowAmountProblem('):]
+        show = show[:show.index('\n }\n')]
+        self.assertIn('bool arabic=PresenceText.Arabic;', show)
+        self.assertIn('rule.Text=InputRule(arabic);rule.FlowDirection=dir;error.FlowDirection=dir;', show)
+        self.assertEqual(send.count('ShowAmountProblem(rule,error,'), 3, 'while typing, at Review and for a refused paste')
 
 
 if __name__ == '__main__': unittest.main()

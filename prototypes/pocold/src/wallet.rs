@@ -1028,6 +1028,13 @@ pub fn stdio(home:&Home,stop:impl Fn()->bool)->Result<(),String>{
     #[test] fn decimal_amounts_never_use_floats(){
         for s in ["1","0.000000000000000001","123456789.012345678901234567"]{assert_eq!(coins(amount(s).unwrap()),s)}
         for s in ["", "0", "-1", "NaN", "1e18", "1.0000000000000000001", ".1", "1..2", " 1"]{assert!(amount(s).is_err(),"{s}")}
+        // The wallets' 80-character bound (Android WalletText.MAX_AMOUNT_CHARS, Windows Wallet.MaxAmountChars) is this
+        // one: 80 characters are taken, with leading zeros, up to the largest value; 81 are refused.
+        let max=coins(U256::MAX);
+        for (text,wei) in [(format!("{}1","0".repeat(79)),U256::from(10u64.pow(18))),(format!("0{max}"),U256::MAX)]{
+            assert_eq!((text.len(),amount(&text)),(80,Ok(wei)),"{text}");
+        }
+        for text in [format!("{}1","0".repeat(80)),format!("00{max}"),"0".repeat(81)]{assert!(text.len()==81&&amount(&text).is_err(),"{text}")}
     }
     fn record(status:u8,exit:u64,due:u64)->apply::MinerRecord{
         apply::MinerRecord{id:Address::repeat_byte(7),status,tomb:false,bond_state:1,last_share:5,reward:Address::repeat_byte(7),bond:U256::from(100u64),exit_height:exit,due_height:due,burn_height:0,grace_start:0,registered_at:0}

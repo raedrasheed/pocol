@@ -80,7 +80,11 @@ internal static class WalletUxTests {
    new[]{"1.1234567890123456789","decimals",null},new[]{"0.0000000000000000001","decimals",null},
    new[]{"0","zero",null},new[]{"0.0","zero",null},new[]{"000","zero",null},new[]{"0.000000000000000000","zero",null},
    new[]{"","empty",null},new[]{"   ","empty",null},
-   new[]{"115792089237316195423570985008687907853269984665640564039457.584007913129639936","large",null},new[]{"1"+new string('0',60),"large",null},new[]{new string('9',10000),"large",null}};
+   new[]{"115792089237316195423570985008687907853269984665640564039457.584007913129639936","large",null},new[]{"1"+new string('0',60),"large",null},new[]{new string('9',10000),"large",null},
+   // The engine's wallet::amount refuses text longer than 80 characters (wallet.rs), and only zeros at the start make an
+   // amount that long: refused here too, with its own correction, before anything is sent. 80 characters are accepted.
+   new[]{new string('0',79)+"1",null,"1000000000000000000"},new[]{"0"+big,null,Wallet.U256MaxWei},
+   new[]{new string('0',80)+"1","length",null},new[]{"00"+big,"length",null},new[]{new string('0',81),"zero",null}};
   var culture=System.Threading.Thread.CurrentThread.CurrentCulture;
   try{
    foreach(string c in new[]{"en-US","de-DE","fr-FR","ar-SA","ar-EG","fa-IR","hi-IN"}){
@@ -101,7 +105,7 @@ internal static class WalletUxTests {
   Check(Wallet.TypingProblem("1,")=="comma"&&Wallet.TypingProblem("1a")=="format"&&Wallet.TypingProblem("٥")=="digits"&&Wallet.TypingProblem("1.0000000000000000001")=="decimals","typing problems");
   // The corrections and the review's explanation, in English and Arabic.
   var seen=new HashSet<string>();
-  foreach(string pr in new[]{"empty","comma","digits","decimals","zero","large","format"})foreach(bool ar in new[]{false,true}){
+  foreach(string pr in new[]{"empty","comma","digits","decimals","zero","large","length","format"})foreach(bool ar in new[]{false,true}){
    string m=Wallet.AmountMessage(pr,ar);Check(seen.Add(m),"repeated message "+m);
    bool arabic=false;foreach(char ch in m)if(ch>='\u0600'&&ch<='\u06ff')arabic=true;Check(arabic==ar,"not in the UI language: "+m);
   }
@@ -109,7 +113,24 @@ internal static class WalletUxTests {
    Check(Wallet.AmountMessage("comma",ar).Contains("1,500")&&Wallet.AmountMessage("comma",ar).Contains("1234567.5"),"comma correction");
    Check(Wallet.FormatNote(ar).Contains("1,234,567.5 PCOL")&&Wallet.FormatNote(ar).Contains("1234567.5 PCOL")&&Wallet.FormatNote(ar).Contains("','")&&Wallet.FormatNote(ar).Contains("'.'"),"format note");
    Check(Wallet.InputRule(ar).Contains("1234567.5")&&!Wallet.InputRule(ar).Contains("1,"),"input rule");
+   Check(Wallet.AmountMessage("length",ar).Contains("80")&&Wallet.AmountMessage("length",ar).Contains("0001.5"),"length correction");
   }
+  Check(Wallet.TypingProblem(new string('0',80)+"1")=="length"&&Wallet.MaxAmountChars==80,"the engine's length limit");
+  // A paste with a line break (WPF's single-line box would keep only its first line): {box, selection start, selection
+  // length, pasted, the text the box then holds (null: unchanged), the correction (null: none)}. Without a line break
+  // WPF pastes the text unchanged and the rule checks it while typing (null, null).
+  string[][] pastes={
+   new[]{"","0","0","1000\r\n5",null,"format"},new[]{"","0","0","1000\n5",null,"format"},new[]{"","0","0","1,000\n5",null,"comma"},
+   new[]{"99","0","2","\u000b1000",null,"format"},new[]{"","0","0","1000\u2028",null,"format"},new[]{"12","2","0","\n3",null,"format"},
+   new[]{"","0","0","\r\n1000\n","1000",null},new[]{"12","2","0","3\r\n","123",null},new[]{"5","0","1","0.5\n","0.5",null},
+   new[]{"1","1","0"," 2\n","1 2",null},new[]{"","0","0","\r\n","",null},
+   new[]{"","0","0","1000",null,null},new[]{"","0","0","1,234,566.5",null,null},new[]{"7","1","0","",null,null}};
+  foreach(var x in pastes){
+   string problem,kept=Wallet.Pasted(x[0],int.Parse(x[1]),int.Parse(x[2]),x[3],false,out problem);
+   Check(kept==x[4]&&problem==x[5],"paste "+x[3].Replace("\r","\\r").Replace("\n","\\n")+" into '"+x[0]+"': "+(kept??"unchanged")+" / "+(problem??"no correction"));
+  }
+  string dropped;Check(Wallet.Pasted("",0,0,"1000\r\n5",true,out dropped)==null&&dropped=="format","a dropped text with a line break");
+  Check(Wallet.Pasted("",0,0,"1000",true,out dropped)==null&&dropped==null,"a dropped line");
   Check(Wallet.MaxFilled("1234.5")=="Maximum fee reserved: 1,234.5 PCOL. Review checks the amount and fee again before signing.","max filled");
   Check(Wallet.FullAddress(R1)&&!Wallet.FullAddress("0x123")&&!Wallet.FullAddress("0x"+Repeat("g",40))&&!Wallet.FullAddress(R1+"\n0")&&!Wallet.FullAddress(null),"address");
  }
@@ -143,10 +164,31 @@ internal static class WalletUxTests {
     if(!pasted){Console.WriteLine("note wallet UX "+tag+": the clipboard is unavailable here; the pasted text is inserted as one edit instead");amount.SelectAll();amount.SelectedText="1,234,566.5";Pump();}
     Check(amount.Text=="1,234,566.5"&&error.Text==Wallet.AmountMessage("comma",ar)&&error.Visibility==Visibility.Visible&&error.FlowDirection==(ar?FlowDirection.RightToLeft:FlowDirection.LeftToRight),tag+": a pasted grouped amount: "+amount.Text+" / "+error.Text);
     Click(review);Check(sent.Count==n&&send.IsVisible&&amount.Text=="1,234,566.5",tag+": a grouped amount reached Review");
+    // Two lines pasted ("1000", "5"): WPF's single-line box would keep only "1000", a different amount, silently. The
+    // whole paste is refused with the correction instead, and the box keeps what it held. A line with its line breaks
+    // around it is the amount itself.
+    foreach(var lines in new[]{new[]{"1000\r\n5","format"},new[]{"\r\n1000\n",null}}){
+     amount.Text="7";amount.SelectAll();Pump();
+     bool viaClipboard=false;
+     try{Clipboard.SetText(lines[0]);amount.Focus();amount.SelectAll();amount.Paste();Pump();viaClipboard=true;}catch(Exception){}
+     if(!viaClipboard){
+      // A runner without a clipboard: the paste event WPF raises with the pasted data, on the real box; what WPF would do
+      // with a paste that is not cancelled is not reached here, said in the output.
+      Console.WriteLine("note wallet UX "+tag+": the clipboard is unavailable here; the paste event is raised on the box instead");
+      var paste=new DataObjectPastingEventArgs(new DataObject(DataFormats.UnicodeText,lines[0]),false,DataFormats.UnicodeText);
+      amount.RaiseEvent(paste);Pump();Check(paste.CommandCancelled,tag+": a paste with a line break was not checked whole");
+     }
+     string shown=lines[1]==null?"1000":"7";
+     Check(amount.Text==shown&&(lines[1]==null?error.Visibility==Visibility.Collapsed:error.Text==Wallet.AmountMessage(lines[1],ar)&&error.Visibility==Visibility.Visible),tag+": pasted "+lines[0].Replace("\r","\\r").Replace("\n","\\n")+": '"+amount.Text+"' / "+error.Text);
+     if(lines[1]!=null)Check(amount.Text!="1000"&&sent.Count==n,tag+": two pasted lines became 1000");
+    }
     // Typed, key by key: the same rule.
     amount.Text="";foreach(char c in "1500,5")amount.AppendText(c.ToString());Pump();
     Check(error.Text==Wallet.AmountMessage("comma",ar),tag+": a typed comma: "+error.Text);
     amount.Text="١٢٣";Pump();Check(error.Text==Wallet.AmountMessage("digits",ar)&&amount.Text=="١٢٣",tag+": other digits");
+    // Longer than the engine takes (81 characters, 1 PCOL after 80 zeros): the correction, and Review sends nothing.
+    amount.Text=new string('0',80)+"1";Pump();n=sent.Count;Click(review);
+    Check(error.Text==Wallet.AmountMessage("length",ar)&&sent.Count==n&&send.IsVisible,tag+": 81 characters: "+error.Text);
     amount.Text="";to.Text=R2;Pump();Check(error.Visibility==Visibility.Collapsed,tag+": a correction for an empty box");
     // MAX: the canonical amount, the answer's exact wei.
     n=sent.Count;Click(max);Check(sent.Count==n+1&&Last=="{\"method\":\"max_send\",\"to\":\""+R2+"\"}",tag+": MAX command "+Last);
@@ -184,11 +226,25 @@ internal static class WalletUxTests {
     Culture(change[0]);
     var send=w.SendWindow();send.Show();Pump();
     var to=Tagged<TextBox>(send,"send-to");var amount=Tagged<TextBox>(send,"send-amount");var max=Tagged<Button>(send,"send-max");var review=Tagged<Button>(send,"send-review");
+    var rule=Tagged<TextBlock>(send,"send-rule");bool now=change[1]=="ar";var dir=now?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
     to.Text=R2;Pump();Click(max);Culture(change[1]);Response(MaxReply(R2,"0.000000000000000001"));
     Check(amount.Text=="0.000000000000000001",change[0]+" to "+change[1]+": MAX filled "+amount.Text);
+    Check(rule.Text==Wallet.InputRule(now)&&rule.FlowDirection==dir,change[0]+" to "+change[1]+": the input rule after the fill: "+rule.Text+" "+rule.FlowDirection);
     int n=sent.Count;Click(review);
     Check(sent.Count==n+1&&Last=="{\"method\":\"quote_send\",\"to\":\""+R2+"\",\"amount\":\"0.000000000000000001\"}"&&WeiOf("0.000000000000000001")=="1",change[0]+" to "+change[1]+": Review "+Last);
     Set("pending",false);
+   }
+   // The language changes while Send is open (the presence prompt has its own language button), then a comma is typed:
+   // the correction, the input rule and the direction of both are in the new language, never mixed with the old one.
+   foreach(var change in new[]{new[]{"en","ar"},new[]{"ar","en"}}){
+    Culture(change[0]);bool now=change[1]=="ar";var dir=now?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
+    var send=w.SendWindow();send.Show();Pump();
+    var amount=Tagged<TextBox>(send,"send-amount");var error=Tagged<TextBlock>(send,"send-error");var rule=Tagged<TextBlock>(send,"send-rule");
+    Check(rule.Text==Wallet.InputRule(!now),change[0]+": the input rule when opened");
+    Culture(change[1]);amount.Text="";foreach(char c in "1,5")amount.AppendText(c.ToString());Pump();
+    Check(error.Text==Wallet.AmountMessage("comma",now)&&error.Visibility==Visibility.Visible&&error.FlowDirection==dir,change[0]+" to "+change[1]+": the correction "+error.Text+" "+error.FlowDirection);
+    Check(rule.Text==Wallet.InputRule(now)&&rule.FlowDirection==dir,change[0]+" to "+change[1]+": the input rule "+rule.Text+" "+rule.FlowDirection);
+    send.Close();Pump();
    }
   }finally{System.Threading.Thread.CurrentThread.CurrentCulture=culture;System.Threading.Thread.CurrentThread.CurrentUICulture=ui;PresenceText.Lang=lang;}
  }

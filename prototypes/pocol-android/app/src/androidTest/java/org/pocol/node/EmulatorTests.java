@@ -817,6 +817,10 @@ public final class EmulatorTests extends Instrumentation {
                     check(text(error).equals(WalletText.amountMessage("digits", ar)) && text(amount).equals("١٢٣"), tag + ": other digits: " + text(error));
                     onMain(() -> { amount.setText("0.0000000000000000001"); return null; }); waitForIdleSync();
                     check(text(error).equals(WalletText.amountMessage("decimals", ar)), tag + ": 19 decimals");
+                    // Longer than the engine takes (81 characters, 1 PCOL after 80 zeros): the correction, Review sends nothing.
+                    int cl = fake.count();
+                    onMain(() -> { amount.setText("0".repeat(80) + "1"); d.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                    check(text(error).equals(WalletText.amountMessage("length", ar)) && fake.count() == cl && onMain(d::isShowing), tag + ": 81 characters: " + text(error));
                 }
                 onMain(() -> { amount.setText(""); to.setText(R2); return null; }); waitForIdleSync();
                 check(onMain(error::getVisibility) == View.GONE, tag + ": a correction for an empty field");
@@ -857,12 +861,14 @@ public final class EmulatorTests extends Instrumentation {
             // Review sends it unchanged (English to Arabic, then Arabic to German).
             for (String[] change : new String[][]{{"en", "ar"}, {"ar", "de"}}) {
                 language(change[0]);
-                Object[] v = openSend(a); AlertDialog d = (AlertDialog) v[0]; EditText to = (EditText) v[1], amount = (EditText) v[2]; Button max = (Button) v[3];
+                Object[] v = openSend(a); AlertDialog d = (AlertDialog) v[0]; EditText to = (EditText) v[1], amount = (EditText) v[2]; Button max = (Button) v[3]; TextView rule = (TextView) v[6];
                 onMain(() -> { to.setText(R2); return null; });
                 long id = pressMax(fake, max, R2);
                 language(change[1]);
                 deliver(a, uxStatus("wallet", run, me, id, none(), answer(id, "max_send", maxReply(R2, "0.000000000000000001"))));
                 check(text(amount).equals("0.000000000000000001"), change[0] + " to " + change[1] + ": MAX filled " + text(amount));
+                boolean now = change[1].equals("ar"); int dir = now ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR;
+                check(text(rule).equals(WalletText.inputRule(now)) && onMain(rule::getLayoutDirection) == dir, change[0] + " to " + change[1] + ": the input rule after the fill: " + text(rule));
                 int c1 = fake.count();
                 onMain(() -> { d.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
                 Map<String, Object> qc = Json.object(fake.last()[0]);
@@ -873,6 +879,18 @@ public final class EmulatorTests extends Instrumentation {
                 View format = tagged(rv.getWindow().getDecorView(), "review-format");
                 check(format != null && text(format).equals(WalletText.formatNote(change[1].equals("ar"))), "the review's explanation is not in the new UI language");
                 onMain(() -> { rv.dismiss(); return null; }); waitForIdleSync();
+            }
+            // The language changes while Send is open (the presence prompt has its own language button), then a comma is
+            // typed: the correction, the input rule and the direction of both are in the new language, never mixed.
+            for (String[] change : new String[][]{{"en", "ar"}, {"ar", "en"}}) {
+                language(change[0]); boolean now = change[1].equals("ar"); int dir = now ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR;
+                Object[] v = openSend(a); AlertDialog d = (AlertDialog) v[0]; EditText amount = (EditText) v[2]; TextView error = (TextView) v[5], rule = (TextView) v[6];
+                check(text(rule).equals(WalletText.inputRule(!now)), change[0] + ": the input rule when opened");
+                language(change[1]);
+                onMain(() -> { amount.setText(""); for (char c : "1,5".toCharArray()) amount.getText().append(c); return null; }); waitForIdleSync();
+                check(text(error).equals(WalletText.amountMessage("comma", now)) && onMain(error::getVisibility) == View.VISIBLE && onMain(error::getLayoutDirection) == dir, change[0] + " to " + change[1] + ": the correction " + text(error));
+                check(text(rule).equals(WalletText.inputRule(now)) && onMain(rule::getLayoutDirection) == dir, change[0] + " to " + change[1] + ": the input rule " + text(rule));
+                onMain(() -> { d.dismiss(); return null; }); waitForIdleSync();
             }
         } finally { PresenceText.lang = lang0; java.util.Locale.setDefault(locale0); }
     }
