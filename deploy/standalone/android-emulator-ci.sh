@@ -6,7 +6,8 @@
 #   android-emulator-ci.sh start API   create the AVD, start the emulator, wait (bounded) for adb, boot and the
 #                                      package manager; fails at once, with the emulator's output, if it exits
 #   android-emulator-ci.sh run         the instrumentation (two runs) and the engine's presence_client tests, each
-#                                      bounded; evidence saved first, then the same assertions as before
+#                                      bounded; evidence saved first, then the same assertions as before (before them,
+#                                      evidence only: the base build's "before-" and, on this PR, the "previous-" shots)
 #   android-emulator-ci.sh collect     (if: always()) adb state, device properties, logcat, screenshots, the test
 #                                      outputs and the emulator log; stops the emulator; never fails the job
 #
@@ -152,6 +153,7 @@ run() {
     a reverse "tcp:$port" "tcp:$port" || fail "adb reverse $port failed"
   done
   [ ! -f "$RUNNER_TEMP/baseline-app-debug.apk" ] || baseline
+  [ ! -f "$RUNNER_TEMP/previous-app-debug.apk" ] || previous
   timeout "$INSTALL_SECONDS" adb install -r prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk || fail "installing the app failed or timed out"
   timeout "$INSTALL_SECONDS" adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk || fail "installing the instrumentation failed or timed out"
 
@@ -221,6 +223,23 @@ baseline() {
   a shell rm -rf /sdcard/Android/data/org.pocol.wallet/files/screens > /dev/null 2>&1 || true
   a shell settings put system font_scale 1.0 > /dev/null 2>&1 || true
   grep -q '^BASELINE ok' "$log" || echo "::warning::the before screenshots were not all taken (status $st); see baseline.txt"
+}
+
+# Owner decision 5.1 evidence (not a test): this pull request's build from before the decision, its MAX field and Review
+# screenshotted by the same instrumentation in its previous mode, into evidence/previous; then removed by the install of
+# this commit's app. Never fails the job; the same small bounds as the baseline.
+previous() {
+  local log=$EVIDENCE/previous.txt st=0
+  mkdir -p "$EVIDENCE/previous"
+  note "previous screenshots of the MAX field and Review before owner decision 5.1 (evidence only, at most about 11 minutes)"
+  { timeout 180 adb install -r "$RUNNER_TEMP/previous-app-debug.apk" \
+    && timeout 180 adb install -r prototypes/pocol-android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+    && timeout 300 adb shell am instrument -w -e previous 1 org.pocol.wallet.test/org.pocol.node.EmulatorTests; } > "$log" 2>&1 || st=$?
+  timeout 60 adb pull /sdcard/Android/data/org.pocol.wallet/files/screens "$EVIDENCE/previous/" > /dev/null 2>&1 || true
+  a shell am force-stop org.pocol.wallet > /dev/null 2>&1 || true
+  a shell rm -rf /sdcard/Android/data/org.pocol.wallet/files/screens > /dev/null 2>&1 || true
+  a shell settings put system font_scale 1.0 > /dev/null 2>&1 || true
+  grep -q '^PREVIOUS ok' "$log" || echo "::warning::the previous screenshots were not all taken (status $st); see previous.txt"
 }
 
 collect() {

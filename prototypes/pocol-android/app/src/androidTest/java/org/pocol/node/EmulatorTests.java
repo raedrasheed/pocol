@@ -81,6 +81,12 @@ public final class EmulatorTests extends Instrumentation {
             try { walletBaseline(); line("BASELINE ok screenshots of the app before Wallet UX"); } catch (Throwable t) { line("BASELINE failed: " + t); }
             Bundle r = new Bundle(); r.putString(Instrumentation.REPORT_KEY_STREAMRESULT, "\n"); finish(Activity.RESULT_OK, r); return;
         }
+        if (args.getString("previous") != null) {
+            // Owner decision 5.1 evidence only: the job installs this pull request's build from before the decision
+            // (the grouped MAX fill and the comma-decimal locale rule) and takes the MAX field and Review "previous".
+            try { walletPrevious(); line("PREVIOUS ok screenshots of the MAX field and Review before owner decision 5.1"); } catch (Throwable t) { line("PREVIOUS failed: " + t); }
+            Bundle r = new Bundle(); r.putString(Instrumentation.REPORT_KEY_STREAMRESULT, "\n"); finish(Activity.RESULT_OK, r); return;
+        }
         if (args.getString("screens") != null) {
             // A second run at another window size (the job sets it with `wm size`): the screens only.
             test("presence screens in English and Arabic (" + args.getString("screens") + ")", this::screens);
@@ -604,7 +610,14 @@ public final class EmulatorTests extends Instrumentation {
         return st;
     }
     private void deliver(MainActivity a, Map<String, Object> st) { String raw = Json.write(st); onMain(() -> { a.update(raw, "none", "idle"); return null; }); waitForIdleSync(); }
-    private static Map<String, Object> maxReply(String to, String amount) { return m("type", "max_send", "to", to, "amount", amount, "amountWei", "0", "maximumFee", "0.0000577775625", "balance", "1234567.123456789012345678", "basisHeight", 120L); }
+    private static Map<String, Object> maxReply(String to, String amount) { return m("type", "max_send", "to", to, "amount", amount, "amountWei", weiOf(amount), "maximumFee", "0.0000577775625", "balance", "1234567.123456789012345678", "basisHeight", 120L); }
+    /** The exact wei of a canonical PCOL amount, computed here apart from the app's own helpers (exact decimal, no float). */
+    static String weiOf(String coins) { return new java.math.BigDecimal(coins).movePointRight(18).toBigIntegerExact().toString(); }
+    /** A transfer quote for `amount` (exact sums of the canonical amounts). */
+    private static Map<String, Object> quoteReply(String to, String amount) {
+        String fee = "0.0000577775625", total = new java.math.BigDecimal(amount).add(new java.math.BigDecimal(fee)).stripTrailingZeros().toPlainString();
+        return m("type", "quote", "quoteId", "0xq1", "kind", "transfer", "to", to, "from", ME, "amount", amount, "maximumFee", fee, "maximumTotal", total, "chainId", 777938L, "expiresInSeconds", 60L);
+    }
     private static List<Object> answer(long id, String method, Map<String, Object> response) { return new ArrayList<Object>(Arrays.asList(m("id", id, "method", method, "response", response))); }
     private static List<Object> none() { return new ArrayList<>(); }
     private String text(View v) { return onMain(() -> ((TextView) v).getText().toString()); }
@@ -650,10 +663,13 @@ public final class EmulatorTests extends Instrumentation {
             check(at[0][0] >= at[1][0] + amW && Math.abs((at[0][1] + maxH / 2) - (at[1][1] + amH / 2)) <= a.dp(4) && maxH >= a.dp(48) && maxW >= a.dp(48), "MAX is not directly beside the amount: " + Arrays.toString(at[0]) + " " + Arrays.toString(at[1]));
             onMain(() -> { to.setText("0x123"); return null; }); check(!onMain(max::isEnabled), "MAX enabled for a partial address");
             onMain(() -> { to.setText(R1); return null; }); check(onMain(max::isEnabled), "MAX disabled for a full address");
-            // The engine's MAX fills the field, grouped, with the reserved fee explained.
+            // The engine's MAX fills the field with its canonical amount, the answer's exact wei, with the reserved fee
+            // explained. Owner decision 5.1 (2027-01) changed this check: digits and '.' only, no grouping, in every
+            // language (the earlier test expected the grouped "1,234,566.123456789012345678" in the field).
             long id = pressMax(fake, max, R1);
             deliver(a, uxStatus("wallet", "ux", ME, id, none(), answer(id, "max_send", maxReply(R1, "1234566.123456789012345678"))));
-            check(text(amount).equals("1,234,566.123456789012345678"), "MAX did not fill the amount: " + text(amount));
+            check(text(amount).equals("1234566.123456789012345678"), "MAX did not fill the canonical amount: " + text(amount));
+            check(weiOf(text(amount)).equals("1234566123456789012345678"), "the field is not the answer's wei: " + text(amount));
             check(text(note).equals(WalletText.maxFilled("0.0000577775625")), "the reserved fee: " + text(note));
             screenshot("send-max", root, dr);
             // Editable after MAX.
@@ -672,6 +688,10 @@ public final class EmulatorTests extends Instrumentation {
             check(text(amount).equals("7"), "the newest MAX answer: " + text(amount));
             deliver(a, uxStatus("wallet", "ux", ME, newer, none(), answer(older, "max_send", maxReply(R2, "8"))));
             check(text(amount).equals("7"), "an older MAX answer replaced a newer one");
+            // An answer whose amount and amountWei disagree fills nothing and says so.
+            id = pressMax(fake, max, R2); Map<String, Object> odd = maxReply(R2, "9"); odd.put("amountWei", "9");
+            deliver(a, uxStatus("wallet", "ux", ME, id, none(), answer(id, "max_send", odd)));
+            check(text(amount).equals("7") && text(note).equals(WalletText.maxInconsistent(PresenceText.arabic())), "an inconsistent MAX answer: " + text(amount) + " / " + text(note));
             // Insufficient funds: the engine's reason in the dialog, the amount untouched.
             id = pressMax(fake, max, R2);
             deliver(a, uxStatus("wallet", "ux", ME, id, none(), answer(id, "max_send", m("type", "error", "message", "Not enough PCOL to send: the maximum network fee (0.0000577775625 PCOL) uses all of the spendable balance (0.00005 PCOL)"))));
@@ -696,12 +716,18 @@ public final class EmulatorTests extends Instrumentation {
             onMain(() -> { to2.setText(R2); return null; });
             deliver(a, uxStatus("wallet", "ux2", ME, closed, none(), answer(closed, "max_send", maxReply(R2, "9"))));
             check(text(amount2).isEmpty(), "a closed dialog's MAX answer filled the new one: " + text(amount2));
-            // UX-01 input: an ambiguous grouping is refused in the dialog, nothing sent.
+            // Input (owner decision 5.1, 2027-01): a comma is refused with the correction, never converted; before the
+            // decision a strictly grouped "1,000.5" was read as 1000.5 (the earlier test sent it), now it is refused too.
+            TextView error2 = (TextView) tagged(dr2, "send-error"); check(error2 != null, "no correction view");
             int c0 = fake.count();
-            onMain(() -> { amount2.setText("1,00"); d2.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
-            check(fake.count() == c0 && onMain(d2::isShowing) && text(note2).equals(WalletText.AMOUNT_FORMAT), "an ambiguous amount was not refused");
-            // A correctly grouped amount goes canonical to Review; the review shows it grouped and waits for the explicit confirmation.
-            onMain(() -> { amount2.setText("1,000.5"); d2.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+            for (String comma : new String[]{"1,00", "1,000.5"}) {
+                onMain(() -> { amount2.setText(comma); d2.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                check(fake.count() == c0 && onMain(d2::isShowing) && text(amount2).equals(comma) && text(error2).equals(WalletText.amountMessage("comma", PresenceText.arabic())) && onMain(error2::getVisibility) == View.VISIBLE, "a comma amount was not refused: " + comma);
+            }
+            // The digits go to Review as they are; the review shows them grouped and waits for the explicit confirmation.
+            onMain(() -> { amount2.setText("1000.5"); return null; }); waitForIdleSync();
+            check(onMain(error2::getVisibility) == View.GONE, "a correction stayed for a valid amount");
+            onMain(() -> { d2.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
             check(fake.count() == c0 + 1, "Review sent " + (fake.count() - c0));
             String[] q = fake.last(); Map<String, Object> qc = Json.object(q[0]);
             check(qc != null && "quote_send".equals(qc.get("method")) && R2.equals(qc.get("to")) && "1000.5".equals(qc.get("amount")) && q[1].equals("general"), "Review command: " + q[0]);
@@ -717,30 +743,136 @@ public final class EmulatorTests extends Instrumentation {
             for (String[] c : fake.commands) check(!c[0].contains("\"confirm\""), "confirmed without the user");
             screenshot("review-transfer", root, rr);
             onMain(() -> { rv.dismiss(); return null; }); waitForIdleSync();
-            // Wallet UX-02 review (2027-01): a comma-decimal locale's Review takes no comma, so MAX fills the canonical digits
-            // there and Review sends them unchanged (the fill was grouped, and the same dialog then refused it).
-            java.util.Locale locale = java.util.Locale.getDefault();
-            try {
-                java.util.Locale.setDefault(java.util.Locale.GERMANY);
-                onMain(() -> { send.performClick(); return null; }); waitForIdleSync();
-                AlertDialog d3 = onMain(() -> getField(a, "sendDialog")); check(d3 != null && d3 != d2 && onMain(d3::isShowing), "the Send dialog did not open (de-DE)");
-                View dr3 = d3.getWindow().getDecorView(); EditText to3 = (EditText) tagged(dr3, "send-to"), amount3 = (EditText) tagged(dr3, "send-amount"); Button max3 = (Button) tagged(dr3, "send-max");
-                onMain(() -> { to3.setText(R2); return null; });
-                long id3 = pressMax(fake, max3, R2);
-                deliver(a, uxStatus("wallet", "ux2", ME, id3, none(), answer(id3, "max_send", maxReply(R2, "1234566.123456789012345678"))));
-                check(text(amount3).equals("1234566.123456789012345678"), "MAX in a comma-decimal locale: " + text(amount3));
-                int c3 = fake.count();
-                onMain(() -> { d3.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
-                String[] q3 = fake.last(); Map<String, Object> qc3 = Json.object(q3[0]);
-                check(fake.count() == c3 + 1 && qc3 != null && "quote_send".equals(qc3.get("method")) && R2.equals(qc3.get("to"))
-                        && "1234566.123456789012345678".equals(qc3.get("amount")) && !onMain(d3::isShowing), "Review after MAX in a comma-decimal locale: " + q3[0]);
-            } finally { java.util.Locale.setDefault(locale); }
+            // Owner decision 5.1 (2027-01): the same amounts in English, Arabic, German and French, right to left, and a
+            // language change before the answer (this replaces the comma-decimal locale check of the 2027-01 review).
+            numberFormat(a, fake, "ux2", ME, new String[]{"en", "ar", "de", "fr"}, "", true);
             // UX-03 in the miner role (four tabs).
             deliver(a, uxStatus("miner", "ux2", ME, qid, none(), none()));
             navChecks(a, "miner");
         } finally { onMain(() -> { a.finish(); return null; }); waitForIdleSync(); }
         // Larger system font sizes: the navigation still fits, centred, unclipped.
-        atFontScales(intent, (f, scale) -> { deliver(f, uxStatus("miner", "ux2", ME, 0, none(), none())); navChecks(f, "miner-font" + scale.replace(".", "")); });
+        atFontScales(intent, (f, scale) -> {
+            deliver(f, uxStatus("miner", "ux2", ME, 0, none(), none())); navChecks(f, "miner-font" + scale.replace(".", ""));
+            // The MAX field and Review in Arabic and German at this font scale.
+            FakeService fs = new FakeService(); fs.run = "ux2"; onMain(() -> { setField(f, "service", fs.messenger); f.showTab("Wallet"); return null; });
+            deliver(f, uxStatus("wallet", "ux2", ME, 0, none(), none()));
+            numberFormat(f, fs, "ux2", ME, new String[]{"ar", "de"}, "-font" + scale.replace(".", ""), false);
+        });
+    }
+    /** The UI language (the apps have English and Arabic) and the device locale of `tag`: de and fr keep English texts. */
+    private static void language(String tag) {
+        PresenceText.lang = tag.equals("ar") ? "ar" : "en";
+        java.util.Locale.setDefault(tag.equals("ar") ? new java.util.Locale("ar") : tag.equals("de") ? java.util.Locale.GERMANY : tag.equals("fr") ? java.util.Locale.FRANCE : java.util.Locale.US);
+    }
+    /** Opens the Send dialog from the Wallet tab: {dialog, to, amount, max, note, error, rule}. */
+    private Object[] openSend(MainActivity a) throws Exception {
+        View root = a.getWindow().getDecorView();
+        onMain(() -> { a.showTab("Wallet"); return null; }); waitForIdleSync();
+        View send = onMain(() -> find(root, v -> v instanceof Button && ((Button) v).getText().toString().contains("Send PCOL")));
+        check(send != null, "no Send button");
+        AlertDialog before = onMain(() -> getField(a, "sendDialog"));
+        onMain(() -> { send.performClick(); return null; }); waitForIdleSync();
+        AlertDialog d = onMain(() -> getField(a, "sendDialog")); check(d != null && d != before && onMain(d::isShowing), "the Send dialog did not open");
+        View dr = d.getWindow().getDecorView();
+        Object[] v = {d, tagged(dr, "send-to"), tagged(dr, "send-amount"), tagged(dr, "send-max"), tagged(dr, "send-note"), tagged(dr, "send-error"), tagged(dr, "send-rule")};
+        for (Object x : v) check(x != null, "Send dialog views");
+        return v;
+    }
+    /** Owner decision 5.1 (2027-01), one number format in every language: for each language tag (the UI language and the
+     *  device locale together; the wallet reads neither for an amount), MAX fills the engine's canonical amount, the
+     *  answer's exact wei, which Review sends unchanged and the review shows grouped with the explanation of ',' and '.'
+     *  in the UI language (Arabic right to left, the amounts left to right); a comma pasted or typed is refused with the
+     *  correction in the UI language, never converted. `full`: also right to left forced on the dialog, digits other
+     *  than 0-9, and a language change between the MAX press and its answer. Screenshots max-field-<tag><label> and
+     *  review-<tag><label> (and the run's size suffix). */
+    private void numberFormat(MainActivity a, FakeService fake, String run, String me, String[] tags, String label, boolean full) throws Exception {
+        View root = a.getWindow().getDecorView();
+        String lang0 = PresenceText.lang; java.util.Locale locale0 = java.util.Locale.getDefault();
+        String big = "1234566.123456789012345678", bigWei = "1234566123456789012345678";
+        android.content.ClipboardManager clip = ctx().getSystemService(android.content.ClipboardManager.class);
+        try {
+            for (String tag : tags) {
+                language(tag); boolean ar = tag.equals("ar");
+                Object[] v = openSend(a); AlertDialog d = (AlertDialog) v[0]; EditText to = (EditText) v[1], amount = (EditText) v[2]; Button max = (Button) v[3]; TextView note = (TextView) v[4], error = (TextView) v[5], rule = (TextView) v[6];
+                View dr = d.getWindow().getDecorView();
+                check(text(rule).equals(WalletText.inputRule(ar)), tag + ": the input rule: " + text(rule));
+                check(onMain(rule::getLayoutDirection) == (ar ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR) && onMain(amount::getTextDirection) == View.TEXT_DIRECTION_LTR, tag + ": directions");
+                // A pasted grouped amount: refused with the correction, the text left as pasted, nothing sent.
+                int c0 = fake.count();
+                boolean pasted = onMain(() -> { clip.setPrimaryClip(android.content.ClipData.newPlainText("amount", "1,234,566.5")); amount.requestFocus(); amount.setText(""); amount.onTextContextMenuItem(android.R.id.paste); return amount.length() > 0; });
+                // The platform paste needs clipboard access; where the image refuses it, the same edit a paste makes (one
+                // replacement of the field's text), said in the output.
+                if (!pasted) { line("measure emulator: " + tag + ": the clipboard paste was refused here; the pasted text is inserted as one edit instead"); onMain(() -> { amount.getText().replace(0, amount.length(), "1,234,566.5"); return null; }); }
+                waitForIdleSync();
+                check(text(amount).equals("1,234,566.5") && text(error).equals(WalletText.amountMessage("comma", ar)) && onMain(error::getVisibility) == View.VISIBLE, tag + ": a pasted grouped amount: '" + text(amount) + "' / " + text(error));
+                onMain(() -> { d.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                check(fake.count() == c0 && onMain(d::isShowing) && text(amount).equals("1,234,566.5"), tag + ": a grouped amount reached Review");
+                // Typed: the same rule, key by key.
+                onMain(() -> { amount.setText(""); for (char c : "1500,5".toCharArray()) amount.getText().append(c); return null; }); waitForIdleSync();
+                check(text(error).equals(WalletText.amountMessage("comma", ar)), tag + ": a typed comma: " + text(error));
+                if (full) {
+                    onMain(() -> { amount.setText(""); for (char c : "١٢٣".toCharArray()) amount.getText().append(c); return null; }); waitForIdleSync();
+                    check(text(error).equals(WalletText.amountMessage("digits", ar)) && text(amount).equals("١٢٣"), tag + ": other digits: " + text(error));
+                    onMain(() -> { amount.setText("0.0000000000000000001"); return null; }); waitForIdleSync();
+                    check(text(error).equals(WalletText.amountMessage("decimals", ar)), tag + ": 19 decimals");
+                }
+                onMain(() -> { amount.setText(""); to.setText(R2); return null; }); waitForIdleSync();
+                check(onMain(error::getVisibility) == View.GONE, tag + ": a correction for an empty field");
+                // MAX: the canonical amount, the answer's exact wei.
+                long id = pressMax(fake, max, R2);
+                deliver(a, uxStatus("wallet", run, me, id, none(), answer(id, "max_send", maxReply(R2, big))));
+                check(text(amount).equals(big) && weiOf(text(amount)).equals(bigWei) && WalletText.wei(text(amount)).equals(bigWei), tag + ": MAX filled " + text(amount));
+                check(text(note).equals(WalletText.maxFilled("0.0000577775625")) && onMain(error::getVisibility) == View.GONE, tag + ": after MAX: " + text(note));
+                screenshot("max-field-" + tag + label, root, dr);
+                if (full && ar) {
+                    // Right to left forced on the whole dialog: the amount still reads left to right, unchanged.
+                    onMain(() -> { dr.setLayoutDirection(View.LAYOUT_DIRECTION_RTL); return null; }); waitForIdleSync();
+                    check(onMain(() -> amount.getLayout() != null && amount.getLayout().getParagraphDirection(0) == android.text.Layout.DIR_LEFT_TO_RIGHT) && text(amount).equals(big), "RTL: the amount does not read left to right");
+                    screenshot("max-field-ar-rtl" + label, root, dr);
+                    onMain(() -> { dr.setLayoutDirection(View.LAYOUT_DIRECTION_LTR); return null; }); waitForIdleSync();
+                }
+                // Review sends exactly the field; the review shows it grouped, the fee and total too, and the explanation.
+                int c1 = fake.count();
+                onMain(() -> { d.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                String[] q = fake.last(); Map<String, Object> qc = Json.object(q[0]);
+                check(fake.count() == c1 + 1 && qc != null && "quote_send".equals(qc.get("method")) && R2.equals(qc.get("to")) && big.equals(qc.get("amount")) && weiOf((String) qc.get("amount")).equals(bigWei) && !onMain(d::isShowing), tag + ": Review command " + q[0]);
+                long qid = Long.parseLong(q[2]);
+                deliver(a, uxStatus("wallet", run, me, qid, none(), answer(qid, "quote_send", quoteReply(R2, big))));
+                AlertDialog rv = onMain(() -> getField(a, "quoteDialog")); check(rv != null && onMain(rv::isShowing), tag + ": no review");
+                View rr = rv.getWindow().getDecorView();
+                for (String shown : new String[]{"1,234,566.123456789012345678 PCOL", "0.0000577775625 PCOL", "1,234,566.123514566574845678 PCOL"}) {
+                    View sv = onMain(() -> find(rr, x -> x instanceof TextView && shown.equals(((TextView) x).getText().toString())));
+                    check(sv != null && onMain(sv::getTextDirection) == View.TEXT_DIRECTION_LTR, tag + ": the review does not show " + shown + " left to right");
+                }
+                View format = tagged(rr, "review-format");
+                check(format != null && text(format).equals(WalletText.formatNote(ar)) && onMain(format::getLayoutDirection) == (ar ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR), tag + ": the review's explanation");
+                for (String[] c : fake.commands) check(!c[0].contains("\"confirm\""), tag + ": confirmed without the user");
+                screenshot("review-" + tag + label, root, rr);
+                onMain(() -> { rv.dismiss(); return null; }); waitForIdleSync();
+            }
+            if (!full) return;
+            // The language changes between the MAX press and its answer: the field still gets the canonical amount and
+            // Review sends it unchanged (English to Arabic, then Arabic to German).
+            for (String[] change : new String[][]{{"en", "ar"}, {"ar", "de"}}) {
+                language(change[0]);
+                Object[] v = openSend(a); AlertDialog d = (AlertDialog) v[0]; EditText to = (EditText) v[1], amount = (EditText) v[2]; Button max = (Button) v[3];
+                onMain(() -> { to.setText(R2); return null; });
+                long id = pressMax(fake, max, R2);
+                language(change[1]);
+                deliver(a, uxStatus("wallet", run, me, id, none(), answer(id, "max_send", maxReply(R2, "0.000000000000000001"))));
+                check(text(amount).equals("0.000000000000000001"), change[0] + " to " + change[1] + ": MAX filled " + text(amount));
+                int c1 = fake.count();
+                onMain(() -> { d.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                Map<String, Object> qc = Json.object(fake.last()[0]);
+                check(fake.count() == c1 + 1 && qc != null && "0.000000000000000001".equals(qc.get("amount")) && weiOf((String) qc.get("amount")).equals("1"), change[0] + " to " + change[1] + ": Review " + fake.last()[0]);
+                long qid = Long.parseLong(fake.last()[2]);
+                deliver(a, uxStatus("wallet", run, me, qid, none(), answer(qid, "quote_send", quoteReply(R2, "0.000000000000000001"))));
+                AlertDialog rv = onMain(() -> getField(a, "quoteDialog")); check(rv != null && onMain(rv::isShowing), "no review after a language change");
+                View format = tagged(rv.getWindow().getDecorView(), "review-format");
+                check(format != null && text(format).equals(WalletText.formatNote(change[1].equals("ar"))), "the review's explanation is not in the new UI language");
+                onMain(() -> { rv.dismiss(); return null; }); waitForIdleSync();
+            }
+        } finally { PresenceText.lang = lang0; java.util.Locale.setDefault(locale0); }
     }
     interface AtScale { void run(MainActivity a, String scale) throws Exception; }
     /** Runs `body` on a fresh activity at system font scales 1.3 and 2.0 (the setting reaches new activities shortly
@@ -787,12 +919,59 @@ public final class EmulatorTests extends Instrumentation {
             waitForIdleSync();
             screenshot("before-send-open", root);
             sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK); waitForIdleSync();
+            // The amount typed in the base app's Send dialog in Arabic and German (it has no MAX): owner decision 5.1's before.
+            String lang0 = PresenceText.lang; java.util.Locale locale0 = java.util.Locale.getDefault();
+            try {
+                for (String tag : new String[]{"ar", "de"}) {
+                    language(tag);
+                    onMain(() -> { send.performClick(); return null; }); waitForIdleSync();
+                    try { onMain(() -> { for (View w : rootViews()) { List<EditText> fields = new ArrayList<>(); collect(w, fields); if (fields.size() >= 2) { fields.get(0).setText(R1); fields.get(1).setText("1234566.5"); return null; } } return null; }); } catch (RuntimeException ignored) {}
+                    waitForIdleSync(); screenshot("before-send-amount-" + tag, root);
+                    sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK); waitForIdleSync();
+                }
+            } finally { PresenceText.lang = lang0; java.util.Locale.setDefault(locale0); }
             deliver(a, uxStatus("miner", "ux", ME, 0, none(), none()));
             screenshot("before-nav-miner", root);
             deliver(a, uxStatus("wallet", "ux", ME, 0, none(), none()));
             screenshot("before-nav-wallet", root);
         } finally { onMain(() -> { a.finish(); return null; }); waitForIdleSync(); }
         atFontScales(intent, (f, scale) -> { deliver(f, uxStatus("miner", "ux", ME, 0, none(), none())); screenshot("before-nav-miner-font" + scale.replace(".", ""), f.getWindow().getDecorView()); });
+    }
+    private static void collect(View v, List<EditText> out) { if (v instanceof EditText) out.add((EditText) v); if (v instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) collect(((ViewGroup) v).getChildAt(i), out); }
+    /** Owner decision 5.1's before (evidence only): the MAX field and Review of this pull request's build from before the
+     *  decision, in Arabic, German and English, using only what that build has (the service field, showTab, update, the
+     *  Send dialog and its tagged views). Review there may refuse the field (then the dialog with its note is shown). */
+    private void walletPrevious() throws Exception {
+        Intent intent = new Intent(Intent.ACTION_MAIN).setClassName(ctx().getPackageName(), "org.pocol.node.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        MainActivity a = (MainActivity) startActivitySync(intent);
+        FakeService fake = new FakeService();
+        String lang0 = PresenceText.lang; java.util.Locale locale0 = java.util.Locale.getDefault();
+        try {
+            onMain(() -> { setField(a, "service", fake.messenger); a.showTab("Wallet"); return null; });
+            deliver(a, uxStatus("wallet", "ux", ME, 0, none(), none()));
+            View root = a.getWindow().getDecorView();
+            for (String tag : new String[]{"ar", "de", "en"}) {
+                language(tag);
+                View send = onMain(() -> find(root, v -> v instanceof Button && ((Button) v).getText().toString().contains("Send PCOL")));
+                check(send != null, "no Send button");
+                onMain(() -> { send.performClick(); return null; }); waitForIdleSync();
+                AlertDialog d = onMain(() -> getField(a, "sendDialog")); check(d != null && onMain(d::isShowing), "no Send dialog");
+                View dr = d.getWindow().getDecorView();
+                EditText to = (EditText) tagged(dr, "send-to"); Button max = (Button) tagged(dr, "send-max"); check(to != null && max != null, "no MAX in this build");
+                onMain(() -> { to.setText(R2); return null; });
+                long id = pressMax(fake, max, R2);
+                deliver(a, uxStatus("wallet", "ux", ME, id, none(), answer(id, "max_send", maxReply(R2, "1234566.123456789012345678"))));
+                screenshot("previous-max-field-" + tag, root, dr);
+                int c = fake.count();
+                onMain(() -> { d.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); return null; }); waitForIdleSync();
+                if (fake.count() == c) { screenshot("previous-review-refused-" + tag, root, dr); onMain(() -> { d.dismiss(); return null; }); waitForIdleSync(); continue; }
+                long qid = Long.parseLong(fake.last()[2]);
+                deliver(a, uxStatus("wallet", "ux", ME, qid, none(), answer(qid, "quote_send", quoteReply(R2, "1234566.123456789012345678"))));
+                AlertDialog rv = onMain(() -> getField(a, "quoteDialog")); check(rv != null && onMain(rv::isShowing), "no review");
+                screenshot("previous-review-" + tag, root, rv.getWindow().getDecorView());
+                onMain(() -> { rv.dismiss(); return null; }); waitForIdleSync();
+            }
+        } finally { PresenceText.lang = lang0; java.util.Locale.setDefault(locale0); onMain(() -> { a.finish(); return null; }); waitForIdleSync(); }
     }
     /** Every window's root view in this process (the dialogs the base app opens without a field to reach them). */
     @SuppressWarnings("unchecked") private static List<View> rootViews() throws Exception {
