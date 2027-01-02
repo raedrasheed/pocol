@@ -1795,9 +1795,11 @@ impl Node{
     }
     /// Tests only (Wallet UX-02): `raw` queued for revalidation as a new head leaves it, without settling the backlog,
     /// so a test can see the wallet while revalidation is still to do. Held within POOL_MAX_BYTES, as relay_tx is:
-    /// anything that would pass the cap is not queued.
-    #[doc(hidden)]
-    pub fn requeue_unsettled(&mut self,raw:Vec<u8>){
+    /// anything that would pass the cap is not queued. Owner decision 5.2 (2027-01): compiled only for this library's
+    /// own unit tests (`wallet_revalidation_tests`), so no consumer of the library (integration tests, the binaries,
+    /// the mobile library) can call it; the integration tests reach the same state through a new head.
+    #[cfg(test)]
+    fn requeue_unsettled(&mut self,raw:Vec<u8>){
         if self.pool.bytes+self.pool.backlog_bytes+self.pool.parked_bytes+raw.len()>POOL_MAX_BYTES{return}
         self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Tx(raw,Relay::No));
     }
