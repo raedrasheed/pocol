@@ -338,11 +338,21 @@ def self_test():
         'Rust paths kept verbatim in error messages': [
             ('error: pocold::wallet::register failed: core::result::Result<(), std::io::Error>',) * 2,
             ('bounded by latency::BOUND_BYTES and latency:: at the end, pocol_lp4_execution::txsign::Key::devnet).',) * 2,
-            ('(state_store::CACHE_ENTRY, Node::resident_bytes) receipts::encode chain::checkedOwners Limits::disk Node::open',) * 2,
+            ('(Node::resident_bytes) receipts::encode chain::checkedOwners Limits::disk Node::open',) * 2,
             ('whole paths: crate::abc::def::run Self::cafe::Face::new <T as ::core::fmt::Debug>',) * 2,
-            ('generics and groups: Vec::<u8> HashMap::<Key, u8>::new std::{io, fmt} see Node::, or Vec::new',) * 2,
-            # identifiers that run on past their hex letters through '_' or a digit (review 2027-01-01)
-            ('Node::fee_ranks tests::a_store super::F_OFF secp256k1::ec_recover bls12_381::map_fp',) * 2,
+            ('generics and groups: Vec::<u8> HashMap::<Key, u8>::new std::{io, fmt} or Vec::new',) * 2,
+            # proven by Rust-only syntax or a '::' chain through identifier text (owner decision 2027-01-02)
+            ('use crate::glob::*; Self::Node:: x ::beefy::run Sha256::digest u8::MAX latency::',) * 2,
+        ],
+        # Owner decision 2027-01-02: a fragment that cannot be told apart from part of an address is redacted; a path
+        # is kept only when an ASCII letter touches the candidate on both sides or Rust syntax proves it. These paths
+        # are redacted on purpose (an identifier runs on through '_' or a digit on one side only, or a trailing '::'
+        # with nothing after it); before 2027-01-02 they were kept.
+        'intended over-redaction: a path the context does not prove': [
+            ('(state_store::CACHE_ENTRY, Node::) Node::fee_ranks tests::a_store super::F_OFF',
+             f'(state_stor{R}_ENTRY, No{R}) No{R}_ranks tests{R}_store super{R}_OFF'),
+            ('secp256k1::ec_recover bls12_381::map_fp link_fe80::scope crate::a::*',
+             f'secp256k{R}_recover bls12_{R}map_fp link_{R}scope crat{R}::*'),
         ],
         'a Rust path and an address on one line: the address redacted, the path kept': [
             ('pocold::wallet::register dialing 2001:db8::8a2e:370:7334 failed: std::io::Error',
@@ -371,9 +381,9 @@ def self_test():
         'an ambiguous token that is an address on its own is redacted': [
             # review 2027-01-01: a name whose left or right identifier holds no letter beyond a-f is redacted, privacy
             # first (before the review the branch kept these, and so an address glued to '_' leaked);
-            # `link_fe80::scope` stays a path: 'link' and 'scope' hold letters no address group can
+            # `link_fe80::scope` is redacted too since 2027-01-02 (a '_' on its left, not a letter)
             ('hex-letter names: Abc::define dead::beef_t my_dead::beef cafe::Facet x_cafe::Face link_fe80::scope fe80::Thing',
-             f'hex-letter names: {R}ine {R}_t my_{R} {R}t x_{R} link_fe80::scope {R}Thing'),
+             f'hex-letter names: {R}ine {R}_t my_{R} {R}t x_{R} link_{R}scope {R}Thing'),
             ('abc::def dead::beef cafe::Face (fe80::) =abc::def; abc::def.x dead::beef:y', f'{R} {R} {R} ({R}) ={R}; {R}.x {R}:y'),
         ],
     }
@@ -398,6 +408,60 @@ def self_test():
             ('addr:::abcd addr:::ffff:a00:1 ae:12345:fe80::1 loop:::1', f'addr:{R} addr:{R} ae:12345:{R} loop:::1'),
         ],
     })
+    # Owner decision 2027-01-02: what the 2027-01-01 rule still kept (its documented residual) is redacted.
+    lines.update({
+        'a one-group address glued to identifier text on one side is redacted': [
+            ('peerfd00:: up', f'peer{R} up'),
+            ('dial to2001::, ok', f'dial to{R}, ok'),
+            ('{"v6":"hostfd00:::30303"}', '{"v6":"host' + R + ':30303"}'),
+            ('via ::beefy and ::cafez', f'via {R}y and {R}z'),
+            ('link_fe80::abcscope', f'link_{R}scope'),
+        ],
+        'a trailing ":N" that could be a group, and a short label that could be a group, are hidden with the address': [
+            ('x ...a:2001:db8:0:1:2:3:4:5 y', f'x ...{R} y'),
+            ('_.a:1:2:3:4:5:6:7:8...', f'_.{R}...'),
+            ('ab:2001:db8:0:1:2:3:4:5 end', f'{R} end'),
+            # a 5-digit ':N' cannot be a group: it stays a port; a 1-digit one could be, so it is hidden
+            ('fe80::1:2:3:4:5:6:9 and 2001:db8:0:0:1:2:3:4:65535', f'{R} and {R}:65535'),
+        ],
+        'an address and a proven Rust path on one line: the address redacted, the path kept': [
+            ('Vec::<u8> dial fd00::beefy, std::{io} peerfd00:: up', f'Vec::<u8> dial {R}y, std::{{io}} peer{R} up'),
+        ],
+    })
+    # The collector's output packaged like the CI artifact (upload-artifact zips the output directory): a synthetic keep
+    # tree with the ambiguous cases above, collected, zipped (deflated, as the artifact is, and stored, so the archive's
+    # own bytes can be scanned), and every packaged byte checked, not only redact()'s return value.
+    import zipfile
+    zkeep = os.path.join(root, 'zkeep', 'run-z')
+    os.makedirs(zkeep)
+    zlog = ('[z 01:02:03] peerfd00:: up\ndial to2001::, ok\n{"v6":"hostfd00:::30303"}\nvia ::beefy and ::cafez\n'
+            'link_fe80::abcscope\nx ...a:2001:db8:0:1:2:3:4:5 y\n_.a:1:2:3:4:5:6:7:8...\n'
+            'Vec::<u8> std::{io} <T as ::core::fmt::Debug> latency:: Key::devnet dial [2001:db8::7]:30303\n')
+    with open(os.path.join(zkeep, 'z.log'), 'w') as f:
+        f.write(zlog)
+    with open(os.path.join(zkeep, 'status-z.json'), 'w') as f:
+        f.write('{"peer": "198.51.100.9:30303", "self": "fd00::beef"}')
+    zout = os.path.join(root, 'zout')
+    collect([zkeep], zout, 100_000, 1_000_000, 50)
+    packaged = []
+    for mode, name in ((zipfile.ZIP_DEFLATED, 'deflated.zip'), (zipfile.ZIP_STORED, 'stored.zip')):
+        zpath = os.path.join(root, name)
+        with zipfile.ZipFile(zpath, 'w', mode) as z:
+            for base, _, names in sorted(os.walk(zout)):
+                for n in sorted(names):
+                    p = os.path.join(base, n)
+                    z.writestr(zipfile.ZipInfo(os.path.relpath(p, zout), (1980, 1, 1, 0, 0, 0)), open(p, 'rb').read(), mode)
+        with zipfile.ZipFile(zpath) as z:
+            members = {i.filename: z.read(i) for i in z.infolist()}
+        packaged.append((members, open(zpath, 'rb').read()))
+    zleak = (b'fd00:', b'2001:', b':beef', b':cafe', b'fe80:', b'db8:', b'a:1:2', b':5 y', b':8.', b'peerfd', b'to2001',
+             b'hostfd', b'beefy', b'cafez', b'abcscope', b'198.51.100.9')
+    zlines = (b'peer[REDACTED-IP] up', b'dial to[REDACTED-IP], ok', b'host[REDACTED-IP]:30303', b'via [REDACTED-IP]y and [REDACTED-IP]z',
+              b'link_[REDACTED-IP]scope', b'x ...[REDACTED-IP] y', b'_.[REDACTED-IP]...',
+              b'Vec::<u8> std::{io} <T as ::core::fmt::Debug> latency:: Key::devnet dial [[REDACTED-IP]]:30303')
+    zipped = all(set(members) == {'INDEX.json', 'run-z/z.log', 'run-z/status-z.json'}
+                 and not any(s in b for s in zleak for b in list(members.values()) + [raw])
+                 and all(s in members['run-z/z.log'] and s in raw for s in zlines) for members, raw in packaged)
     line_checks = {name: all(redact(a, set())[0] == b for a, b in cases) for name, cases in lines.items()}
     line_misses = [(a, redact(a, set())[0]) for cases in lines.values() for a, b in cases if redact(a, set())[0] != b]
     checks = {
@@ -418,6 +482,7 @@ def self_test():
         'a copied log keeps its Rust paths and redacts the address beside them':
             b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: Sha256::digest to [[REDACTED-IP]]:30303\n' in blob,
         'linear on long colon, hex and word runs': linear,
+        'the packaged artifact (zipped, deflated and stored) holds no ambiguous address fragment and keeps the proven paths': zipped,
         **line_checks,
     }
     shutil.rmtree(root, ignore_errors=True)
