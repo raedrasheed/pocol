@@ -136,12 +136,16 @@ final class WalletText {
      *  (1,234,567.5 PCOL, `grouped`); up to 18 decimals, exact (string and BigInteger work only, no floating point).
      *  The field's text is the exact value the engine receives; nothing typed or pasted is converted. */
     static final java.math.BigInteger U256_MAX=java.math.BigInteger.ONE.shiftLeft(256).subtract(java.math.BigInteger.ONE);
+    /** The engine's wallet::amount refuses a longer amount text (wallet.rs), so the field refuses it first, with its own
+     *  correction. An amount without zeros at the start has at most 79 (60 whole digits, the point, 18 decimals). */
+    static final int MAX_AMOUNT_CHARS=80;
     /** The canonical amount the engine receives for what was typed or pasted (only ASCII space, tab, CR and LF around it
      *  dropped), or null when `amountProblem` names a problem. */
     static String typedAmount(String typed){return amountProblem(typed)==null?trimmed(typed):null;}
     /** Why a typed or pasted amount is refused, or null when it is accepted: "empty", "comma" (any comma: "1,500" could
      *  mean 1500 or 1.5, so it is never read as either), "digits" (digits other than 0-9, such as Arabic-Indic ones),
-     *  "decimals" (more than 18), "zero", "large" (more than the largest U256 in wei) or "format" (anything else: other
+     *  "decimals" (more than 18), "zero", "large" (more than the largest U256 in wei), "length" (more than
+     *  MAX_AMOUNT_CHARS characters: only zeros at the start make an amount that long) or "format" (anything else: other
      *  separators, spaces inside, signs, exponents, a bare point). */
     static String amountProblem(String typed){
         String t=typed==null?"":trimmed(typed);
@@ -153,7 +157,8 @@ final class WalletText {
         if((dot<0?t:t.substring(0,dot)).replaceFirst("^0+","").length()>60)return "large";
         java.math.BigInteger w=new java.math.BigInteger(weiDigits(t));
         if(w.signum()==0)return "zero";
-        return w.compareTo(U256_MAX)>0?"large":null;
+        if(w.compareTo(U256_MAX)>0)return "large";
+        return t.length()>MAX_AMOUNT_CHARS?"length":null;
     }
     /** While typing: the same problems, except none yet for an empty field, a zero (0, 0., 0.0: the digits may follow) or
      *  a number still waiting for its decimals (12.); Review reports those. */
@@ -181,6 +186,7 @@ final class WalletText {
             case "decimals":m=new String[]{"Use at most 18 decimal places.","استخدم 18 منزلة عشرية على الأكثر."};break;
             case "zero":m=new String[]{"Enter an amount greater than zero.","أدخل مبلغًا أكبر من الصفر."};break;
             case "large":m=new String[]{"This amount is too large.","هذا المبلغ كبير جدًا."};break;
+            case "length":m=new String[]{"This amount has more than 80 characters. Remove the zeros at the start, for example 0001.5 is 1.5.","يزيد هذا المبلغ على 80 حرفًا. احذف الأصفار في بدايته، فمثلًا 0001.5 هو 1.5."};break;
             default:m=new String[]{"Enter the amount in digits with a point for decimals and no thousands separators, signs or spaces, for example 1234567.5.","أدخل المبلغ بالأرقام مع نقطة للكسور العشرية ودون فواصل للآلاف أو إشارات أو مسافات، مثل 1234567.5."};
         }
         return m[arabic?1:0];

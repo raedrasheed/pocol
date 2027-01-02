@@ -158,13 +158,17 @@ internal sealed partial class Wallet {
  // 18 decimals, exact (string work only, no floating point). The box's text is the exact value the engine receives;
  // nothing typed or pasted is converted.
  internal const string U256MaxWei="115792089237316195423570985008687907853269984665640564039457584007913129639935";
+ // The engine's wallet::amount refuses a longer amount text (wallet.rs), so the box refuses it first, with its own
+ // correction. An amount without zeros at the start has at most 79 (60 whole digits, the point, 18 decimals).
+ internal const int MaxAmountChars=80;
  // The canonical amount the engine receives for what was typed or pasted, or null when AmountProblem names a problem.
  internal static string Typed(string typed){return AmountProblem(typed)==null?Trimmed(typed):null;}
  // Only space, tab, CR and LF around it are dropped, as on Android (Trim() would also drop U+00A0 and other spaces).
  internal static string Trimmed(string s){return s.Trim(' ','\t','\r','\n');}
  // Why a typed or pasted amount is refused, or null: "empty", "comma" (any comma: "1,500" could mean 1500 or 1.5, so it
  // is never read as either), "digits" (digits other than 0-9), "decimals" (more than 18), "zero", "large" (more than the
- // largest U256 in wei) or "format" (other separators, spaces inside, signs, exponents, a bare point).
+ // largest U256 in wei), "length" (more than MaxAmountChars characters: only zeros at the start make an amount that long)
+ // or "format" (other separators, spaces inside, signs, exponents, a bare point).
  internal static string AmountProblem(string typed){
   string t=typed==null?"":Trimmed(typed);
   if(t.Length==0)return "empty";
@@ -174,7 +178,8 @@ internal sealed partial class Wallet {
   int dot=t.IndexOf('.');if(dot>=0&&t.Length-dot-1>18)return "decimals";
   string w=WeiDigits(t).TrimStart('0');
   if(w.Length==0)return "zero";
-  return w.Length>U256MaxWei.Length||(w.Length==U256MaxWei.Length&&string.CompareOrdinal(w,U256MaxWei)>0)?"large":null;
+  if(w.Length>U256MaxWei.Length||(w.Length==U256MaxWei.Length&&string.CompareOrdinal(w,U256MaxWei)>0))return "large";
+  return t.Length>MaxAmountChars?"length":null;
  }
  // While typing: the same problems, except none yet for an empty box, a zero (0, 0., 0.0: digits may follow) or a number
  // still waiting for its decimals (12.); Review reports those.
@@ -199,6 +204,7 @@ internal sealed partial class Wallet {
    case "decimals":m=new[]{"Use at most 18 decimal places.","استخدم 18 منزلة عشرية على الأكثر."};break;
    case "zero":m=new[]{"Enter an amount greater than zero.","أدخل مبلغًا أكبر من الصفر."};break;
    case "large":m=new[]{"This amount is too large.","هذا المبلغ كبير جدًا."};break;
+   case "length":m=new[]{"This amount has more than 80 characters. Remove the zeros at the start, for example 0001.5 is 1.5.","يزيد هذا المبلغ على 80 حرفًا. احذف الأصفار في بدايته، فمثلًا 0001.5 هو 1.5."};break;
    default:m=new[]{"Enter the amount in digits with a point for decimals and no thousands separators, signs or spaces, for example 1234567.5.","أدخل المبلغ بالأرقام مع نقطة للكسور العشرية ودون فواصل للآلاف أو إشارات أو مسافات، مثل 1234567.5."};break;
   }
   return m[arabic?1:0];
