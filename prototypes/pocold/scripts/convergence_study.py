@@ -1,38 +1,66 @@
 #!/usr/bin/env python3
-"""Issue #141 / NPR-04 convergence study: equal or near-equal work, delivery order, clocks, restarts and resumed mining
-on an isolated loopback devnet, with the UNMODIFIED pocold binary (test tooling only; no node, rule or parameter
-change). P0 partition document §5 (NPR-04): "Document tie behavior and test convergence once work differs; no
-oscillation or hidden permanent lock-in." Fork choice under test: consensus.md §9 (W first; equal W: key(child of the
-LCA) = (untimely, unsigned, importSeq, hash), local import order, D133), chain.rs Chain::better / Chain::key.
+"""Issue #141 / NPR-04 convergence study, round 2: equal or near-equal work, delivery order, clocks, restarts, live
+disconnections and resumed mining on an isolated loopback devnet, with the UNMODIFIED pocold binary (test tooling
+only; no node, rule or parameter change). P0 partition document §5 (NPR-04): "Document tie behavior and test
+convergence once work differs; no oscillation or hidden permanent lock-in." Fork choice under test: consensus.md §9
+(W first; equal W: key(child of the LCA) = (untimely, unsigned, importSeq, hash), local import order, D133),
+chain.rs Chain::better / Chain::key.
 
-    POCOLD=<pocold> convergence_study.py OUT_DIR TRIAL[,TRIAL...] [--seeds 1,2] [--depths 1,2,5]
+    POCOLD=<pocold> convergence_study.py OUT_DIR --plan PLAN.json --batch NAME [--only ID[,ID...]]
     convergence_study.py --self-test
 
-TRIAL: ref | tie | diff | order | skew | resume. OUT_DIR receives one JSON record per trial (results.jsonl), a CSV
-summary and, for every trial, its work directory (node data, logs, keys: throwaway, never commit). Ports: RPC 9640+i,
-P2P 31400+i (i = a, b, c, d), so it can run next to e2e_devnet.py (8540+, 30300+). All nodes run with
---no-discovery; partitions come from explicit --peer lists and are checked through each node's peer list.
+The plan fixes every trial (kind, depth, seed, options) and its order, the bounds, the observation rule and the
+outcome classes; this script refuses to run a batch whose trial list, bounds or observation rule differ from the
+ones compiled in below (so a plan edit cannot change what a run measures without a new committed version).
+OUT_DIR receives results.jsonl (one record per trial, each holding its check events), and per trial a work directory
+(node data, logs, keys: throwaway, never commit). Ports: RPC 9640+i, P2P 31400+i, relays 31500+ (i = a, b, c, d),
+so it can run next to e2e_devnet.py (8540+, 30300+). All nodes run with --no-discovery.
 
-Every bound is fixed before the run (BOUNDS) and printed with the outcome; a trial that did not produce the split it
-needs is recorded as such and is never counted as evidence for that case."""
-import csv, json, os, random, shutil, signal, subprocess, sys, tempfile, time
+Measurement rules (round 2, after the round-1 reviews):
+- No RPC error is swallowed: every read is counted per node (attempts, valid and failed samples, error kinds), and
+  every wait reports its attempts and errors. Durations use a monotonic clock.
+- A window (observation, convergence) is judged only with enough samples: per node at least OBS["min_coverage"] of
+  the expected samples and no gap over OBS["max_gap_s"]; otherwise it is "insufficient-coverage", never "stable".
+- Outcomes are classed (OUTCOMES): protocol-relevant (converged, tie-held, oscillation, lighter-kept-confirmed) and
+  unresolved (no-block-produced, not-delivered, eligibility-unproven, insufficient-coverage, tool-error,
+  inconclusive). Unresolved outcomes are neither a protocol success nor a failure.
+- The delivery bound (every node stores what the case needs) is separate from the convergence bound (each node on
+  the heavier tip, counted from that node's own first storage evidence).
+- Eligibility of the heavier tip at a node: the node returns it from eth_getBlockByHash (chain-held, so validated;
+  rpc.rs view_by_hash) with a totalDifficulty above the lighter tip's totalDifficulty at that node.
+- Reorg counters reset when a node restarts, so each node's counters are read before every stop (segments).
+- Restarts and live disconnections are different steps: a live disconnection cuts the TCP relays the nodes peer
+  through while every process keeps running; a restart stops and starts the processes.
+- Every restart, live disconnection, resolution, observation, delivery and resume check is its own check event,
+  with an id `<trial>#<k>`, inside the trial record."""
+import hashlib, json, os, platform, random, shutil, signal, socket, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+ROOT = os.path.dirname(HERE)
 import devnet as dn
 
-RPC0, P2P0 = 9640, 31400
+RPC0, P2P0, RELAY0 = 9640, 31400, 31500
 L = ["a", "b", "c", "d"]; IDX = {l: i for i, l in enumerate(L)}; MINERS = ["a", "b", "c"]
 NET_ARGS = ["--t-blk", "2", "--tau", "20", "--c", "8", "--d-att", "41", "--fb-wait", "3", "--work-bits", "15"]  # as e2e_devnet.py
 FAKETIME_LIB = "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1"
-BOUNDS = {  # seconds, fixed before any run
-    "bootstrap": 180, "sync": 60, "side_depth": 240, "side_agree": 30, "stored_all": 60, "observe": 30,
+BOUNDS = {  # seconds, fixed before any run (round 1's values, plus the round-2 steps)
+    "bootstrap": 180, "sync": 60, "side_depth": 240, "side_agree": 30, "deliver": 60, "observe": 30,
     "converge": 60, "grown": 240, "agree_to_H": 120, "one_work": 60, "extra_block": 90,
+    "post_observe": 30, "cut": 10, "disconnect": 15, "reconnect_live": 90, "after_cycle": 10,
 }
+OBS = {"step_s": 1.0, "resolution_step_s": 0.1, "min_coverage": 0.8, "max_gap_s": 3.0}
+PROTOCOL = {"converged", "tie-held"}                     # consistent with the specified behaviour
+CONCERN = {"oscillation", "lighter-kept-confirmed"}      # would be evidence of a protocol problem
+UNRESOLVED = {"no-block-produced", "overtake-not-heavier", "not-delivered", "eligibility-unproven",
+              "insufficient-coverage", "tool-error", "inconclusive", "no-split"}
+OUTCOMES = sorted(PROTOCOL | CONCERN | UNRESOLVED)
+DELIVERY_ORDERS = ["heavier-first", "lighter-first", "heavier-tip-first", "lighter-tip-first", "interleaved-shuffled",
+                   "lighter-first-heavier-delayed"]
 
-def now(): return time.time()
+def mono(): return time.monotonic()
 
 # ---------------------------------------------------------------------------------------------------------------
-# Pure helpers (exercised by --self-test)
+# Pure helpers and verdicts (exercised by --self-test with synthetic data)
 def classify_split(side_tips):
     """side_tips: {side: {"hash","number","work"}} for two frozen, partitioned sides. Returns the case: "tie" when
     the two tips carry equal total work (and differ), "diff" when they differ in work, "same" when they are one block."""
@@ -56,6 +84,108 @@ def first_disagreement(n_max, triple_at, nodes):
         if ts[0] is None or len(set(ts)) != 1: return k
     return None
 
+def err_kind(e):
+    """A sanitized error kind: the exception class and, for a JSON-RPC error, its code (no message, no path)."""
+    if isinstance(e, RuntimeError) and e.args and isinstance(e.args[0], dict): return f"rpc-error:{e.args[0].get('code')}"
+    return type(e).__name__
+
+def node_coverage(samples, node, t_start, t_end, step):
+    """Samples are {"t", "node", "ok", ...}. For one node over [t_start, t_end]: attempts, valid, failed, error
+    kinds, the share of the expected samples that were valid and the largest gap with no valid sample (the window's
+    edges count as gap ends)."""
+    mine = [s for s in samples if s["node"] == node and t_start <= s["t"] <= t_end]
+    good = sorted(s["t"] for s in mine if s["ok"])
+    expected = max(1, int(round((t_end - t_start) / step)))
+    edges = [t_start] + good + [t_end]
+    gap = max(b - a for a, b in zip(edges, edges[1:])) if edges else t_end - t_start
+    errs = {}
+    for s in mine:
+        if not s["ok"]: errs[s.get("err", "?")] = errs.get(s.get("err", "?"), 0) + 1
+    return {"attempts": len(mine), "valid": len(good), "failed": len(mine) - len(good), "errors": errs,
+            "coverage": round(min(1.0, len(good) / expected), 3), "max_gap_s": round(gap, 3),
+            "first_valid_s": good[0] if good else None, "last_valid_s": good[-1] if good else None}
+
+def judge_window(samples, nodes, t_start, t_end, step=None, obs=OBS):
+    """A stability window: "changed" if any node's valid head series changes (a return to a head it had left is
+    flagged too), "insufficient-coverage" if any node lacks valid samples, else "stable"."""
+    step = step or obs["step_s"]; per = {}; verdict = "stable"
+    for l in nodes:
+        cov = node_coverage(samples, l, t_start, t_end, step)
+        heads = [s["head"] for s in sorted(samples, key=lambda s: s["t"]) if s["node"] == l and s["ok"] and t_start <= s["t"] <= t_end]
+        ch = sum(1 for x, y in zip(heads, heads[1:]) if x != y)
+        left, back = set(), False
+        for x, y in zip(heads, heads[1:]):
+            if x != y:
+                if y in left: back = True
+                left.add(x)
+        cov.update({"changes": ch, "returned_to_left_head": back, "last_head": heads[-1] if heads else None})
+        per[l] = cov
+    if any(p["changes"] for p in per.values()): verdict = "changed"
+    elif any(p["coverage"] < obs["min_coverage"] or p["max_gap_s"] > obs["max_gap_s"] for p in per.values()): verdict = "insufficient-coverage"
+    return {"verdict": verdict, "nodes": per, "window_s": round(t_end - t_start, 3), "step_s": step}
+
+def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=OBS):
+    """Samples {"t", "node", "ok", "head", "stored", "stored_td"} taken from t0 (the moment the heavier branch could
+    start to arrive). light_works: {node: the lighter tip's totalDifficulty at that node, or None}. Per node:
+    not-delivered (heavier tip not stored within the delivery bound), eligibility-unproven (stored, but not shown to
+    carry more work than the lighter tip there), converged (on the heavier tip within the convergence bound counted
+    from its own first storage evidence; `latency_s`, or `same_sample` when storage and the switch were first seen in
+    one sample, whose step bounds the latency), lighter-kept-confirmed (eligible heavier tip stored, and at every valid
+    sample up to the bound still on another head, with sufficient coverage), insufficient-coverage, or inconclusive.
+    The overall verdict: any lighter-kept-confirmed wins, then all converged, else the first unresolved class."""
+    step = obs["resolution_step_s"]; per = {}
+    for l in nodes:
+        mine = sorted((s for s in samples if s["node"] == l), key=lambda s: s["t"])
+        good = [s for s in mine if s["ok"]]
+        r = {"valid": len(good), "failed": len(mine) - len(good)}
+        if not good: r["verdict"] = "insufficient-coverage"; per[l] = r; continue
+        st = next((s for s in good if s["stored"]), None)
+        if st is None or st["t"] - t0 > bounds["deliver"]:
+            r["verdict"] = "not-delivered"; per[l] = r; continue
+        r["stored_s"] = round(st["t"] - t0, 3)
+        lw = light_works.get(l)
+        if st.get("stored_td") is None or lw is None or not st["stored_td"] > lw:
+            r["verdict"] = "eligibility-unproven"; per[l] = r; continue
+        on = next((s for s in good if s["head"] == heavy and s["t"] >= st["t"]), None)
+        before = next((s for s in good if s["head"] == heavy and s["t"] < st["t"]), None)
+        if before is not None: on = before  # on it before storage was first seen: the switch and storage share a sample
+        if on is not None and on["t"] - st["t"] <= bounds["converge"]:
+            r["verdict"] = "converged"; r["on_s"] = round(on["t"] - t0, 3)
+            if on["t"] <= st["t"]: r["same_sample"] = True; r["latency_bound_s"] = step
+            else: r["latency_s"] = round(on["t"] - st["t"], 3)
+        else:
+            cov = node_coverage(samples, l, st["t"], st["t"] + bounds["converge"], obs["step_s"])
+            kept = all(s["head"] != heavy for s in good if st["t"] <= s["t"] <= st["t"] + bounds["converge"])
+            if kept and cov["coverage"] >= obs["min_coverage"] and cov["max_gap_s"] <= obs["max_gap_s"]:
+                r["verdict"] = "lighter-kept-confirmed"; r["coverage"] = cov
+            elif kept: r["verdict"] = "insufficient-coverage"; r["coverage"] = cov
+            else: r["verdict"] = "inconclusive"
+        per[l] = r
+    vs = [p["verdict"] for p in per.values()]
+    if "lighter-kept-confirmed" in vs: v = "lighter-kept-confirmed"
+    elif vs and all(x == "converged" for x in vs): v = "converged"
+    else: v = next(x for x in ["insufficient-coverage", "not-delivered", "eligibility-unproven", "inconclusive"] if x in vs)
+    return {"verdict": v, "nodes": per}
+
+def judge_tie(stored_both, window):
+    """A reconnected equal-work split: tie-held only if every node stored both tips and the window is stable."""
+    if not stored_both: return "not-delivered"
+    return {"stable": "tie-held", "changed": "oscillation"}.get(window["verdict"], "insufficient-coverage")
+
+def judge_overtake(grew, branch_ok, new_work, old_max_work, resolution):
+    if not grew: return "no-block-produced"
+    if not branch_ok or new_work is None or old_max_work is None or new_work <= old_max_work: return "overtake-not-heavier"
+    return resolution["verdict"]
+
+def after_window(resolution_verdict, window):
+    """A resolution followed by its stability window: a change after convergence is oscillation; a window without
+    enough samples leaves the outcome unresolved."""
+    if resolution_verdict != "converged": return resolution_verdict
+    return {"stable": "converged", "changed": "oscillation"}.get(window["verdict"], "insufficient-coverage")
+
+def outcome_class(v):
+    return "protocol" if v in PROTOCOL else "concern" if v in CONCERN else "unresolved"
+
 def self_test():
     c = {}
     t = lambda h, n, w: {"hash": h, "number": n, "work": w}
@@ -69,22 +199,148 @@ def self_test():
     tri = lambda i, k: (f"h{k}", "s", "r") if (i != 2 or k < 5) else (f"h{k}'", "s", "r")
     c["first disagreement found at the split height"] = first_disagreement(9, tri, [0, 1, 2]) == 5
     c["no disagreement when every node agrees"] = first_disagreement(9, lambda i, k: (f"h{k}", "s", "r"), [0, 1, 2]) is None
+    # windows: synthetic samples, one per second over 30 s
+    W = lambda node, heads, ok=None: [{"t": float(i), "node": node, "ok": (ok[i] if ok else True), "head": h, "err": "URLError"} for i, h in enumerate(heads)]
+    stable = W("a", ["x"] * 31) + W("b", ["y"] * 31)
+    c["window: every node sampled, no change: stable"] = judge_window(stable, ["a", "b"], 0, 30)["verdict"] == "stable"
+    c["window: no samples at all is never stable"] = judge_window([], ["a"], 0, 30)["verdict"] == "insufficient-coverage"
+    part = W("a", ["x"] * 31, ok=[i % 5 != 0 for i in range(31)])
+    c["window: a partial RPC outage (4 of 5 valid, gaps of 2 s) is still judged"] = judge_window(part, ["a"], 0, 30)["verdict"] == "stable"
+    total = W("a", ["x"] * 31, ok=[i < 3 for i in range(31)])
+    j = judge_window(total, ["a"], 0, 30)
+    c["window: a total RPC outage after 3 s is insufficient coverage, with the failures and their kind counted"] = (
+        j["verdict"] == "insufficient-coverage" and j["nodes"]["a"]["failed"] == 28 and j["nodes"]["a"]["errors"] == {"URLError": 28})
+    flip = W("a", ["x"] * 10 + ["y"] * 10 + ["x"] * 11)
+    jf = judge_window(flip, ["a"], 0, 30)
+    c["window: a change and a return to a left head are seen"] = jf["verdict"] == "changed" and jf["nodes"]["a"]["returned_to_left_head"]
+    # resolutions: 0.1 s samples
+    def R(node, rows):  # rows: (t, ok, head, stored, stored_td)
+        return [{"t": t0, "node": node, "ok": ok, "head": h, "stored": s, "stored_td": td, "err": "TimeoutError"} for t0, ok, h, s, td in rows]
+    conv = R("a", [(0.1 * i, True, "L" if i < 12 else "H", i >= 10, 20 if i >= 10 else None) for i in range(200)])
+    jr = judge_resolution(conv, ["a"], "H", {"a": 10}, 0.0)
+    c["resolution: stored at 1.0 s, on the heavier tip at 1.2 s: converged, latency 0.2 s"] = (
+        jr["verdict"] == "converged" and abs(jr["nodes"]["a"]["latency_s"] - 0.2) < 1e-6)
+    same = R("a", [(0.1 * i, True, "L" if i < 10 else "H", i >= 10, 20 if i >= 10 else None) for i in range(50)])
+    js = judge_resolution(same, ["a"], "H", {"a": 10}, 0.0)
+    c["resolution: storage and the switch in one sample are reported as a bound, not a latency"] = (
+        js["verdict"] == "converged" and js["nodes"]["a"].get("same_sample") and "latency_s" not in js["nodes"]["a"])
+    late = R("a", [(0.1 * i, True, "L", i >= 700, 20 if i >= 700 else None) for i in range(800)])
+    c["resolution: heavier tip stored only after the delivery bound: not-delivered, not a failure"] = judge_resolution(late, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "not-delivered"
+    never = R("a", [(0.1 * i, True, "L", False, None) for i in range(100)])
+    c["resolution: never stored: not-delivered"] = judge_resolution(never, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "not-delivered"
+    kept = R("a", [(0.1 * i, True, "L", i >= 10, 20 if i >= 10 else None) for i in range(700)])
+    c["resolution: eligible heavier tip stored, still on the lighter one for the whole bound: lighter-kept-confirmed"] = (
+        judge_resolution(kept, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "lighter-kept-confirmed")
+    blind = R("a", [(0.1 * i, i < 20, "L", i >= 10, 20 if i >= 10 else None) for i in range(700)])
+    c["resolution: still on the lighter tip but the RPC failed after 2 s: insufficient coverage, not a failure"] = (
+        judge_resolution(blind, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "insufficient-coverage")
+    nodata = R("a", [(0.1 * i, False, None, None, None) for i in range(100)])
+    c["resolution: every read failed: insufficient coverage"] = judge_resolution(nodata, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "insufficient-coverage"
+    unproven = R("a", [(0.1 * i, True, "L", i >= 10, 5 if i >= 10 else None) for i in range(700)])
+    c["resolution: stored but not shown heavier than the lighter tip there: eligibility-unproven"] = (
+        judge_resolution(unproven, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "eligibility-unproven")
+    mixed = conv + kept[:0] + R("b", [(0.1 * i, True, "L", i >= 10, 20 if i >= 10 else None) for i in range(700)])
+    c["resolution: one node converged, one kept the lighter tip: lighter-kept-confirmed overall"] = (
+        judge_resolution(mixed, ["a", "b"], "H", {"a": 10, "b": 10}, 0.0)["verdict"] == "lighter-kept-confirmed")
+    # ties, overtakes, stability after convergence
+    c["tie: both tips stored everywhere and a stable window: tie-held"] = judge_tie(True, {"verdict": "stable"}) == "tie-held"
+    c["tie: a change in the window is oscillation"] = judge_tie(True, {"verdict": "changed"}) == "oscillation"
+    c["tie: a tip missing somewhere: not-delivered"] = judge_tie(False, {"verdict": "stable"}) == "not-delivered"
+    c["tie: a window without enough samples: unresolved"] = judge_tie(True, {"verdict": "insufficient-coverage"}) == "insufficient-coverage"
+    c["overtake: the miner never grew: no-block-produced"] = judge_overtake(False, True, 5, 4, {"verdict": "converged"}) == "no-block-produced"
+    c["overtake: a new block that is not heavier: overtake-not-heavier"] = judge_overtake(True, True, 4, 4, {"verdict": "converged"}) == "overtake-not-heavier"
+    c["overtake: on the wrong branch: overtake-not-heavier"] = judge_overtake(True, False, 5, 4, {"verdict": "converged"}) == "overtake-not-heavier"
+    c["overtake: grew, heavier, converged: converged"] = judge_overtake(True, True, 5, 4, {"verdict": "converged"}) == "converged"
+    c["after convergence: a change in the window is oscillation"] = after_window("converged", {"verdict": "changed"}) == "oscillation"
+    c["after convergence: too few samples leaves it unresolved"] = after_window("converged", {"verdict": "insufficient-coverage"}) == "insufficient-coverage"
+    c["classes: unresolved outcomes are neither protocol success nor failure"] = all(outcome_class(v) == "unresolved" for v in UNRESOLVED) and outcome_class("converged") == "protocol" and outcome_class("lighter-kept-confirmed") == "concern"
+    c["error kinds carry no message text"] = err_kind(RuntimeError({"code": -32000, "message": "/home/x secret"})) == "rpc-error:-32000" and err_kind(TimeoutError("/tmp/x")) == "TimeoutError"
+    # the summary, on synthetic records
+    import convergence_study_summary as S
+    plan = {"batches": {"b": [{"id": "tie-d1-s1", "kind": "tie", "depth": 1, "seed": 1}, {"id": "diff-d1-s1", "kind": "diff", "depth": 1, "seed": 1}]}}
+    recs = [{"id": "tie-d1-s1", "batch": "b", "kind": "tie", "seed": 1, "depth_target": 1, "harness_commit": "x", "hashes": {"runner": "h"}, "split": {"case": "tie"},
+             "checks": [{"id": "tie-d1-s1#1", "trial": "tie-d1-s1", "type": "restart", "verdict": "same-head"}, {"id": "tie-d1-s1#2", "trial": "tie-d1-s1", "type": "restart", "verdict": "same-head"},
+                        {"id": "tie-d1-s1#3", "trial": "tie-d1-s1", "type": "resume", "verdict": "pass"}]}]
+    sm = S.summarize(recs, plan, "b")
+    c["summary: trials and check events are counted apart (1 trial, 2 restarts, 1 resume)"] = (
+        sm["totals"]["trials"] == 1 and sm["totals"]["checks_by_type"] == {"restart": 2, "resume": 1})
+    c["summary: a planned trial with no record is reported missing"] = sm["problems"]["missing"] == ["diff-d1-s1"]
+    sm2 = S.summarize(recs + recs, plan, "b")
+    c["summary: a duplicated record is reported"] = sm2["problems"]["duplicates"] == ["tie-d1-s1"]
+    sm3 = S.summarize(recs + [dict(recs[0], id="diff-d1-s1", kind="diff", hashes={"runner": "other"}, checks=[])], plan, "b")
+    c["summary: records from two harness versions are reported, not mixed silently"] = sm3["problems"]["mixed_versions"] is True
     ok = all(c.values())
     print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "convergence_study --self-test", "checks": c}))
     return 0 if ok else 1
 
 # ---------------------------------------------------------------------------------------------------------------
+class Relay:
+    """A loopback TCP relay in front of one node's P2P port: the dialer peers with the relay, the relay forwards
+    both ways. cut() drops every connection and refuses new ones while the processes keep running; restore() lets
+    them through again; `delay_s` holds each forwarded chunk (a slow link)."""
+    def __init__(self, port, target, delay_s=0.0):
+        self.port, self.target, self.delay_s, self.cut_on, self.closed = port, target, delay_s, False, False
+        self.conns, self.lock = [], threading.Lock(); self.stats = {"accepted": 0, "refused": 0, "chunks": 0}
+        self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", port)); self.srv.listen(16)
+        threading.Thread(target=self._accept, daemon=True).start()
+    def _accept(self):
+        while not self.closed:
+            try: c, _ = self.srv.accept()
+            except OSError: return
+            if self.cut_on: self.stats["refused"] += 1; c.close(); continue
+            try: u = socket.create_connection(("127.0.0.1", self.target), timeout=2); u.settimeout(None)
+            except OSError: c.close(); continue
+            self.stats["accepted"] += 1
+            with self.lock: self.conns += [c, u]
+            threading.Thread(target=self._pump, args=(c, u), daemon=True).start()
+            threading.Thread(target=self._pump, args=(u, c), daemon=True).start()
+    def _pump(self, a, b):
+        try:
+            while True:
+                data = a.recv(65536)
+                if not data: break
+                if self.delay_s: time.sleep(self.delay_s)
+                self.stats["chunks"] += 1; b.sendall(data)
+        except OSError: pass
+        finally:
+            for s in (a, b):
+                try: s.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+                s.close()
+    def cut(self):
+        self.cut_on = True
+        with self.lock: cs, self.conns = self.conns, []
+        for s in cs:
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            s.close()
+    def restore(self): self.cut_on = False
+    def close(self):
+        self.closed = True; self.cut()
+        try: self.srv.close()
+        except OSError: pass
+
 class Net:
-    def __init__(self, work, seed):
-        self.work, self.seed, self.procs, self.events, self.skew = work, seed, {}, [], {}
-        self.net = os.path.join(work, "net"); self.t0 = now()
-
+    def __init__(self, work, seed, tid):
+        self.work, self.seed, self.tid = work, seed, tid
+        self.procs, self.events, self.checks, self.skew, self.relays, self.segments = {}, [], [], {}, {}, []
+        self.net = os.path.join(work, "net"); self.t0 = mono()
+        self.acct = {l: {"attempts": 0, "valid": 0, "failed": 0, "errors": {}} for l in L}
+    def t(self): return round(mono() - self.t0, 3)
     def ev(self, what, **kw):
-        e = {"t": round(now() - self.t0, 2), "event": what}; e.update(kw); self.events.append(e)
-        print(f"  [{e['t']:7.1f}s] {what} {json.dumps(kw) if kw else ''}", flush=True)
+        e = {"t": self.t(), "event": what}; e.update(kw); self.events.append(e)
+        print(f"  [{e['t']:8.1f}s] {what} {json.dumps(kw, default=str)[:400] if kw else ''}", flush=True)
+    def check(self, kind, **kw):
+        c = {"id": f"{self.tid}#{len(self.checks) + 1}", "trial": self.tid, "type": kind, "t": self.t()}; c.update(kw)
+        self.checks.append(c); self.ev(f"check {kind}", id=c["id"], verdict=kw.get("verdict")); return c
 
-    # RPC
-    def rpc(self, l, m, p=None, timeout=10): return dn.rpc(RPC0 + IDX[l], m, p, timeout)
+    # RPC, every call counted per node
+    def rpc(self, l, m, p=None, timeout=10):
+        a = self.acct[l]; a["attempts"] += 1
+        try: v = dn.rpc(RPC0 + IDX[l], m, p, timeout); a["valid"] += 1; return v
+        except Exception as e:
+            a["failed"] += 1; k = err_kind(e); a["errors"][k] = a["errors"].get(k, 0) + 1; raise
     def st(self, l): return self.rpc(l, "pocol_status")
     def tip(self, l):
         s = self.st(l); x = s["head"]
@@ -92,8 +348,8 @@ class Net:
                 "peers": len(s["peers"]), "reorgs": s["stats"]["reorgs"], "maxReorgDepth": s["retention"]["maxReorgDepth"],
                 "syncSessions": s["stats"]["syncSessions"]}
     def blk(self, l, h):
-        try: return self.rpc(l, "eth_getBlockByHash", [h, False])
-        except Exception: return None
+        """The block if node l holds it (chain-held, so validated: rpc.rs view_by_hash), else None; an RPC failure raises."""
+        return self.rpc(l, "eth_getBlockByHash", [h, False])
     def canon(self, l, n):
         b = self.rpc(l, "eth_getBlockByNumber", [hex(n), False]); return b and b["hash"]
     def triple(self, l, n):
@@ -110,58 +366,82 @@ class Net:
             if bad is None and (int(b["difficulty"], 16) != w or int(b["totalDifficulty"], 16) != total): bad = n
         return total, bad
 
+    # waits: attempts and errors are counted and reported, never dropped
+    def wait(self, what, pred, timeout, step=0.2):
+        t = mono(); attempts = errors = 0; kinds = {}
+        while mono() - t < timeout:
+            attempts += 1
+            try:
+                if pred():
+                    if errors: self.ev("wait met after errors", what=what, attempts=attempts, errors=kinds)
+                    return True
+            except Exception as e:
+                errors += 1; k = err_kind(e); kinds[k] = kinds.get(k, 0) + 1
+            time.sleep(step)
+        self.ev("wait not met", what=what, bound_s=timeout, attempts=attempts, errors=kinds); return False
+
     # processes
     def up(self, l):
-        try: self.rpc(l, "pocol_status", timeout=2); return True
+        try: dn.rpc(RPC0 + IDX[l], "pocol_status", None, 2); return True
         except Exception: return False
-    def run(self, l, miner=False, peers=(), listen=True, stop_at=None, wait_up=True):
+    def run(self, l, miner=False, peers=(), listen=True, stop_at=None, wait_up=True, relayed=False):
         i = IDX[l]; assert l not in self.procs, l
         cmd = [dn.BIN, "run", "--network", self.net, "--data", os.path.join(self.work, "data", l), "--name", l,
                "--rpc", f"127.0.0.1:{RPC0+i}", "--log", "--no-discovery"]
         if miner: cmd += ["--miner", l]
         if stop_at is not None: cmd += ["--stop-at", str(stop_at)]  # the process exits once its head reaches it
         if listen: cmd += ["--listen", f"127.0.0.1:{P2P0+i}"]
-        for p in peers: cmd += ["--peer", f"127.0.0.1:{P2P0+IDX[p]}"]
+        for p in peers: cmd += ["--peer", f"127.0.0.1:{self.relay_port(l, p) if relayed else P2P0 + IDX[p]}"]
         env = dict(os.environ)
         if self.skew.get(l):
             env["LD_PRELOAD"] = FAKETIME_LIB; env["FAKETIME"] = f"{self.skew[l]:+g}"; env["FAKETIME_DONT_FAKE_MONOTONIC"] = "1"
         p = subprocess.Popen(cmd, stdout=open(os.path.join(self.work, f"{l}.log"), "ab"), stderr=subprocess.STDOUT,
                              start_new_session=True, env=env)
         self.procs[l] = p
-        if wait_up and not wait_for(lambda: self.up(l) or p.poll() is not None, 60): raise RuntimeError(f"{l} did not answer RPC")
+        self.ev("start", node=l, miner=miner, peers=list(peers), relayed=relayed, stop_at=stop_at, pid=p.pid)
+        if wait_up and not self.wait(f"{l} answers RPC", lambda: self.up(l) or p.poll() is not None, 60):
+            raise RuntimeError(f"{l} did not answer RPC")
     def stop(self, ls=None):
         ls = [l for l in (ls or list(self.procs))]
+        for l in ls:  # reorg counters reset at a restart: read them first
+            p = self.procs.get(l)
+            if p is None: continue
+            if p.poll() is not None: self.segments.append({"t": self.t(), "node": l, "exited": p.returncode}); continue
+            try:
+                x = self.tip(l)
+                self.segments.append({"t": self.t(), "node": l, "reorgs": x["reorgs"], "maxReorgDepth": x["maxReorgDepth"],
+                                      "syncSessions": x["syncSessions"], "head": short(x)})
+            except Exception as e: self.segments.append({"t": self.t(), "node": l, "error": err_kind(e)})
         for l in ls:
             p = self.procs.pop(l, None)
             if p:
                 try: os.killpg(p.pid, signal.SIGTERM)
                 except ProcessLookupError: pass
         for l in ls:
-            t = now()
-            while now() - t < 30 and (port_open(RPC0 + IDX[l]) or port_open(P2P0 + IDX[l])): time.sleep(0.1)
-    def layout(self, sides, miners=(), isolated=()):
-        """Restart every listed node with peers only inside its side (a side is a list of labels); `miners` mine."""
+            t = mono()
+            while mono() - t < 30 and (port_open(RPC0 + IDX[l]) or port_open(P2P0 + IDX[l])): time.sleep(0.1)
+        if ls: self.ev("stop", nodes=ls)
+    def relay_port(self, dialer, listener): return RELAY0 + 4 * IDX[dialer] + IDX[listener]
+    def relay(self, dialer, listener, delay_s=0.0):
+        k = (dialer, listener)
+        if k not in self.relays: self.relays[k] = Relay(self.relay_port(dialer, listener), P2P0 + IDX[listener], delay_s)
+        self.relays[k].delay_s = delay_s; return self.relays[k]
+    def close_relays(self):
+        for r in self.relays.values(): r.close()
+        self.relays = {}
+    def layout(self, sides, miners=(), isolated=(), relayed=False, delay=None):
+        """Restart every listed node with peers only inside its side (a side is a list of labels); `miners` mine.
+        relayed: every link goes through a relay (delay: {(dialer, listener): seconds})."""
         self.stop([l for s in sides for l in s if l in self.procs])
         for s in sides:
             for k, l in enumerate(s):
                 if l in isolated: self.run(l, miner=l in miners, peers=(), listen=False); continue
-                self.run(l, miner=l in miners, peers=s[:k], listen=True)
-        self.ev("layout", sides=sides, miners=list(miners), isolated=list(isolated))
-
-    def snapshot(self, ls):
-        return {l: self.tip(l) for l in ls}
-
-def wait_for(pred, timeout, step=0.2):
-    t = now()
-    while now() - t < timeout:
-        try:
-            if pred(): return True
-        except Exception: pass
-        time.sleep(step)
-    return False
+                if relayed:
+                    for p in s[:k]: self.relay(l, p, (delay or {}).get((l, p), 0.0))
+                self.run(l, miner=l in miners, peers=s[:k], listen=True, relayed=relayed)
+        self.ev("layout", sides=sides, miners=list(miners), isolated=list(isolated), relayed=relayed)
 
 def port_open(p):
-    import socket
     with socket.socket() as s:
         s.settimeout(0.2); return s.connect_ex(("127.0.0.1", p)) == 0
 
@@ -181,78 +461,92 @@ def rlp_decode(b):
 def short(t): return f"{t['number']}:{t['hash'][:12]}:w={t['work']:#x}"
 
 # ---------------------------------------------------------------------------------------------------------------
+# Samplers (network side) feeding the pure verdicts
+def sample_window(n, ls, secs, step=None):
+    step = step or OBS["step_s"]; samples = []; t_start = n.t(); end = mono() + secs
+    while True:
+        for l in ls:
+            try: samples.append({"t": n.t(), "node": l, "ok": True, "head": n.tip(l)["hash"]})
+            except Exception as e: samples.append({"t": n.t(), "node": l, "ok": False, "head": None, "err": err_kind(e)})
+        if mono() >= end: break
+        time.sleep(step)
+    return judge_window(samples, ls, t_start, n.t(), step)
+
+def sample_resolution(n, ls, heavy, light, light_work, t0=None):
+    """Samples every node every OBS["resolution_step_s"] from t0 until each node is on the heavier tip or past its
+    bounds; returns judge_resolution's verdict with the per-node times. light: the lighter tip's hash; light_work:
+    its total work (the same block carries the same totalDifficulty everywhere; a node on the heavier side need not
+    hold the lighter tip). Each node's own reading of the lighter tip is kept as `light_td_read` where it holds it."""
+    step = OBS["resolution_step_s"]; t0 = n.t() if t0 is None else t0; samples = []; light_w = {}
+    done, first_store = set(), {}
+    hard_end = t0 + BOUNDS["deliver"] + BOUNDS["converge"] + 1
+    while n.t() < hard_end and len(done) < len(ls):
+        for l in ls:
+            if l in done: continue
+            try:
+                head = n.tip(l)["hash"]; b = n.blk(l, heavy)  # head first, so a head on the heavier tip reads it as stored too
+                if l not in light_w:
+                    lb = n.blk(l, light); light_w[l] = int(lb["totalDifficulty"], 16) if lb else None
+                    if light_w[l] is not None and light_w[l] != light_work: raise RuntimeError({"code": "light-work-mismatch"})
+                s = {"t": n.t(), "node": l, "ok": True, "head": head, "stored": b is not None,
+                     "stored_td": int(b["totalDifficulty"], 16) if b else None}
+                if s["stored"] and l not in first_store: first_store[l] = s["t"]
+                if head == heavy and s["stored"]: done.add(l)
+                if l in first_store and s["t"] - first_store[l] > BOUNDS["converge"]: done.add(l)
+                if l not in first_store and s["t"] - t0 > BOUNDS["deliver"]: done.add(l)
+            except Exception as e: s = {"t": n.t(), "node": l, "ok": False, "head": None, "stored": None, "stored_td": None, "err": err_kind(e)}
+            samples.append(s)
+        time.sleep(step)
+    j = judge_resolution(samples, ls, heavy, {l: light_work for l in ls}, t0)
+    j["light_work"] = light_work; j["light_td_read"] = light_w; return j
+
+# ---------------------------------------------------------------------------------------------------------------
 # Trial building blocks
 def bootstrap(n, with_d=False, height=8):
     dn.init(n.work, ",".join(MINERS), NET_ARGS)
     ls = MINERS + (["d"] if with_d else [])
     n.layout([ls], miners=MINERS)
-    if not wait_for(lambda: min(n.tip(l)["number"] for l in ls) >= height, BOUNDS["bootstrap"]): raise RuntimeError("bootstrap: no progress")
+    if not n.wait("bootstrap height", lambda: min(n.tip(l)["number"] for l in ls) >= height, BOUNDS["bootstrap"]): raise RuntimeError("bootstrap: no progress")
     # One common head before the partition: stopping every miner at once can itself freeze an equal-work tie at the
-    # top (seen in the first smoke run: a on 0x7697…, b and c on 0xa520…, equal work), which would blur the fork point.
-    # So the miners stop one at a time, as e2e_devnet.py step 2 does: all but one stop, every node follows the last
-    # miner's next block (a single producer cannot make a sibling), then it stops too.
+    # top (seen in the first smoke run of round 1), which would blur the fork point. So the miners stop one at a time,
+    # as e2e_devnet.py step 2 does: all but one stop, every node follows the last miner's next block, then it stops.
     last = MINERS[-1]
     for attempt in range(4):
         others = [l for l in ls if l != last]
         n.stop(others)
         for k, l in enumerate(others): n.run(l, peers=[last] + others[:k])
         h0 = n.tip(last)["number"]
-        if wait_for(lambda: n.tip(last)["number"] > h0 and len({n.tip(l)["hash"] for l in ls}) == 1, BOUNDS["sync"]):
+        if n.wait("one head after the last miner's block", lambda: n.tip(last)["number"] > h0 and len({n.tip(l)["hash"] for l in ls}) == 1, BOUNDS["sync"]):
             n.stop([last]); n.run(last, peers=others)
-            if wait_for(lambda: len({n.tip(l)["hash"] for l in ls}) == 1, BOUNDS["sync"]):
+            if n.wait("one common head", lambda: len({n.tip(l)["hash"] for l in ls}) == 1, BOUNDS["sync"]):
                 base = n.tip("a"); n.ev("base", head=short(base), attempt=attempt); return base
         n.layout([ls], miners=MINERS); time.sleep(3)
     raise RuntimeError("bootstrap: no common head")
 
 def grow_sides(n, sides, base_h, depth):
-    """Partitioned mining: every side mines until all its nodes are >= base_h + depth[side], then its miners stop
-    (the side restarts without miners, still partitioned). Returns when every side is frozen."""
-    # One miner per side (its first node): a side with two miners could split inside itself at the stop. The miner
-    # runs with --stop-at base_h + depth, so it mines exactly to that height and exits (no polling race); the side's
-    # follower keeps running, and the miner restarts without mining once it has exited.
+    """Partitioned mining: one miner per side (its first node) runs with --stop-at base_h + depth[side], so it mines
+    exactly to that height and exits; the side's follower keeps running, and the miner restarts without mining."""
     n.stop([l for s in sides for l in s if l in n.procs])
     for k, s in enumerate(sides):
         lone = len(s) == 1
         n.run(s[0], miner=True, peers=(), listen=not lone, stop_at=base_h + depth[k], wait_up=False)
         for j, l in enumerate(s[1:], 1): n.run(l, peers=s[:j])
     n.ev("partitioned mining", sides=sides, stop_at=[base_h + d for d in depth])
-    frozen = set(); t = now()
-    while len(frozen) < len(sides) and now() - t < BOUNDS["side_depth"]:
+    frozen = set(); t = mono()
+    while len(frozen) < len(sides) and mono() - t < BOUNDS["side_depth"]:
         for k, s in enumerate(sides):
             if k in frozen or n.procs[s[0]].poll() is None: continue
             n.procs.pop(s[0]); n.run(s[0], peers=s[1:] if len(s) > 1 else (), listen=len(s) > 1)
             frozen.add(k); n.ev("side frozen", side=s, height=n.tip(s[0])["number"])
         time.sleep(0.1)
     if len(frozen) < len(sides): raise RuntimeError("partitioned mining did not reach the target depth")
-    for s in sides:  # every side agrees inside itself (its own block relay)
-        if not wait_for(lambda: len({n.tip(l)["hash"] for l in s}) == 1, BOUNDS["side_agree"]): n.ev("side does not agree inside", side=s)
+    for s in sides:
+        if not n.wait(f"side {''.join(s)} agrees inside", lambda: len({n.tip(l)["hash"] for l in s}) == 1, BOUNDS["side_agree"]):
+            n.ev("side does not agree inside", side=s)
     isolation = {l: n.tip(l)["peers"] for s in sides for l in s}
     tips = {"".join(s): n.tip(s[0]) for s in sides}
     n.ev("frozen split", tips={k: short(v) for k, v in tips.items()}, peers=isolation)
     return tips, isolation
-
-def record_nodes(n, ls):
-    out = {}
-    for l in ls:
-        t = n.tip(l); w, bad = n.pywork(l, t["number"]); tr = n.triple(l, t["number"])
-        out[l] = dict(t, W_independent_ok=(bad is None and w == t["work"]), stateRoot=tr[1], receiptsRoot=tr[2])
-    return out
-
-def observe(n, ls, secs):
-    samples = []
-    t = now()
-    while now() - t < secs:
-        try: samples.append({l: n.tip(l)["hash"] for l in ls})
-        except Exception: pass
-        time.sleep(1)
-    return changes(samples), samples[-1] if samples else {}
-
-def lca_height(n, ls):
-    low = min(n.tip(l)["number"] for l in ls)
-    return next(k for k in range(low, -1, -1) if k == 0 or len({n.canon(l, k) for l in ls}) == 1)
-
-def stored_all(n, ls, tips):
-    return all(n.blk(l, t["hash"]) is not None for l in ls for t in tips)
 
 def full(n, ls, work_check=False):
     """Each node's head (height, hash, totalWork, stateRoot, receiptsRoot), its counters, and optionally whether its
@@ -265,220 +559,414 @@ def full(n, ls, work_check=False):
         if work_check: w, bad = n.pywork(l, t["number"]); out[l]["W_independent_ok"] = bad is None and w == t["work"]
     return out
 
-def resume_and_check(n, ls, miners):
+def lca_height(n, ls):
+    low = min(n.tip(l)["number"] for l in ls)
+    return next(k for k in range(low, -1, -1) if k == 0 or len({n.canon(l, k) for l in ls}) == 1)
+
+def stored_all(n, ls, tips):
+    return all(n.blk(l, t["hash"]) is not None for l in ls for t in tips)
+
+def fork_children(n, tips, base_h, reader):
+    """The children of the fork point (height base_h + 1) on each branch, as `reader` holds them: hash, signed flag,
+    attempt, proposer (RPC gives these; the local timely flag and importSeq are not exposed)."""
+    kids = {}
+    for k in tips:
+        try:
+            h = n.canon(k[0], base_h + 1); b = n.blk(reader, h) or n.blk(k[0], h) or {}
+            p = b.get("pocol") or {}
+            kids[k] = {"hash": h, "signed": p.get("signed"), "attempt": p.get("attempt"), "timestamp": b.get("timestamp")}
+        except Exception as e: kids[k] = {"error": err_kind(e)}
+    return kids
+
+def resume_and_check(n, ls, miners, label):
     """#143's criterion: H = highest head when mining resumes + kSafe; every node above H + kSafe within the bound;
     one canonical (hash, stateRoot, receiptsRoot) at every height 1..H; then the miners stop and one totalWork is
-    required on one snapshot, whose every head must equal its independently computed W."""
+    required on one snapshot (the very reading that met the wait), whose every head must equal its independently
+    computed W. One check event."""
     top = max(n.tip(l)["number"] for l in ls); k_safe = n.st("a")["retention"]["kSafe"]; H = top + k_safe
     n.layout([ls], miners=miners)
-    grown = wait_for(lambda: min(n.tip(l)["number"] for l in ls) >= H + k_safe, BOUNDS["grown"])
-    agree = grown and wait_for(lambda: first_disagreement(H, lambda i, k: n.triple(ls[i], k), range(len(ls))) is None, BOUNDS["agree_to_H"])
+    grown = n.wait("resumed mining passes H + kSafe", lambda: min(n.tip(l)["number"] for l in ls) >= H + k_safe, BOUNDS["grown"])
+    agree = grown and n.wait("agreement 1..H", lambda: first_disagreement(H, lambda i, k: n.triple(ls[i], k), range(len(ls))) is None, BOUNDS["agree_to_H"])
     first = first_disagreement(H, lambda i, k: n.triple(ls[i], k), range(len(ls)))
     n.layout([ls])
     seen = {}
     def one_work():
         s = {l: n.tip(l) for l in ls}; seen["s"] = s; return len({v["work"] for v in s.values()}) == 1
-    equal = wait_for(one_work, BOUNDS["one_work"])
+    equal = n.wait("one totalWork on one snapshot", one_work, BOUNDS["one_work"])
     ws = {l: n.pywork(l, seen["s"][l]["number"]) for l in ls} if equal else {}
     w_ok = equal and all(bad is None and w == seen["s"][l]["work"] for l, (w, bad) in ws.items())
-    res = {"H": H, "kSafe": k_safe, "grown": grown, "agree_1_to_H": agree and first is None, "first_disagreement": first,
-           "one_work_same_snapshot": equal, "W_each_head_ok": w_ok, "heads": {l: short(v) for l, v in seen.get("s", {}).items()}}
-    n.ev("resume check", **res); return res
+    passed = bool(grown and agree and first is None and equal and w_ok)
+    return n.check("resume", label=label, miners=list(miners), H=H, kSafe=k_safe, grown=grown, agree_1_to_H=agree and first is None,
+                   first_disagreement=first, one_work_same_snapshot=equal, W_each_head_ok=w_ok,
+                   heads={l: short(v) for l, v in seen.get("s", {}).items()},
+                   verdict="pass" if passed else ("unresolved-not-grown" if not grown else "fail"))
+
+def restart_check(n, ls, label):
+    before = {l: n.tip(l)["hash"] for l in ls}
+    n.stop(ls); n.layout([ls])
+    n.wait("every node answers after the restart", lambda: all(n.up(l) for l in ls), 60); time.sleep(5)
+    after = {l: n.tip(l)["hash"] for l in ls}
+    state = full(n, ls, work_check=True)
+    return n.check("restart", label=label, before=before, after=after, state=state,
+                   verdict="same-head" if before == after else "head-changed")
+
+def live_cycle(n, ls, label):
+    """A live disconnection: the nodes peer through relays; every relay is cut while the processes keep running,
+    then restored. Checks that the peers drop and come back, the processes stay the same, and no head moves."""
+    pids = {l: n.procs[l].pid for l in ls}; before = {l: n.tip(l)["hash"] for l in ls}
+    for r in n.relays.values(): r.cut()
+    t_cut = n.t()
+    dropped = n.wait("peers drop to 0 with the relays cut", lambda: all(n.tip(l)["peers"] == 0 for l in ls), BOUNDS["disconnect"])
+    during = sample_window(n, ls, BOUNDS["cut"])
+    for r in n.relays.values(): r.restore()
+    t_restore = n.t()
+    back = n.wait("peers back with the relays restored", lambda: all(n.tip(l)["peers"] >= 1 for l in ls), BOUNDS["reconnect_live"], step=0.5)
+    t_back = n.t()
+    after_w = sample_window(n, ls, BOUNDS["after_cycle"])
+    after = {l: n.tip(l)["hash"] for l in ls}
+    same_procs = all(l in n.procs and n.procs[l].pid == pids[l] and n.procs[l].poll() is None for l in ls)
+    if not dropped: v = "disconnect-not-observed"
+    elif not back: v = "reconnect-not-observed"
+    elif not same_procs: v = "process-restarted"
+    elif during["verdict"] != "stable" or after_w["verdict"] != "stable": v = "insufficient-coverage" if "insufficient-coverage" in (during["verdict"], after_w["verdict"]) else "head-changed"
+    else: v = "same-head" if before == after else "head-changed"
+    return n.check("live-disconnect", label=label, before=before, after=after, peers_dropped=dropped, reconnected=back,
+                   cut_s=round(t_restore - t_cut, 2), reconnect_s=round(t_back - t_restore, 2) if back else None,
+                   same_processes=same_procs, window_cut=during, window_after=after_w, verdict=v)
+
+def reconnect_and_resolve(n, tips, split, label, relayed=False, delay=None):
+    """The partition heals (every miner-less node peers with the others). A tie: every node must store both tips,
+    then a stability window. Near-equal work: every node must store the heavier tip and switch to it (delivery and
+    convergence bounds apart), then a stability window after convergence."""
+    ls = MINERS
+    n.layout([ls], relayed=relayed, delay=delay); t0 = n.t()
+    if split["case"] == "tie":
+        known = n.wait("every node stores both tips", lambda: stored_all(n, ls, tips.values()), BOUNDS["deliver"])
+        w = sample_window(n, ls, BOUNDS["observe"])
+        heads = {l: n.tip(l) for l in ls}
+        own = {l: next((k for k, t in tips.items() if t["hash"] == heads[l]["hash"]), "other") for l in ls}
+        return n.check("tie-window", label=label, stored_both=known, tie_choices=own, window=w, verdict=judge_tie(known, w))
+    heavy = tips[split["heavier"]]["hash"]; light = next(t["hash"] for k, t in tips.items() if k != split["heavier"])
+    res = sample_resolution(n, ls, heavy, light, next(t["work"] for k, t in tips.items() if k != split["heavier"]), t0)
+    w = sample_window(n, ls, BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
+    return n.check("resolution", label=label, heavy=heavy, light=light, resolution=res, window=w,
+                   stored_lighter_too=stored_all(n, ls, tips.values()), verdict=after_window(res["verdict"], w) if w else res["verdict"])
+
+def overtake(n, tips, winner_side):
+    """From a reconnected tie: one node whose head is on `winner_side`'s branch mines until its head grows, then stops;
+    the new block must be on that branch and carry more work; then every node's resolution and a stability window."""
+    ls = MINERS; w_hash = tips[winner_side]["hash"]
+    miner = next((l for l in ls if n.tip(l)["hash"] == w_hash), None)
+    if miner is None: return n.check("overtake", verdict="inconclusive", note="no node on the chosen branch")
+    h0 = n.tip(miner)["number"]; old_max = max(t["work"] for t in tips.values())
+    n.stop([miner]); n.run(miner, miner=True, peers=[l for l in ls if l != miner and l in n.procs])
+    grew = n.wait("the overtake miner grows", lambda: n.tip(miner)["number"] > h0, BOUNDS["extra_block"], step=0.05)
+    t_prod = n.t()
+    n.stop([miner]); n.run(miner, peers=[l for l in ls if l != miner])
+    new = n.tip(miner); t_conn = n.t()
+    branch_ok = n.canon(miner, tips[winner_side]["number"]) == w_hash
+    loser = next(t["hash"] for k, t in tips.items() if k != winner_side)
+    res = sample_resolution(n, ls, new["hash"], loser, old_max, t_conn) if grew else {"verdict": "no-block-produced"}
+    v = judge_overtake(grew, branch_ok, new["work"], old_max, res)
+    w = sample_window(n, ls, BOUNDS["post_observe"]) if v == "converged" else None
+    return n.check("overtake", miner=miner, winner_side=winner_side, grew=grew, produced_s=t_prod, connected_s=t_conn,
+                   new_tip=short(new), new_work_over_old=new["work"] - old_max, branch_ok=branch_ok, resolution=res, window=w,
+                   verdict=after_window(v, w) if w else v)
 
 # ---------------------------------------------------------------------------------------------------------------
-def roles(seed):
+def roles(seed, swap=False):
     r = random.Random(seed); lone = r.choice(MINERS); pair = [m for m in MINERS if m != lone]; r.shuffle(pair)
+    if swap:  # role swap (extension): another node is alone, and the pair's other node mines
+        lone, pair = pair[0], [pair[1], lone]
     return lone, pair, r
 
-def trial_ref(n, seed):
+def trial_ref(n, seed, depth, opt):
     base = bootstrap(n)
     n.layout([MINERS], miners=MINERS)
-    wait_for(lambda: min(n.tip(l)["number"] for l in MINERS) >= base["number"] + 15, BOUNDS["bootstrap"])
-    n.layout([MINERS]); wait_for(lambda: len({n.tip(l)["work"] for l in MINERS}) == 1, BOUNDS["sync"])
-    shared = lca_height(n, MINERS); recs = record_nodes(n, MINERS)
+    n.wait("15 blocks past the base", lambda: min(n.tip(l)["number"] for l in MINERS) >= base["number"] + 15, BOUNDS["bootstrap"])
+    n.layout([MINERS]); n.wait("one totalWork", lambda: len({n.tip(l)["work"] for l in MINERS}) == 1, BOUNDS["sync"])
+    shared = lca_height(n, MINERS); recs = full(n, MINERS, work_check=True)
     first = first_disagreement(shared, lambda i, k: n.triple(MINERS[i], k), range(3))
-    return {"base": short(base), "shared": shared, "nodes": recs, "identical_1_to_shared": first is None,
-            "connected": all(r["peers"] >= 1 for r in recs.values()),
-            "verdict": "pass" if first is None and all(r["W_independent_ok"] for r in recs.values()) else "FAIL"}
+    ok = first is None and all(r["W_independent_ok"] for r in recs.values())
+    n.check("reference", shared=shared, identical_1_to_shared=first is None, verdict="pass" if ok else "fail")
+    return {"base": short(base), "shared": shared, "nodes": recs, "verdict": "pass" if ok else "fail"}
 
-def split_then(n, seed, depth, extra_for=None):
-    """A 1|2 partition by seed roles; each side mines `depth` blocks past the base (one side `depth+1` when
-    extra_for names it). Returns the frozen split."""
-    lone, pair, r = roles(seed)
-    base = bootstrap(n, with_d=False)
+def split_then(n, seed, depth, extra_for=None, swap=False, with_d=False):
+    lone, pair, r = roles(seed, swap)
+    base = bootstrap(n, with_d=with_d)
+    base_state = full(n, MINERS + (["d"] if with_d else []), work_check=True)
     sides = [[lone], pair]
     d = [depth + (1 if extra_for == 0 else 0), depth + (1 if extra_for == 1 else 0)]
     tips, iso = grow_sides(n, sides, base["number"], d)
-    split = classify_split(tips)
-    return base, sides, tips, iso, split
+    return base, base_state, sides, tips, iso, classify_split(tips)
 
-def after_reconnect(n, tips, split):
-    ls = MINERS
-    n.layout([ls])
-    # A tie needs every node to hold both tips (else the disagreement is missing data, not a tie); when the work
-    # differs, what counts is that every node holds the heavier one (a node already on it need not fetch the lighter).
-    need = tips.values() if split["case"] == "tie" else [tips[split["heavier"]]] if split["case"] == "diff" else []
-    known = wait_for(lambda: stored_all(n, ls, need), BOUNDS["stored_all"])
-    out = {"stored_all_needed": known, "stored_lighter_too": stored_all(n, ls, tips.values())}
-    if split["case"] == "tie":
-        ch, last = observe(n, ls, BOUNDS["observe"])
-        heads = {l: n.tip(l) for l in ls}
-        own = {l: next((k for k, t in tips.items() if t["hash"] == heads[l]["hash"]), "other") for l in ls}
-        out.update({"tie_choices": own, "head_changes": ch, "verdict": "tie-held" if known and not ch else ("inconclusive" if not known else "oscillation")})
-    else:
-        heavy = tips[split["heavier"]]["hash"]
-        t = now(); conv = wait_for(lambda: all(n.tip(l)["hash"] == heavy for l in ls), BOUNDS["converge"])
-        out.update({"converged_to_heavier": conv, "converge_s": round(now() - t, 2), "nodes": {l: short(n.tip(l)) for l in ls},
-                    "reorgs": {l: n.tip(l)["reorgs"] for l in ls}, "maxReorgDepth": {l: n.tip(l)["maxReorgDepth"] for l in ls},
-                    "verdict": "converged" if conv else ("lighter-kept-after-heavier-stored" if known else "inconclusive-heavier-not-stored")})
-    n.ev("after reconnect", **{k: v for k, v in out.items() if k != "nodes"})
-    return out
-
-def restart_all(n, ls):
-    before = {l: n.tip(l)["hash"] for l in ls}
-    n.stop(ls); n.layout([ls])
-    wait_for(lambda: all(n.up(l) for l in ls), 60); time.sleep(5)
-    after = {l: n.tip(l)["hash"] for l in ls}
-    res = {"same_head_after_restart": before == after, "before": before, "after": after}
-    n.ev("restart all", same=before == after); return res
-
-def overtake(n, tips, winner_side):
-    """From a reconnected tie: one node whose head is on `winner_side`'s branch mines until its head grows by one
-    block, then stops; every node must adopt that heavier tip."""
-    ls = MINERS; w_hash = tips[winner_side]["hash"]
-    miner = next((l for l in ls if n.tip(l)["hash"] == w_hash), None)
-    if miner is None: return {"verdict": "inconclusive-no-node-on-branch"}
-    h0 = n.tip(miner)["number"]
-    n.stop([miner]); n.run(miner, miner=True, peers=[l for l in ls if l != miner and l in n.procs])
-    grew = wait_for(lambda: n.tip(miner)["number"] > h0, BOUNDS["extra_block"], step=0.05)
-    n.stop([miner]); n.run(miner, peers=[l for l in ls if l != miner])
-    new = n.tip(miner); n.ev("overtake block", miner=miner, tip=short(new))
-    t = now(); conv = wait_for(lambda: all(n.tip(l)["hash"] == new["hash"] for l in ls), BOUNDS["converge"])
-    res = {"grew": grew, "winner_tip": short(new), "miner": miner, "converged": conv, "converge_s": round(now() - t, 2),
-           "reorgs": {l: n.tip(l)["reorgs"] for l in ls}, "maxReorgDepth": {l: n.tip(l)["maxReorgDepth"] for l in ls},
-           "verdict": "converged" if conv else "lighter-kept-after-heavier-stored"}
-    n.ev("after overtake", **{k: v for k, v in res.items()}); return res
-
-def trial_tie(n, seed, depth):
-    base, sides, tips, iso, split = split_then(n, seed, depth)
-    rec = {"base": short(base), "sides": sides, "target_depth": depth, "frozen": {k: short(v) for k, v in tips.items()},
-           "isolation_peers": iso, "split": split, "lca_before_reconnect": base["number"]}
-    if split["case"] != "tie":
-        rec["note"] = "no equal-work split produced: recorded under the near-equal (diff) case, not as a tie"
-    rec["depths"] = {k: v["number"] - base["number"] for k, v in tips.items()}
+def split_record(n, base, base_state, sides, tips, iso, split, depth):
+    rec = {"base": short(base), "state_base": base_state, "sides": sides, "target_depth": depth,
+           "frozen": {k: short(v) for k, v in tips.items()}, "isolation_peers": iso, "split": split,
+           "lca_before_reconnect": base["number"], "depths": {k: v["number"] - base["number"] for k, v in tips.items()},
+           "work_delta": split.get("delta"), "fork_children": fork_children(n, tips, base["number"], MINERS[0])}
     rec["state_frozen"] = full(n, MINERS, work_check=True)
-    rec["reconnect"] = after_reconnect(n, tips, split)
-    rec["state_reconnected"] = full(n, MINERS)
-    rec["restart_during"] = restart_all(n, MINERS)
-    for cyc in range(2):  # disconnect / reconnect cycles without mining
-        n.layout([[m] for m in MINERS], isolated=MINERS); n.layout([MINERS]); time.sleep(5)
-        rec[f"cycle{cyc}"] = {l: n.tip(l)["hash"] for l in MINERS}
-    rec["cycles_stable"] = rec["cycle0"] == rec["cycle1"] == rec["restart_during"]["after"]
-    _, _, r = roles(seed)
+    return rec
+
+def trial_tie(n, seed, depth, opt):
+    base, bst, sides, tips, iso, split = split_then(n, seed, depth, swap=opt.get("swap", False))
+    rec = split_record(n, base, bst, sides, tips, iso, split, depth)
+    if split["case"] == "same": rec["verdict"] = "no-split"; return rec
+    if split["case"] != "tie": rec["note"] = "no equal-work split produced: recorded under the near-equal (diff) case, not as a tie"
+    rec["reconnect"] = reconnect_and_resolve(n, tips, split, "after reconnection", relayed=True)
+    rec["state_reconnected"] = full(n, MINERS, work_check=True)
+    rec["live_cycles"] = [live_cycle(n, MINERS, f"live disconnection {k + 1}") for k in range(2)]
+    n.close_relays()
+    rec["restart_during"] = restart_check(n, MINERS, "after the reconnection (and the live cycles)")
+    _, _, r = roles(seed, opt.get("swap", False))
     if split["case"] == "tie":
         rec["overtake"] = overtake(n, tips, r.choice(sorted(tips)))
         rec["state_overtaken"] = full(n, MINERS, work_check=True)
-        rec["restart_after"] = restart_all(n, MINERS)
-    rec["resume"] = resume_and_check(n, MINERS, MINERS)
+        rec["restart_after"] = restart_check(n, MINERS, "after the overtake")
+    rec["resume"] = resume_and_check(n, MINERS, MINERS, "all miners")
     rec["state_final"] = full(n, MINERS, work_check=True)
     return rec
 
-def trial_diff(n, seed, depth):
-    _, _, r = roles(seed)
-    base, sides, tips, iso, split = split_then(n, seed, depth, extra_for=r.choice([0, 1]))
-    rec = {"base": short(base), "sides": sides, "frozen": {k: short(v) for k, v in tips.items()}, "isolation_peers": iso,
-           "split": split, "depths": {k: v["number"] - base["number"] for k, v in tips.items()}}
-    rec["state_frozen"] = full(n, MINERS, work_check=True)
-    rec["reconnect"] = after_reconnect(n, tips, split)
+def trial_diff(n, seed, depth, opt):
+    _, _, r = roles(seed, opt.get("swap", False))
+    base, bst, sides, tips, iso, split = split_then(n, seed, depth, extra_for=r.choice([0, 1]), swap=opt.get("swap", False))
+    rec = split_record(n, base, bst, sides, tips, iso, split, depth)
+    if split["case"] == "same": rec["verdict"] = "no-split"; return rec
+    delay = None
+    if opt.get("delay_s") and split["case"] == "diff":  # extension: the heavier side's links are slow
+        heavy_side = split["heavier"]; delay = {}
+        for a in MINERS:
+            for b in MINERS:
+                if a != b and (a in heavy_side or b in heavy_side): delay[(a, b)] = opt["delay_s"]
+        rec["delay"] = {f"{a}->{b}": s for (a, b), s in delay.items()}
+    rec["reconnect"] = reconnect_and_resolve(n, tips, split, "after reconnection", relayed=True, delay=delay)
     rec["state_reconnected"] = full(n, MINERS, work_check=True)
-    rec["restart_after"] = restart_all(n, MINERS)
-    rec["resume"] = resume_and_check(n, MINERS, MINERS)
+    rec["live_cycles"] = [live_cycle(n, MINERS, f"live disconnection {k + 1}") for k in range(2)]
+    n.close_relays()
+    rec["restart_after"] = restart_check(n, MINERS, "after the reconnection")
+    rec["resume"] = resume_and_check(n, MINERS, MINERS, "all miners")
     rec["state_final"] = full(n, MINERS, work_check=True)
     return rec
 
-def trial_order(n, seed, depth):
-    """Observer d (no miner) holds the base, stays isolated during the split, then receives one side first (its
-    only peer), and the other side only after it stores the first side's tip."""
+def trial_order(n, seed, depth, opt):
+    """Observer d (no miner) holds the base, stays isolated during the split, then receives one side first (its only
+    peer), and the other side only after it stores the first side's tip. Both expectations are recorded: the
+    round-1 pre-registered one ("the first imported child is kept") and the flag-aware rule (§9: untimely, unsigned,
+    importSeq), the latter stated only when the children share signed flag and attempt."""
     lone, pair, r = roles(seed)
-    base = bootstrap(n, with_d=True)
+    base = bootstrap(n, with_d=True); bst = full(n, MINERS + ["d"], work_check=True)
     n.layout([["d"]], isolated=["d"])
     sides = [[lone], pair]
     tips, iso = grow_sides(n, sides, base["number"], [depth, depth])
     split = classify_split(tips)
-    first = "".join(sides[seed % 2]); second = "".join(sides[1 - seed % 2])
-    n.stop(["d"]); n.run("d", peers=(), listen=True)  # d listens; each side's first node dials it, one side at a time
+    k0 = seed % 2 if not opt.get("swap_first") else 1 - seed % 2
+    first = "".join(sides[k0]); second = "".join(sides[1 - k0])
+    n.stop(["d"]); n.run("d", peers=(), listen=True)
     def attach(side):
         s0 = side[0]; n.stop([s0]); n.run(s0, peers=["d"], listen=len(side) > 1); n.ev("attach to d", side=side)
-    attach(first)
-    got1 = wait_for(lambda: n.blk("d", tips[first]["hash"]) is not None, BOUNDS["stored_all"])
-    d1 = n.tip("d")
-    attach(second)
-    got2 = wait_for(lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["stored_all"])
-    ch, _ = observe(n, ["d"], BOUNDS["observe"]); d2 = n.tip("d")
-    # The children of the fork point decide a tie (consensus.md §9): key = (untimely, unsigned, importSeq, hash). RPC
-    # gives `signed` and the attempt, not the local timely flag or importSeq; so "the first imported child is kept" is
-    # the expectation only when both children carry the same signed flag and attempt (a late signed block is untimely
-    # at a node that was isolated when it was made, while a late attempt-0 fallback is timely, §9).
-    kids = {}
-    for k in tips:
-        h = n.canon(k[0], base["number"] + 1); b = n.blk("d", h) or {}
-        kids[k] = {"hash": h, "signed": (b.get("pocol") or {}).get("signed"), "attempt": (b.get("pocol") or {}).get("attempt")}
-    same_flags = len({(v["signed"], v["attempt"]) for v in kids.values()}) == 1
-    if split["case"] == "tie" and same_flags: expect = tips[first]["hash"]; rule = "tie, same signed flag and attempt: the first imported child is kept (importSeq)"
-    elif split["case"] == "tie": expect = None; rule = "tie, children differ in signed flag or attempt: timely/signed precede import order (§9); recorded, not predicted from RPC"
-    elif split["case"] == "diff": expect = tips[split["heavier"]]["hash"]; rule = "heavier work, whatever the order"
-    else: expect = tips[first]["hash"]; rule = "one tip"
-    ok_choice = (d2["hash"] == expect) if expect else d2["hash"] in {t["hash"] for t in tips.values()}
-    rec = {"base": short(base), "sides": sides, "split": split, "frozen": {k: short(v) for k, v in tips.items()},
-           "fork_children": kids, "first": first, "second": second, "d_after_first": short(d1), "stored_first": got1, "stored_second": got2,
-           "d_final": short(d2), "d_changes": ch, "expected": rule,
-           "verdict": ("as-specified" if expect else "recorded-flag-decided") if (got1 and got2 and ok_choice and not ch) else ("inconclusive" if not (got1 and got2) else "UNEXPECTED")}
-    n.ev("order", **{k: rec[k] for k in ("first", "d_final", "verdict")})
-    rec["reconnect_all"] = after_reconnect(n, tips, split) if split["case"] != "same" else {}
-    rec["resume"] = resume_and_check(n, MINERS, MINERS)
+    attach(sides[k0])
+    got1 = n.wait("d stores the first side's tip", lambda: n.blk("d", tips[first]["hash"]) is not None, BOUNDS["deliver"])
+    d1 = n.tip("d"); t_first = n.t()
+    attach(sides[1 - k0])
+    got2 = n.wait("d stores the second side's tip", lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["deliver"])
+    w = sample_window(n, ["d"], BOUNDS["observe"]); d2 = n.tip("d")
+    kids = fork_children(n, tips, base["number"], "d")
+    same_flags = len({(v.get("signed"), v.get("attempt")) for v in kids.values()}) == 1
+    legacy_expect = tips[first]["hash"] if split["case"] == "tie" else None
+    if split["case"] == "tie" and same_flags: expect, rule = tips[first]["hash"], "tie, same signed flag and attempt: the first imported child is kept (importSeq)"
+    elif split["case"] == "tie": expect, rule = None, "tie, children differ in signed flag or attempt: timely/signed precede import order (§9); recorded, not predicted from RPC"
+    elif split["case"] == "diff": expect, rule = tips[split["heavier"]]["hash"], "heavier work, whatever the order"
+    else: expect, rule = tips[first]["hash"], "one tip"
+    delivered = got1 and got2
+    if not delivered: v = "not-delivered"
+    elif w["verdict"] == "changed": v = "oscillation"
+    elif w["verdict"] != "stable": v = "insufficient-coverage"
+    elif split["case"] == "diff": v = "converged" if d2["hash"] == expect else "lighter-kept-confirmed"
+    else: v = "tie-held"
+    rec = {"base": short(base), "state_base": bst, "sides": sides, "split": split, "frozen": {k: short(v) for k, v in tips.items()},
+           "work_delta": split.get("delta"), "fork_children": kids, "first": first, "second": second, "swap_first": bool(opt.get("swap_first")),
+           "d_after_first": short(d1), "first_stored_s": t_first, "stored_first": got1, "stored_second": got2, "d_final": short(d2),
+           "expectation_legacy": {"rule": "the first imported child is kept (round-1 pre-registered)",
+                                  "met": (d2["hash"] == legacy_expect) if legacy_expect else None},
+           "expectation_rule": {"rule": rule, "met": (d2["hash"] == expect) if expect else None},
+           "d_choice": next((k for k, t in tips.items() if t["hash"] == d2["hash"]), "other")}
+    n.check("order", first=first, d_final=short(d2), window=w, legacy_met=rec["expectation_legacy"]["met"],
+            rule_met=rec["expectation_rule"]["met"], verdict=v)
+    rec["reconnect_all"] = reconnect_and_resolve(n, tips, split, "all nodes after the order phase") if split["case"] != "same" else None
+    rec["resume"] = resume_and_check(n, MINERS, MINERS, "all miners")
     return rec
 
-def trial_skew(n, seed, depth, skew=0.5):
+def trial_skew(n, seed, depth, opt):
     lone, pair, r = roles(seed)
-    n.skew = {lone: +skew, pair[0]: -skew, pair[1]: 0}
-    rec = trial_tie(n, seed, depth); rec["skew_s"] = n.skew; return rec
+    s = opt.get("skew_s", 0.5); sign = -1 if opt.get("reverse") else 1
+    n.skew = {lone: sign * s, pair[0]: -sign * s, pair[1]: 0}
+    rec = trial_tie(n, seed, depth, {}); rec["skew_s"] = n.skew; return rec
 
-def trial_resume(n, seed, depth):
+def trial_resume(n, seed, depth, opt):
     """From a reconnected split: the miners of ONE side resume first (all of them next)."""
-    lone, pair, r = roles(seed)
-    base, sides, tips, iso, split = split_then(n, seed, depth)
-    rec = {"base": short(base), "sides": sides, "split": split, "frozen": {k: short(v) for k, v in tips.items()}}
-    rec["reconnect"] = after_reconnect(n, tips, split)
+    base, bst, sides, tips, iso, split = split_then(n, seed, depth)
+    rec = split_record(n, base, bst, sides, tips, iso, split, depth)
+    if split["case"] == "same": rec["verdict"] = "no-split"; return rec
+    rec["reconnect"] = reconnect_and_resolve(n, tips, split, "after reconnection")
     one = sides[seed % 2]
-    rec["resume_one_side"] = dict(resume_and_check(n, MINERS, one), side=one)
-    rec["resume_all"] = resume_and_check(n, MINERS, MINERS)
+    rec["resume_one_side"] = resume_and_check(n, MINERS, one, f"one side first ({''.join(one)})")
+    rec["resume_all"] = resume_and_check(n, MINERS, MINERS, "all miners")
     return rec
 
-TRIALS = {"ref": lambda n, s, d: trial_ref(n, s), "tie": trial_tie, "diff": trial_diff, "order": trial_order,
-          "skew": trial_skew, "resume": trial_resume}
+class BgSampler:
+    """Samples one node in the background every `step` s (head, whether it holds the heavier and the lighter tip, and
+    the heavier tip's totalDifficulty there), so a delivery's transitions are seen while the frames are still being
+    sent, not only once they all are."""
+    def __init__(self, n, l, heavy, light, step=0.05):
+        self.n, self.l, self.heavy, self.light, self.step, self.samples, self.on = n, l, heavy, light, step, [], True
+        self.th = threading.Thread(target=self._run, daemon=True); self.th.start()
+    def _run(self):
+        n, l = self.n, self.l
+        while self.on:
+            try:
+                h = n.tip(l)["hash"]; b = n.blk(l, self.heavy); lb = n.blk(l, self.light)  # head first: on it implies stored below
+                self.samples.append({"t": n.t(), "node": l, "ok": True, "head": h, "stored": b is not None, "stored_light": lb is not None,
+                                     "stored_td": int(b["totalDifficulty"], 16) if b else None})
+            except Exception as e: self.samples.append({"t": n.t(), "node": l, "ok": False, "head": None, "stored": None, "stored_td": None, "err": err_kind(e)})
+            time.sleep(self.step)
+    def stop(self): self.on = False; self.th.join(5)
+    def head_series(self, names):
+        """The head changes seen, as (t, branch name or hash prefix)."""
+        out, last = [], None
+        for s in self.samples:
+            if s["ok"] and s["head"] != last:
+                last = s["head"]; out.append((s["t"], names.get(last, last[:12])))
+        return out
+
+def e2e_wire():
+    """The test peer of e2e_devnet.py (hello, block frames, frame reader), imported, not copied."""
+    sys.path.insert(0, os.path.join(ROOT, "tests")); import e2e_devnet as e; return e
+
+def trial_deliver(n, seed, depth, opt):
+    """Extension: controlled delivery to observer d, which holds the base, from a test peer claiming genesis (so d
+    starts no sync session): each order of DELIVERY_ORDERS is run on a fresh copy of d's base store. Out-of-order
+    blocks wait in d's orphan pool until their parent arrives."""
+    e = e2e_wire()
+    lone, pair, r = roles(seed)
+    base = bootstrap(n, with_d=True); bst = full(n, MINERS + ["d"], work_check=True)
+    n.stop(["d"]); d_base = os.path.join(n.work, "d-base"); shutil.copytree(os.path.join(n.work, "data", "d"), d_base)
+    sides = [[lone], pair]
+    tips, iso = grow_sides(n, sides, base["number"], [depth, depth])
+    split = classify_split(tips)
+    rec = {"base": short(base), "state_base": bst, "sides": sides, "split": split, "frozen": {k: short(v) for k, v in tips.items()},
+           "work_delta": split.get("delta"), "fork_children": fork_children(n, tips, base["number"], MINERS[0]), "deliveries": []}
+    if split["case"] == "same": rec["verdict"] = "no-split"; return rec
+    branch = {k: [n.rpc(k[0], "pocol_getBlockRlp", [hex(h)]) for h in range(base["number"] + 1, tips[k]["number"] + 1)] for k in tips}
+    if split["case"] == "diff": heavy_k = split["heavier"]
+    else: heavy_k = sorted(tips)[0]  # a tie: "heavier" names the first side, for the order only
+    light_k = next(k for k in tips if k != heavy_k)
+    info = json.load(open(os.path.join(n.net, "devnet.json"))); genesis = bytes.fromhex(info["genesisHash"][2:])
+    rng = random.Random(seed * 1000 + depth)
+    for order in opt.get("orders", DELIVERY_ORDERS):
+        shutil.rmtree(os.path.join(n.work, "data", "d"), ignore_errors=True); shutil.copytree(d_base, os.path.join(n.work, "data", "d"))
+        n.run("d", peers=(), listen=True)
+        H, Lb = branch[heavy_k], branch[light_k]
+        plan = {"heavier-first": [(b, 0) for b in H] + [(b, 0) for b in Lb], "lighter-first": [(b, 0) for b in Lb] + [(b, 0) for b in H],
+                "heavier-tip-first": [(b, 0) for b in reversed(H)] + [(b, 0) for b in reversed(Lb)],
+                "lighter-tip-first": [(b, 0) for b in reversed(Lb)] + [(b, 0) for b in reversed(H)],
+                "interleaved-shuffled": None, "lighter-first-heavier-delayed": [(b, 0) for b in Lb] + [(b, 1.0) for b in H]}[order]
+        if plan is None:
+            mixed = [(b, 0) for b in H + Lb]; rng.shuffle(mixed); plan = mixed
+        s = socket.create_connection(("127.0.0.1", P2P0 + IDX["d"]))
+        s.sendall(e.hello(info["chainId"], genesis, genesis, 0, 0, b"study-deliver", info))
+        bg = BgSampler(n, "d", tips[heavy_k]["hash"], tips[light_k]["hash"])
+        t_first_heavy = None; t_first = n.t()
+        for b, wait_s in plan:
+            if wait_s: time.sleep(wait_s)
+            if b in H and t_first_heavy is None: t_first_heavy = n.t()
+            s.sendall(e.block_frame(b))
+        t_sent = n.t()
+        names = {tips[k]["hash"]: k for k in tips}
+        if split["case"] == "diff":
+            heavy_h = tips[heavy_k]["hash"]
+            n.wait("d on the heavier tip or past the bounds", lambda: any(x["ok"] and x["head"] == heavy_h and x["stored"] for x in bg.samples[-3:]),
+                   BOUNDS["deliver"] + BOUNDS["converge"])
+            bg.stop()
+            res = judge_resolution(bg.samples, ["d"], heavy_h, {"d": tips[light_k]["work"]}, t_first_heavy)
+            res["head_series"] = bg.head_series(names)
+            w = sample_window(n, ["d"], BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
+            v = after_window(res["verdict"], w) if w else res["verdict"]
+        else:
+            bg.stop()
+            known = n.wait("d stores both tips", lambda: stored_all(n, ["d"], tips.values()), BOUNDS["deliver"])
+            w = sample_window(n, ["d"], BOUNDS["observe"]); res = {"head_series": bg.head_series(names)}; v = judge_tie(known, w)
+        both = stored_all(n, ["d"], tips.values()); dt = n.tip("d")
+        try: s.close()
+        except OSError: pass
+        c = n.check("delivery", order=order, blocks=len(plan), first_frame_s=t_first, first_heavier_frame_s=t_first_heavy, sent_s=t_sent,
+                    light_stored_s=next((x["t"] for x in bg.samples if x["ok"] and x.get("stored_light")), None),
+                    resolution=res, window=w, stored_both=both, d_final=short(dt),
+                    d_choice=next((k for k, t in tips.items() if t["hash"] == dt["hash"]), "other"), verdict=v)
+        rec["deliveries"].append(c["id"]); n.stop(["d"])
+    return rec
+
+TRIALS = {"ref": trial_ref, "tie": trial_tie, "diff": trial_diff, "order": trial_order, "skew": trial_skew,
+          "resume": trial_resume, "deliver": trial_deliver}
+
+# ---------------------------------------------------------------------------------------------------------------
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+    return h.hexdigest()
+
+def identity(plan_path):
+    """What this run is: the harness commit (the plan's pinned commit must be HEAD, and the tool files unchanged
+    against it), the SHA-256 of the runner, the summary tool, the plan and the node binary, tool versions and the
+    environment settings that change behaviour."""
+    repo = os.path.dirname(os.path.dirname(ROOT))
+    git = lambda *a: subprocess.run(["git", "-C", repo] + list(a), capture_output=True, text=True).stdout.strip()
+    files = {"runner": os.path.abspath(__file__), "summary": os.path.join(HERE, "convergence_study_summary.py"),
+             "plan": os.path.abspath(plan_path), "devnet_py": os.path.join(HERE, "devnet.py"), "e2e_wire": os.path.join(ROOT, "tests", "e2e_devnet.py")}
+    hashes = {k: sha256_file(p) for k, p in files.items()}; hashes["pocold"] = sha256_file(dn.BIN)
+    rel = {k: os.path.relpath(p, repo) for k, p in files.items()}
+    dirty = git("status", "--porcelain", "--", *rel.values())
+    build = json.loads(subprocess.check_output([dn.BIN, "build-info"], text=True))
+    return {"harness_commit": git("rev-parse", "HEAD"), "tool_files_dirty": bool(dirty), "hashes": hashes, "paths": rel,
+            "python": platform.python_version(), "platform": platform.platform(terse=True), "pocold_build": {k: build.get(k) for k in ("version", "protocolVersion", "commit", "sourceCommit", "consensusSourcesSha256")},
+            "env": {k: os.environ.get(k) for k in ("POCOLD_RUN_ARGS", "POCOL_DISCOVERY", "POCOL_K_SAFE")}, "faketime_lib": os.path.exists(FAKETIME_LIB)}
+
+def check_plan(plan):
+    """The plan must carry exactly the bounds, the observation rule and the outcome classes compiled here."""
+    bad = [k for k, v in (("bounds_s", BOUNDS), ("observation", OBS), ("outcomes", OUTCOMES), ("delivery_orders", DELIVERY_ORDERS), ("net_args", NET_ARGS)) if plan.get(k) != v]
+    return bad
 
 def main():
     if sys.argv[1:] == ["--self-test"]: return self_test()
-    out, kinds = sys.argv[1], sys.argv[2].split(",")
-    seeds = [int(x) for x in (arg("--seeds") or "1,2").split(",")]; depths = [int(x) for x in (arg("--depths") or "2").split(",")]
+    out = sys.argv[1]; plan_path = arg("--plan"); batch = arg("--batch"); only = (arg("--only") or "").split(",") if arg("--only") else None
+    plan = json.load(open(plan_path)); bad = check_plan(plan)
+    if bad: print(json.dumps({"result": "FAIL", "error": f"plan differs from the compiled harness in {bad}"})); return 1
     busy = [p for l in L for p in (RPC0 + IDX[l], P2P0 + IDX[l]) if port_open(p)]
     if busy: print(json.dumps({"result": "FAIL", "error": f"ports busy {busy}"})); return 1
+    ident = identity(plan_path)
+    if plan.get("formal") and ident["tool_files_dirty"]:
+        print(json.dumps({"result": "FAIL", "error": "formal plan: the runner, the summary tool, the plan or a helper differs from the commit"})); return 1
     os.makedirs(out, exist_ok=True)
-    sha = subprocess.run(["sha256sum", dn.BIN], capture_output=True, text=True).stdout.split()[0]
-    for kind in kinds:
-        for depth in (depths if kind not in ("ref",) else [0]):
-            for seed in seeds:
-                tid = f"{kind}-d{depth}-s{seed}-{int(now())}"; work = os.path.join(out, tid)
-                print(f"== trial {tid}", flush=True); n = Net(work, seed); t = now()
-                rec = {"id": tid, "kind": kind, "seed": seed, "depth_target": depth, "pocold_sha256": sha, "net_args": NET_ARGS,
-                       "bounds_s": BOUNDS, "ports": {"rpc0": RPC0, "p2p0": P2P0}}
-                try: rec.update(TRIALS[kind](n, seed, depth))
-                except Exception as e: rec["error"] = repr(e)[:500]
-                finally:
-                    n.stop()
-                rec["events"] = n.events; rec["elapsed_s"] = round(now() - t, 1)
-                with open(os.path.join(out, "results.jsonl"), "a") as f: f.write(json.dumps(rec) + "\n")
-                print(f"== {tid}: {json.dumps({k: rec.get(k) for k in ('split', 'error')})}", flush=True)
+    trials = [t for t in plan["batches"][batch] if not only or t["id"] in only]
+    for spec in trials:
+        tid = spec["id"]; work = os.path.join(out, tid)
+        if os.path.exists(work): shutil.rmtree(work)
+        print(f"== trial {tid}", flush=True); n = Net(work, spec["seed"], tid); t = mono(); wall = time.time()
+        rec = {"id": tid, "batch": batch, "kind": spec["kind"], "seed": spec["seed"], "depth_target": spec["depth"], "options": spec.get("options", {}),
+               "started_unix": round(wall, 1), **{k: ident[k] for k in ("harness_commit", "tool_files_dirty", "hashes", "python", "platform", "pocold_build", "env")},
+               "net_args": NET_ARGS, "bounds_s": BOUNDS, "observation": OBS, "ports": {"rpc0": RPC0, "p2p0": P2P0, "relay0": RELAY0}}
+        try: rec.update(TRIALS[spec["kind"]](n, spec["seed"], spec["depth"], spec.get("options", {})))
+        except Exception as e: rec["error"] = err_kind(e); rec["error_detail"] = str(e)[:300]; n.check("tool-error", verdict="tool-error", kind=err_kind(e))
+        finally:
+            try: n.stop()
+            finally: n.close_relays()
+        after = identity(plan_path)
+        rec["hashes_unchanged_after"] = after["hashes"] == ident["hashes"] and after["harness_commit"] == ident["harness_commit"]
+        rec["checks"] = n.checks; rec["events"] = n.events; rec["counter_segments"] = n.segments; rec["rpc_accounting"] = n.acct
+        rec["elapsed_s"] = round(mono() - t, 1)
+        with open(os.path.join(out, "results.jsonl"), "a") as f: f.write(json.dumps(rec, default=str) + "\n")
+        print(f"== {tid}: {json.dumps({'split': rec.get('split'), 'error': rec.get('error'), 'checks': [(c['type'], c.get('verdict')) for c in n.checks]})}", flush=True)
+        if not rec["hashes_unchanged_after"]: print("== STOP: a tool file, the plan or the binary changed during the run"); return 2
     return 0
 
 def arg(name):

@@ -1,79 +1,114 @@
 #!/usr/bin/env python3
-"""Summarize a convergence_study.py output directory (Issue #141 / NPR-04) into a sanitized table.
+"""Summarize a convergence_study.py run (Issue #141 / NPR-04, round 2) from ONE source: the trial records.
 
-    convergence_study_summary.py OUT_DIR [--csv FILE] [--json FILE]
+    convergence_study_summary.py RESULTS --plan PLAN.json --batch NAME [--out DIR] [--share FILE]
 
-Reads OUT_DIR/results.jsonl (one record per trial) and, for the fork point's children where a trial predates their
-recording, the nodes' own `head h=.. 0x.. signed=..` log lines. Writes only what the study measured: trial id, kind,
-seed, target and achieved depths, the split (tie or work difference), per-step verdicts, convergence time, reorg
-counters, restart and resume results. No work directory, key, journal or path is copied."""
-import csv, json, os, re, sys
+RESULTS is results.jsonl (one record per trial) or a shareable results JSON list written by --share. Writes, into
+DIR (default: next to RESULTS): summary-<batch>.json (totals and every row), trials-<batch>.csv (one row per trial)
+and checks-<batch>.csv (one row per check event: every restart, live disconnection, resolution, tie window,
+overtake, order, delivery and resume check has its own row). Trials and check events are counted apart. Problems are
+reported, never hidden: a planned trial with no record (missing), a trial id recorded twice (duplicates), records
+from more than one harness version (mixed_versions). --share writes the shareable copy of the records: no local
+path, no free-text error detail; the summary regenerated from it must equal the one from the raw records.
+Only what the study measured is written: no work directory, key, journal or log is read or copied."""
+import csv, json, os, sys
 
-def flags_from_logs(work, hashes):
-    """{hash prefix: signed} from the nodes' head log lines (the node prints each new head with its signed flag)."""
-    out = {}
-    for l in "abcd":
-        p = os.path.join(work, f"{l}.log")
-        if not os.path.exists(p): continue
-        for line in open(p, errors="replace"):
-            m = re.search(r"head h=(\d+) (0x[0-9a-f]{12}) signed=(true|false)", line)
-            for h in hashes:  # the summary keeps 10 hex digits of a hash, the log 12
-                if m and (m.group(2).startswith(h) or h.startswith(m.group(2))): out[h] = m.group(3) == "true"
+def load(path):
+    if path.endswith(".jsonl"): return [json.loads(l) for l in open(path) if l.strip()]
+    return json.load(open(path))
+
+def shareable(recs):
+    out = []
+    for r in recs:
+        r = dict(r); r.pop("error_detail", None)
+        r["paths_note"] = "tool files are identified by their SHA-256 in hashes"
+        out.append(r)
     return out
 
-def row(r, out_dir):
-    sp = r.get("split") or {}; rc = r.get("reconnect") or r.get("reconnect_all") or {}; ov = r.get("overtake") or {}
-    res = r.get("resume") or r.get("resume_all") or {}; one = r.get("resume_one_side") or {}
-    rs = r.get("restart_during") or r.get("restart_after") or {}
-    frozen = r.get("frozen") or {}
-    tips = [v.split(":")[1] for v in frozen.values()] if frozen else []
-    work = os.path.join(out_dir, r["id"])
-    fl = flags_from_logs(work, tips) if tips else {}
+def checks_of(r): return r.get("checks") or []
+
+def main_check(r):
+    """The check that answers the trial's question: the reconnection (tie window or resolution), else the order or
+    the reference check."""
+    for typ in ("tie-window", "resolution", "order", "reference"):
+        c = next((c for c in checks_of(r) if c["type"] == typ), None)
+        if c: return c
+    return {}
+
+def verdicts(r, typ): return [c.get("verdict") for c in checks_of(r) if c["type"] == typ]
+
+def trial_row(r):
+    sp = r.get("split") or {}; m = main_check(r)
     return {
-        "id": r["id"], "kind": r["kind"], "seed": r["seed"], "depth_target": r["depth_target"],
-        "depths": json.dumps(r.get("depths") or {}), "case": sp.get("case", ""), "work_delta": sp.get("delta", ""),
-        "heavier": sp.get("heavier", ""), "frozen_tip_signed": json.dumps({t: fl.get(t) for t in tips}) if tips else "",
-        "isolation_peers": json.dumps(r.get("isolation_peers") or {}),
-        "stored_needed": rc.get("stored_all_needed", rc.get("stored_all_tips", "")),
-        "reconnect_verdict": rc.get("verdict", ""), "converge_s": rc.get("converge_s", ""),
-        "tie_choices": json.dumps(rc.get("tie_choices") or {}), "head_changes": json.dumps(rc.get("head_changes") or {}),
-        "reorgs": json.dumps(rc.get("reorgs") or ov.get("reorgs") or {}), "max_reorg_depth": json.dumps(rc.get("maxReorgDepth") or ov.get("maxReorgDepth") or {}),
-        "restart_same_head": rs.get("same_head_after_restart", ""), "cycles_stable": r.get("cycles_stable", ""),
-        "overtake_verdict": ov.get("verdict", ""), "overtake_converge_s": ov.get("converge_s", ""),
-        "order_first": r.get("first", ""), "order_verdict": r.get("verdict", "") if r["kind"] == "order" else "",
-        "order_rule": r.get("expected", ""), "fork_children": json.dumps(r.get("fork_children") or {}),
-        "skew_s": json.dumps(r.get("skew_s") or {}),
-        "resume_H": res.get("H", ""), "resume_agree_1_to_H": res.get("agree_1_to_H", ""), "resume_one_work_same_snapshot": res.get("one_work_same_snapshot", ""),
-        "resume_W_ok": res.get("W_each_head_ok", ""), "resume_one_side_agree": one.get("agree_1_to_H", ""),
-        "ref_verdict": r.get("verdict", "") if r["kind"] == "ref" else "", "error": r.get("error", ""), "elapsed_s": r.get("elapsed_s", ""),
-        "pocold_sha256": r.get("pocold_sha256", ""),
+        "id": r["id"], "batch": r.get("batch", ""), "kind": r["kind"], "seed": r["seed"], "depth_target": r["depth_target"],
+        "options": json.dumps(r.get("options") or {}, sort_keys=True), "depths": json.dumps(r.get("depths") or {}, sort_keys=True),
+        "case": sp.get("case", ""), "work_delta": sp.get("delta", ""), "heavier": sp.get("heavier", ""),
+        "fork_children": json.dumps({k: (v.get("signed"), v.get("attempt")) for k, v in (r.get("fork_children") or {}).items()}, sort_keys=True),
+        "main_check": m.get("type", ""), "main_verdict": m.get("verdict", ""),
+        "tie_choices": json.dumps(m.get("tie_choices") or {}, sort_keys=True),
+        "overtake": ";".join(map(str, verdicts(r, "overtake"))), "restarts": ";".join(map(str, verdicts(r, "restart"))),
+        "live_disconnects": ";".join(map(str, verdicts(r, "live-disconnect"))), "resumes": ";".join(map(str, verdicts(r, "resume"))),
+        "deliveries": ";".join(f"{c.get('order')}={c.get('verdict')}" for c in checks_of(r) if c["type"] == "delivery"),
+        "order_legacy_met": r.get("expectation_legacy", {}).get("met", ""), "order_rule_met": r.get("expectation_rule", {}).get("met", ""),
+        "d_choice": r.get("d_choice", ""), "skew_s": json.dumps(r.get("skew_s") or {}, sort_keys=True),
+        "max_reorg_depth_segments": max([s.get("maxReorgDepth", 0) or 0 for s in r.get("counter_segments") or []] or [0]),
+        "reorgs_segments": sum(s.get("reorgs", 0) or 0 for s in r.get("counter_segments") or []),
+        "rpc_failed": sum(a.get("failed", 0) for a in (r.get("rpc_accounting") or {}).values()),
+        "hashes_unchanged_after": r.get("hashes_unchanged_after", ""), "error": r.get("error", ""), "elapsed_s": r.get("elapsed_s", ""),
     }
+
+def check_row(c):
+    res = c.get("resolution") or {}
+    lat = {l: (v.get("latency_s"), v.get("same_sample")) for l, v in (res.get("nodes") or {}).items()}
+    w = c.get("window") or c.get("window_after") or {}
+    return {"id": c["id"], "trial": c["trial"], "type": c["type"], "label": c.get("label", c.get("order", "")),
+            "verdict": c.get("verdict", ""), "latency_s_same_sample": json.dumps(lat, sort_keys=True) if lat else "",
+            "window": w.get("verdict", ""), "reconnect_s": c.get("reconnect_s", ""), "H": c.get("H", "")}
+
+def summarize(recs, plan, batch):
+    planned = [t["id"] for t in plan["batches"][batch]]
+    ids = [r["id"] for r in recs]
+    dup = sorted({i for i in ids if ids.count(i) > 1})
+    versions = {(r.get("harness_commit"), json.dumps(r.get("hashes"), sort_keys=True)) for r in recs}
+    rows = [trial_row(r) for r in recs]
+    checks = [check_row(c) for r in recs for c in checks_of(r)]
+    by_type, by_verdict = {}, {}
+    for c in checks:
+        by_type[c["type"]] = by_type.get(c["type"], 0) + 1
+        by_verdict.setdefault(c["type"], {}); by_verdict[c["type"]][c["verdict"]] = by_verdict[c["type"]].get(c["verdict"], 0) + 1
+    cases = {}
+    for r in rows: cases[r["case"] or r["kind"]] = cases.get(r["case"] or r["kind"], 0) + 1
+    concern = [c["id"] for c in checks if c["verdict"] in ("oscillation", "lighter-kept-confirmed", "head-changed", "fail")]
+    unresolved = [c["id"] for c in checks if c["verdict"] in ("no-block-produced", "overtake-not-heavier", "not-delivered", "eligibility-unproven",
+                                                             "insufficient-coverage", "tool-error", "inconclusive", "no-split", "disconnect-not-observed",
+                                                             "reconnect-not-observed", "process-restarted", "unresolved-not-grown")]
+    ties = [r for r in rows if r["case"] == "tie"]
+    totals = {"trials": len(rows), "planned": len(planned), "check_events": len(checks), "checks_by_type": by_type, "verdicts_by_type": by_verdict,
+              "by_case": cases, "tie_depths": sorted({max(json.loads(r["depths"]).values()) for r in ties if r["depths"] != "{}"}),
+              "ties_by_depth": {str(d): sum(1 for r in ties if r["depths"] != "{}" and max(json.loads(r["depths"]).values()) == d) for d in (1, 2, 3, 4, 5)},
+              "concern_checks": concern, "unresolved_checks": unresolved, "errors": [r["id"] for r in rows if r["error"]]}
+    problems = {"missing": [p for p in planned if p not in ids], "unplanned": sorted(set(ids) - set(planned)), "duplicates": dup,
+                "mixed_versions": len(versions) > 1, "hashes_changed_during_run": [r["id"] for r in rows if r["hashes_unchanged_after"] is False]}
+    return {"batch": batch, "totals": totals, "problems": problems, "rows": rows, "checks": checks}
+
+def write(sm, out_dir):
+    b = sm["batch"]
+    json.dump({k: sm[k] for k in ("batch", "totals", "problems", "rows", "checks")}, open(os.path.join(out_dir, f"summary-{b}.json"), "w"), indent=1, sort_keys=True)
+    for name, rows in (("trials", sm["rows"]), ("checks", sm["checks"])):
+        with open(os.path.join(out_dir, f"{name}-{b}.csv"), "w", newline="") as f:
+            if rows:
+                w = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n"); w.writeheader(); w.writerows(rows)
 
 def main():
-    out = sys.argv[1]
-    rows = [row(json.loads(l), out) for l in open(os.path.join(out, "results.jsonl"))]
-    a = sys.argv
-    csv_path = a[a.index("--csv") + 1] if "--csv" in a else os.path.join(out, "summary.csv")
-    json_path = a[a.index("--json") + 1] if "--json" in a else os.path.join(out, "summary.json")
-    with open(csv_path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n"); w.writeheader(); w.writerows(rows)
-    cases = {}
-    for r in rows: cases.setdefault(r["case"] or r["kind"], []).append(r["id"])
-    totals = {
-        "trials": len(rows), "errors": [r["id"] for r in rows if r["error"]],
-        "by_case": {k: len(v) for k, v in cases.items()},
-        "ties": [r["id"] for r in rows if r["case"] == "tie"],
-        "tie_depths_achieved": sorted({max(json.loads(r["depths"]).values()) for r in rows if r["case"] == "tie" and r["depths"] not in ("", "{}")}),
-        "tie_held": sum(1 for r in rows if r["reconnect_verdict"] == "tie-held"),
-        "diff_converged": sum(1 for r in rows if r["case"] == "diff" and r["reconnect_verdict"] == "converged"),
-        "lighter_kept_after_heavier_stored": [r["id"] for r in rows if "lighter-kept" in str(r["reconnect_verdict"]) + str(r["overtake_verdict"])],
-        "oscillation": [r["id"] for r in rows if r["reconnect_verdict"] == "oscillation" or (r["head_changes"] not in ("", "{}"))],
-        "overtake_converged": sum(1 for r in rows if r["overtake_verdict"] == "converged"),
-        "restart_same_head": sum(1 for r in rows if r["restart_same_head"] is True), "restart_checked": sum(1 for r in rows if r["restart_same_head"] != ""),
-        "resume_pass": sum(1 for r in rows if r["resume_agree_1_to_H"] is True and r["resume_W_ok"] is True), "resume_checked": sum(1 for r in rows if r["resume_agree_1_to_H"] != ""),
-        "order": {r["id"]: r["order_verdict"] for r in rows if r["kind"] == "order"},
-    }
-    json.dump({"totals": totals, "rows": rows}, open(json_path, "w"), indent=1)
-    print(json.dumps(totals, indent=1))
+    a = sys.argv; src = a[1]; arg = lambda k: a[a.index(k) + 1] if k in a else None
+    plan = json.load(open(arg("--plan"))); batch = arg("--batch"); out = arg("--out") or os.path.dirname(os.path.abspath(src))
+    recs = [r for r in load(src) if r.get("batch") == batch]
+    os.makedirs(out, exist_ok=True)
+    if arg("--share"):
+        os.makedirs(os.path.dirname(os.path.abspath(arg("--share"))), exist_ok=True)
+        json.dump(shareable(recs), open(arg("--share"), "w"), indent=1, sort_keys=True)
+    sm = summarize(recs, plan, batch); write(sm, out)
+    print(json.dumps({"totals": sm["totals"], "problems": sm["problems"]}, indent=1))
+    return 0 if not any(sm["problems"][k] for k in ("missing", "duplicates", "mixed_versions", "hashes_changed_during_run")) else 1
 
-if __name__ == "__main__": main()
+if __name__ == "__main__": sys.exit(main())
