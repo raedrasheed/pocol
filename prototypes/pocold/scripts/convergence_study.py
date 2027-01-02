@@ -575,6 +575,15 @@ def self_test_r3(c, S, R, W):
         return (j["verdict"] == "converged" and a["verdict"] == "already-on-heavier" and "latency_bound_s" not in a and "same_sample" not in a
                 and "latency_s" not in a and j["nodes"]["b"]["verdict"] == "converged")
     case("S7 resolution: a node already on the heavier tip at its first valid read is already-on-heavier, with no latency bound", s7b)
+    def s7d():  # found in the v4 development run: the others had switched before the first read, 0.4 s after t0
+        sw = R("b", [(0.4 + 0.1 * i, True, "H", True, 20) for i in range(5)])
+        jb = judge_resolution(sw, ["b"], "H", {"b": 10}, 0.0, before={"b": "L"})["nodes"]["b"]
+        ja = judge_resolution(sw, ["b"], "H", {"b": 10}, 0.0, before={"b": "H"})["nodes"]["b"]
+        ck = ot_case("child"); nodes = ck["resolution"]["nodes"]
+        return (jb["verdict"] == "converged" and jb.get("same_sample") and abs(jb["latency_bound_s"] - 0.4) < 1e-6 and ja["verdict"] == "already-on-heavier"
+                and nodes["a"]["verdict"] == "already-on-heavier" and nodes["b"]["verdict"] == nodes["c"]["verdict"] == "converged"
+                and nodes["b"].get("same_sample") and nodes["b"]["latency_bound_s"] >= 0)
+    case("S7 resolution: a node on another head before t0 and on the heavier tip at its first read switched after t0: converged with a bound, not already-on-heavier", s7d)
     def s7c():
         f = FakeNet("tie-d1-s1")
         for l in ("a", "b"): f.run(l)
