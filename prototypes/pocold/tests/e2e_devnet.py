@@ -356,7 +356,10 @@ def self_test():
     never yield a passing verdict over unequal totalWork. Then the live fragment, check_resumed_work (resumed_work and
     main's check on its verdict): F1 main calls it as one plain statement nothing can swallow (structural), and, driven
     with a recording ok that raises like main's, F2 a timeout of the wait fails it, F3 a per-head work failure fails it,
-    F4 it passes only on the verdict of the snapshot that met the wait."""
+    F4 it passes only on the verdict of the snapshot that met the wait; and F5, main's own code around the live call
+    (its try body reduced to that call and `return 0`, with a stub devnet layer and the same clock), run through the
+    module's `__main__` statement: the timeout (F5a), a per-head failure (F5b) and a wrong snapshot that met the wait
+    among changing reads (F5c) make it print its FAIL result and exit 1, a right one exit 0."""
     W = 1000
     def chains(c_branch, top=106, fork=101, c_top=None):
         # a and b on branch A from fork+1, c on `c_branch` (A or B); the prefix 1..fork shared.
@@ -534,6 +537,89 @@ def self_test():
     checks["work F4: the live work re-check passes only on the verdict of the snapshot that met the wait"] = all(
         r[0] == "pass" and r[1] == [(RESUMED_WORK_CHECK, True, detail([hn(118)] * 3, [None] * 3))] and r[2].t == 20 and "met after 20.0s" in r[3]
         for r in f4)
+    # F5 (behavioural, owner decision 2027-01-02): a failed re-check reaches the run's result, main's final FAIL line and
+    # exit status 1, through main's own handlers. main is compiled from its source with its top-level try body reduced
+    # to the live call statement and `return 0`, both verbatim; what comes before the try, its handlers, its finally
+    # and the failure tail after it are kept as they are. It runs in a copy of this module's namespace in which the
+    # devnet layer is a stub (dn.rpc answers pocol_status from the synthetic heads; no process, port or file is touched),
+    # pywork is the synthetic work of F2-F4, and st, tip, resumed_work and check_resumed_work are compiled from their
+    # source there, so the live call's own tip reads the stub and the real 60 s wait runs, unshortened, on the
+    # controlled clock. The module's own `__main__` statement starts it, so the status is the one sys.exit gets.
+    import types
+    class Devnet:
+        BIN, EXTRA = "pocold-stub", []
+        def __init__(self, tips_at, c): self.tips_at, self.c, self.calls = tips_at, c, []
+        def rpc(self, port, method, params=None, timeout=10):
+            if method != "pocol_status": raise AssertionError(f"unexpected RPC {method}")
+            if port == 8540: self.snap = self.tips_at(self.c.t)  # a poll reads a, b, c in turn: one snapshot per poll
+            t = self.snap[port - 8540]
+            return {"head": {"hash": t["hash"], "height": t["number"], "totalWork": hex(t["work"])}}
+        def status(self, work): self.calls.append("status"); return {"stub": True}
+        def stop(self, work, only=None, sig=None, wait_s=30): self.calls.append("stop")
+        def keep_on_failure(self, suite, work, extra=None): self.calls.append(("keep", suite, (extra or {}).get("error"))); return "kept"
+    live_call = "check_resumed_work(ok, lambda: [tip(i) for i in range(3)], pywork)"  # F1's statement (`live` is F2-F4's driver now)
+    module_tree = ast.parse(inspect.getsource(sys.modules[__name__]))
+    guard = [s for s in module_tree.body if isinstance(s, ast.If) and ast.unparse(s.test) == "__name__ == '__main__'"]
+    def main_result(tips_at, work_of):
+        """(exit status, the final JSON line or None, every printed line, the stub's calls, clock), or None when main's
+        source has no single top-level try holding the live call."""
+        c = Clock(); stub = Devnet(tips_at, c)
+        fn = ast.parse(textwrap.dedent(inspect.getsource(main))).body[0]
+        tries = [s for s in fn.body if isinstance(s, ast.Try)]
+        call = [s for s in tries[0].body if isinstance(s, ast.Expr) and ast.unparse(s.value) == live_call] if len(tries) == 1 else []
+        if len(call) != 1 or len(guard) != 1: return None
+        tries[0].body = call + tries[0].body[-1:]
+        ns = dict(globals(), dn=stub, port_open=lambda p: False, pywork=work_of, time=types.SimpleNamespace(time=c.time, sleep=c.sleep),
+                  tempfile=types.SimpleNamespace(mkdtemp=lambda prefix="": "/nonexistent/pocol-e2e-selftest"),
+                  sys=types.SimpleNamespace(argv=["e2e_devnet.py"], exit=sys.exit))
+        for f in (st, tip, resumed_work, check_resumed_work):  # bound to the stub and the clock, not to the real ones
+            exec(compile(textwrap.dedent(inspect.getsource(f)), inspect.getsourcefile(f), "exec"), ns)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), inspect.getsourcefile(main), "exec"), ns)
+        out, status = io.StringIO(), "no exit"
+        with contextlib.redirect_stdout(out):
+            try: exec(compile(ast.Module(body=guard[0].body, type_ignores=[]), inspect.getsourcefile(main), "exec"), ns)
+            except SystemExit as e: status = e.code
+            except BaseException as e: status = f"main raised {e!r}"  # nothing may escape main's own handlers
+        printed = out.getvalue().splitlines()
+        final = json.loads(printed[-1]) if printed and printed[-1].startswith("{") else None
+        return status, final, printed, stub.calls, c
+    def failed(r, error):
+        """main printed its FAIL result with `error`, kept the evidence, stopped the nodes and exited 1."""
+        return (r is not None and r[0] == 1 and r[1] is not None and r[1]["result"] == "FAIL" and r[1]["error"] == error
+                and r[1]["kept"] == "kept" and r[3] == ["status", "stop", ("keep", "e2e_devnet", error)])
+    f5a = [(main_result(lambda t, u=u: u, own(u)), u) for u in odd3]
+    f5a += [(main_result(lambda t, u=u: u if t < RESUMED_WORK_WAIT else later, own(later)), later) for u in odd3]
+    checks["work F5a: a timeout of the wait makes main print its FAIL result and exit 1 (odd node a, b or c)"] = all(
+        failed(r, "timeout waiting for one totalWork once mining has stopped again; totalWork a/b/c at the timeout: "
+               + str([hex(t["work"]) for t in at_end]))
+        and not any(x.startswith(("PASS ", "FAIL ")) for x in r[2]) and r[1]["checks"] == [] and r[1]["elapsed_s"] == RESUMED_WORK_WAIT
+        and "WAIT one totalWork once mining has stopped again: NOT met after 60.0s (bound 60s)" in r[2]
+        and RESUMED_WORK_WAIT <= r[4].t < RESUMED_WORK_WAIT + 1 for r, at_end in f5a)
+    f5b = [(main_result(lambda t: later, lambda i, top, j=j: (5001, 7 if i == j else None)), [7 if i == j else None for i in range(3)]) for j in range(3)]
+    f5b += [(main_result(lambda t: later, lambda i, top, j=j: (5000 if i == j else 5001, None)), [None] * 3) for j in range(3)]
+    checks["work F5b: a per-head work failure makes main print its FAIL result and exit 1"] = all(
+        failed(r, RESUMED_WORK_CHECK) and f"FAIL {RESUMED_WORK_CHECK} — {detail(later, bads)}" in r[2] and r[1]["checks"] == [] and r[4].t == 0
+        for r, bads in f5b)
+    # F5c: the heads change between reads. Bad: the snapshot that met the wait (at 20 s) has one totalWork but not its W,
+    # while every read after it would pass, so main must fail on the met snapshot. Good: F4's reads, main exits 0.
+    f5c_bad, f5c_good = [], []
+    for j in range(3):
+        skew = lambda w: [dict(hn(118), hash=f"0x{w}", work=w) if k == j else hn(118) for k in range(3)]
+        wrong = [dict(hn(118), work=1181)] * 3
+        f5c_bad.append(main_result(seq([skew(1179)] * 40 + [wrong, [hn(118)] * 3]), hw))
+        f5c_good.append(main_result(seq([skew(1179)] * 40 + [[hn(118)] * 3, skew(1181)]), hw))
+    checks["work F5c: with changing reads main's result is the verdict of the snapshot that met the wait (FAIL and 1, or 0)"] = (
+        all(failed(r, RESUMED_WORK_CHECK) and f"FAIL {RESUMED_WORK_CHECK} — {detail(wrong, [None] * 3)}" in r[2] and r[4].t == 20 for r in f5c_bad)
+        and all(r is not None and r[0] == 0 and r[1] is None and r[3] == ["stop"] and r[4].t == 20
+                and r[2][-1] == f"PASS {RESUMED_WORK_CHECK} — {detail([hn(118)] * 3, [None] * 3)}" for r in f5c_good))
+    # F5d: a CI cancel (KeyboardInterrupt) during the wait keeps the evidence at once, then as any failure, and exits 1.
+    def cancelled(t):
+        if t >= 10: raise KeyboardInterrupt
+        return unequal
+    r = main_result(cancelled, own(unequal))
+    checks["work F5d: a cancel during the wait keeps the evidence first, then prints the FAIL result and exits 1"] = (
+        r is not None and r[0] == 1 and r[1] is not None and r[1]["result"] == "FAIL" and r[1]["error"] == "" and r[4].t == 10
+        and r[3] == [("keep", "e2e_devnet-interrupted", "KeyboardInterrupt()"), "status", "stop", ("keep", "e2e_devnet", "")])
     ok = all(checks.values())
     print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "e2e_devnet --self-test: frozen-tips verdicts and convergence on synthetic chains",
                       "checks": checks, "work F1 reasons": f1_why}))
