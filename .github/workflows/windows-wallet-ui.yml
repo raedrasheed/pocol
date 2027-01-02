@@ -12,6 +12,8 @@ concurrency:
 jobs:
   windows-ui:
     runs-on: windows-2022
+    # 15 (10 before aa616d61): the build, the WPF and presence tests and three screenshot passes (this commit, the base,
+    # and a2975447 before owner decision 5.1). The two evidence-only passes have their own 3-minute bound each.
     timeout-minutes: 15
     env:
       EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -45,6 +47,9 @@ jobs:
       - name: Wallet UX screenshots of the base commit (evidence only)
         if: github.event_name == 'pull_request'
         continue-on-error: true
+        # Six screens, each bounded at about 10 s by WalletUxShots, and one compile: a hang here cannot use up the job
+        # and take the artifact upload with it.
+        timeout-minutes: 3
         shell: powershell
         run: ./deploy/standalone/windows-wallet-shots.ps1 -Source baseline -Prefix before -Out wallet-ui-tests
       # Owner decision 5.1 evidence only, on this pull request's own branch: its build from before the decision
@@ -59,6 +64,7 @@ jobs:
       - name: Wallet UX screenshots before owner decision 5.1 (evidence only)
         if: github.event_name == 'pull_request' && github.head_ref == 'claude/wallet-138-refresh'
         continue-on-error: true
+        timeout-minutes: 3
         shell: powershell
         run: ./deploy/standalone/windows-wallet-shots.ps1 -Source previous -Prefix previous -Out wallet-ui-tests
       - name: Stage the GUI update and test evidence
