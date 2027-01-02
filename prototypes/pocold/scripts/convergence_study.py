@@ -49,11 +49,21 @@ BOUNDS = {  # seconds, fixed before any run (round 1's values, plus the round-2 
     "post_observe": 30, "cut": 10, "disconnect": 15, "reconnect_live": 90, "after_cycle": 30, "heal_isolated": 30,
 }
 OBS = {"step_s": 1.0, "resolution_step_s": 0.1, "min_coverage": 0.8, "max_gap_s": 3.0}
-PROTOCOL = {"converged", "tie-held"}                     # consistent with the specified behaviour
-CONCERN = {"oscillation", "lighter-kept-confirmed"}      # would be evidence of a protocol problem
-UNRESOLVED = {"no-block-produced", "overtake-not-heavier", "not-delivered", "eligibility-unproven",
-              "insufficient-coverage", "tool-error", "inconclusive", "no-split", "not-connected-before"}
-OUTCOMES = sorted(PROTOCOL | CONCERN | UNRESOLVED)
+# The one verdict table: every verdict a check, a trial or a per-node resolution entry can carry, in exactly one
+# class. The summary classifies through outcome_class() (it imports this module); a verdict outside the table is
+# "unknown", which the summary reports as a problem.
+PROTOCOL = {"converged", "tie-held",                     # consistent with the specified behaviour
+            "pass",                                      # reference / resume: #143's criterion met
+            "same-head",                                 # restart / live disconnection: no head moved
+            "already-on-heavier"}                        # per-node resolution entry only: on the heavier tip at its first read
+CONCERN = {"oscillation", "lighter-kept-confirmed",      # would be evidence of a protocol problem
+           "head-changed",                               # restart / live disconnection: a head moved
+           "fail-disagreement", "fail-work"}             # reference / resume / overtake: valid reads, criterion not met
+UNRESOLVED = {"no-block-produced", "overtake-not-heavier", "overtake-target-moved", "not-delivered", "eligibility-unproven",
+              "insufficient-coverage", "tool-error", "inconclusive", "no-split", "not-connected-before",
+              "unresolved-not-grown", "disconnect-not-observed", "reconnect-not-observed", "process-restarted"}
+assert not (PROTOCOL & CONCERN or PROTOCOL & UNRESOLVED or CONCERN & UNRESOLVED)
+OUTCOMES = {"protocol": sorted(PROTOCOL), "concern": sorted(CONCERN), "unresolved": sorted(UNRESOLVED)}
 DELIVERY_ORDERS = ["heavier-first", "lighter-first", "heavier-tip-first", "lighter-tip-first", "interleaved-shuffled",
                    "lighter-first-heavier-delayed"]
 
@@ -132,23 +142,32 @@ def judge_window(samples, nodes, t_start, t_end, step=None, obs=OBS):
 
 def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=OBS):
     """Samples {"t", "node", "ok", "head", "stored", "stored_td"} taken from t0 (the moment the heavier branch could
-    start to arrive). light_works: {node: the lighter tip's total work}. Per node: insufficient-coverage (no valid
-    sample within the delivery bound), not-delivered (heavier tip not stored within the delivery bound),
-    eligibility-unproven (stored, but not shown to carry more work than the lighter tip), converged (on the heavier
+    start to arrive). light_works: {node: the lighter tip's total work}. Per node, always: `reads` (node_coverage from
+    t0 to the node's last sample: attempts, valid, failed, error kinds, first and last valid read, largest gap), and a
+    verdict: insufficient-coverage (no valid sample within the delivery bound), already-on-heavier (on the heavier tip
+    at its first valid read: no switch was seen, so no latency or bound is given), not-delivered (heavier tip not
+    stored within the delivery bound, with sufficient coverage over [t0, t0 + deliver]; without it,
+    insufficient-coverage), eligibility-unproven (stored, but not shown to carry more work than the lighter tip), converged (on the heavier
     tip within the convergence bound counted from its own first storage evidence; `latency_s` when the switch was seen
     after the storage sample, else `same_sample` with `latency_bound_s` = the time since that node's previous valid
     sample, or since t0 when there was none), lighter-kept-confirmed (eligible heavier tip stored, and at every valid
     sample up to the bound still on another head, with sufficient coverage), insufficient-coverage, or inconclusive.
-    The overall verdict: any lighter-kept-confirmed wins, then all converged, else the first unresolved class."""
-    step = obs["resolution_step_s"]; per = {}
+    The overall verdict: any lighter-kept-confirmed wins, then all converged or already-on-heavier (converged), else
+    the first unresolved class."""
+    enough = lambda cv: cv["coverage"] >= obs["min_coverage"] and cv["max_gap_s"] <= obs["max_gap_s"]
+    per = {}
     for l in nodes:
         mine = sorted((s for s in samples if s["node"] == l), key=lambda s: s["t"])
         good = [s for s in mine if s["ok"]]
-        r = {"valid": len(good), "failed": len(mine) - len(good)}
+        r = {"valid": len(good), "failed": len(mine) - len(good),
+             "reads": node_coverage(samples, l, t0, max([t0] + [s["t"] for s in mine]), obs["step_s"])}
         if not any(s["t"] - t0 <= bounds["deliver"] for s in good): r["verdict"] = "insufficient-coverage"; per[l] = r; continue
+        if good[0]["head"] == heavy:
+            r["verdict"] = "already-on-heavier"; r["on_s"] = round(good[0]["t"] - t0, 3); per[l] = r; continue
         st = next((s for s in good if s["stored"]), None)
         if st is None or st["t"] - t0 > bounds["deliver"]:
-            r["verdict"] = "not-delivered"; per[l] = r; continue
+            cv = node_coverage(samples, l, t0, t0 + bounds["deliver"], obs["step_s"]); r["delivery_coverage"] = cv
+            r["verdict"] = "not-delivered" if enough(cv) else "insufficient-coverage"; per[l] = r; continue
         r["stored_s"] = round(st["t"] - t0, 3)
         prev = [s["t"] for s in good if s["t"] < st["t"]]
         r["previous_valid_s"] = round(prev[-1] - t0, 3) if prev else None
@@ -164,25 +183,35 @@ def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=
         else:
             cov = node_coverage(samples, l, st["t"], st["t"] + bounds["converge"], obs["step_s"])
             kept = all(s["head"] != heavy for s in good if st["t"] <= s["t"] <= st["t"] + bounds["converge"])
-            if kept and cov["coverage"] >= obs["min_coverage"] and cov["max_gap_s"] <= obs["max_gap_s"]:
+            if kept and enough(cov):
                 r["verdict"] = "lighter-kept-confirmed"; r["coverage"] = cov
             elif kept: r["verdict"] = "insufficient-coverage"; r["coverage"] = cov
             else: r["verdict"] = "inconclusive"
         per[l] = r
     vs = [p["verdict"] for p in per.values()]
     if "lighter-kept-confirmed" in vs: v = "lighter-kept-confirmed"
-    elif vs and all(x == "converged" for x in vs): v = "converged"
-    else: v = next(x for x in ["insufficient-coverage", "not-delivered", "eligibility-unproven", "inconclusive"] if x in vs)
+    elif vs and all(x in ("converged", "already-on-heavier") for x in vs): v = "converged"
+    else: v = next((x for x in ["insufficient-coverage", "not-delivered", "eligibility-unproven", "inconclusive"] if x in vs), "inconclusive")
     return {"verdict": v, "nodes": per}
 
 
-def judge_tie(stored_both, window):
-    """A reconnected equal-work split: tie-held only if every node stored both tips and the window is stable."""
-    if not stored_both: return "not-delivered"
+def judge_tie(stored_both, window, stored_waits=None, obs=OBS):
+    """A reconnected equal-work split: tie-held only if every node stored both tips and the window is stable.
+    stored_waits: the storage wait record(s); when storage was not shown and a wait could not see (wait_unresolved),
+    the outcome is insufficient-coverage, not not-delivered."""
+    if not stored_both:
+        ws = stored_waits if isinstance(stored_waits, list) else [stored_waits]
+        return "insufficient-coverage" if any(wait_unresolved(w, obs) for w in ws) else "not-delivered"
     return {"stable": "tie-held", "changed": "oscillation"}.get(window["verdict"], "insufficient-coverage")
 
-def judge_overtake(grew, branch_ok, new_work, old_max_work, resolution):
-    if not grew: return "no-block-produced"
+def judge_overtake(grew, branch_ok, new_work, old_max_work, resolution, grow_wait=None, target_moved=False, work_ok=True, obs=OBS):
+    """grew: the growth wait was met (grow_wait: its record; unmet and unable to see is insufficient-coverage, not
+    no-block-produced); target_moved: the head the miner persisted is not the recorded tip or a descendant of it on the
+    chosen branch (overtake-target-moved); work_ok: the target's totalWork equals W computed here (else fail-work);
+    then the branch and new_work > old_max_work (else overtake-not-heavier); then the resolution's verdict."""
+    if not grew: return "insufficient-coverage" if wait_unresolved(grow_wait, obs) else "no-block-produced"
+    if target_moved: return "overtake-target-moved"
+    if work_ok is False: return "fail-work"
     if not branch_ok or new_work is None or old_max_work is None or new_work <= old_max_work: return "overtake-not-heavier"
     return resolution["verdict"]
 
@@ -198,7 +227,29 @@ def after_window(resolution_verdict, window, heavy=None):
 
 
 def outcome_class(v):
-    return "protocol" if v in PROTOCOL else "concern" if v in CONCERN else "unresolved"
+    """The class of a verdict from the one table; "unknown" for anything outside it (never silently unresolved)."""
+    return "protocol" if v in PROTOCOL else "concern" if v in CONCERN else "unresolved" if v in UNRESOLVED else "unknown"
+
+def wait_unresolved(w, obs=OBS):
+    """An unmet wait that cannot tell "not there" from "not seen": every attempt raised, or (when the wait recorded
+    them) the valid attempts covered less than min_coverage of the wait at one per step_s, or left a gap over
+    max_gap_s. A met wait is never unresolved."""
+    if w is None or w.get("met"): return False
+    failed = w.get("failed_attempts", sum((w.get("errors") or {}).values()))
+    if w.get("attempts") and failed >= w["attempts"]: return True
+    return (w.get("coverage") is not None and w["coverage"] < obs["min_coverage"]) or (w.get("max_gap_s") is not None and w["max_gap_s"] > obs["max_gap_s"])
+
+def judge_criterion(waits, agree_ok, equal, w_ok, obs=OBS):
+    """#143's criterion (reference and resume checks): waits = {"grown", ["agree"], "one_work"} as wait records.
+    Growth not reached: unresolved-not-grown (insufficient-coverage when that wait could not see); any other wait
+    unresolved by coverage: insufficient-coverage; disagreement on 1..H: fail-disagreement; no one totalWork on one
+    snapshot, or a head whose totalWork differs from W computed here: fail-work; else pass."""
+    g = waits.get("grown")
+    if g is not None and not g["met"]: return "insufficient-coverage" if wait_unresolved(g, obs) else "unresolved-not-grown"
+    if any(wait_unresolved(w, obs) for w in waits.values()): return "insufficient-coverage"
+    if not agree_ok: return "fail-disagreement"
+    if not (equal and w_ok): return "fail-work"
+    return "pass"
 
 def self_test():
     c = {}
@@ -240,7 +291,7 @@ def self_test():
         js["verdict"] == "converged" and js["nodes"]["a"].get("same_sample") and "latency_s" not in js["nodes"]["a"])
     late = R("a", [(0.1 * i, True, "L", i >= 700, 20 if i >= 700 else None) for i in range(800)])
     c["resolution: heavier tip stored only after the delivery bound: not-delivered, not a failure"] = judge_resolution(late, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "not-delivered"
-    never = R("a", [(0.1 * i, True, "L", False, None) for i in range(100)])
+    never = R("a", [(0.1 * i, True, "L", False, None) for i in range(610)])  # 61 s: the whole delivery bound (S5; was 10 s)
     c["resolution: never stored: not-delivered"] = judge_resolution(never, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "not-delivered"
     kept = R("a", [(0.1 * i, True, "L", i >= 10, 20 if i >= 10 else None) for i in range(700)])
     c["resolution: eligible heavier tip stored, still on the lighter one for the whole bound: lighter-kept-confirmed"] = (
@@ -516,7 +567,7 @@ def self_test_r3(c, S, R, W):
     def s7a():
         r = judge_resolution(mixf, ["a"], "H", {"a": 10}, 0.0)["nodes"]["a"]; rd = r["reads"]
         return (r["verdict"] == "converged" and rd["attempts"] == r["valid"] + r["failed"] == 200 and rd["errors"] == {"TimeoutError": r["failed"]}
-                and r["failed"] > 0 and rd["first_valid_s"] == 0.0 and rd["last_valid_s"] == 19.9 and rd["max_gap_s"] == 0.2)
+                and r["failed"] == 29 and rd["first_valid_s"] == 0.0 and abs(rd["last_valid_s"] - 19.8) < 1e-6 and rd["max_gap_s"] == 0.2)  # read 199 failed
     case("S7 resolution: every node entry carries its reads (attempts, valid, failed, error kinds, first and last valid read, largest gap)", s7a)
     def s7b():
         al = R("a", [(0.1 * i, True, "H", True, 20) for i in range(5)]) + R("b", [(0.1 * i, True, "L" if i < 12 else "H", i >= 10, 20 if i >= 10 else None) for i in range(50)])
@@ -680,13 +731,29 @@ class Net:
     def __init__(self, work, seed, tid):
         self.work, self.seed, self.tid = work, seed, tid
         self.procs, self.events, self.checks, self.skew, self.relays, self.segments = {}, [], [], {}, {}, []
-        self.phase, self.last_wait = "start", {}
+        self.phase, self.last_wait, self._wacct, self._wthread = "start", {}, None, None
+        self.started, self.n_proc_events = {}, 0  # per node: the running process's start phase and time; process event count
         self.net = os.path.join(work, "net"); self.t0 = mono()
         self.acct = {l: {"attempts": 0, "valid": 0, "failed": 0, "errors": {}} for l in L}
     def t(self): return round(mono() - self.t0, 3)
-    def ev(self, what, **kw):
-        e = {"t": self.t(), "event": what}; e.update(kw); self.events.append(e)
-        print(f"  [{e['t']:8.1f}s] {what} {json.dumps(kw, default=str)[:400] if kw else ''}", flush=True)
+    def ev(self, event, **kw):
+        e = {"t": self.t(), "event": event}; e.update(kw); self.events.append(e)
+        print(f"  [{e['t']:8.1f}s] {event} {json.dumps(kw, default=str)[:400] if kw else ''}", flush=True)
+    def pev(self, event, **kw):
+        """A process event (start, stop, exited): its own event with an id `<trial>@<k>`."""
+        self.n_proc_events += 1; self.ev(event, id=f"{self.tid}@{self.n_proc_events}", **kw)
+    def _seg(self, l, p, **kw):
+        """A reorg-counter segment: one process's lifetime, labelled with the phase it STARTED in (its counters count
+        from that start) and the phase it was stopped in."""
+        st = self.started.get(l) or {}
+        seg = {"node": l, "pid": p.pid, "start_phase": st.get("phase"), "start_t": st.get("t"), "stop_phase": self.phase, "t": self.t()}
+        seg.update(kw); return seg
+    def reap(self, l):
+        """A process that exited by itself (a --stop-at miner): the same 'exited, counters not readable' segment as
+        stop() writes, and an exit event."""
+        p = self.procs.pop(l)
+        self.segments.append(self._seg(l, p, exited=p.returncode, note="counters not readable: the process had exited"))
+        self.pev("exited", node=l, pid=p.pid, returncode=p.returncode, phase=self.phase)
     def check(self, kind, **kw):
         c = {"id": f"{self.tid}#{len(self.checks) + 1}", "trial": self.tid, "type": kind, "t": self.t()}; c.update(kw)
         self.checks.append(c); self.ev(f"check {kind}", id=c["id"], verdict=kw.get("verdict")); return c
@@ -705,10 +772,17 @@ class Net:
 
     # RPC, every call counted per node
     def rpc(self, l, m, p=None, timeout=10):
-        a = self.acct[l]; a["attempts"] += 1
-        try: v = self._transport(l, m, p, timeout); a["valid"] += 1; return v
+        accts = [self.acct[l]]
+        if self._wacct is not None and threading.get_ident() == self._wthread:  # the running wait's own per-node counts
+            accts.append(self._wacct.setdefault(l, {"attempts": 0, "valid": 0, "failed": 0, "errors": {}}))
+        for a in accts: a["attempts"] += 1
+        try: v = self._transport(l, m, p, timeout)
         except Exception as e:
-            a["failed"] += 1; k = err_kind(e); a["errors"][k] = a["errors"].get(k, 0) + 1; raise
+            k = err_kind(e)
+            for a in accts: a["failed"] += 1; a["errors"][k] = a["errors"].get(k, 0) + 1
+            raise
+        for a in accts: a["valid"] += 1
+        return v
     def st(self, l): return self.rpc(l, "pocol_status")
     def tip(self, l):
         s = self.st(l); x = s["head"]
@@ -735,22 +809,34 @@ class Net:
         return total, bad
 
     # waits: attempts and errors are counted and reported, never dropped
-    def wait(self, what, pred, timeout, step=0.2):
-        """Polls pred until it holds or the bound passes; attempts and errors are kept in last_wait (and in the
-        events when the wait had errors or was not met)."""
-        t = mono(); attempts = errors = 0; kinds = {}
-        while mono() - t < timeout:
-            attempts += 1
-            try:
-                if pred():
-                    self.last_wait = {"what": what, "met": True, "attempts": attempts, "errors": kinds, "s": round(mono() - t, 2)}
-                    if errors: self.ev("wait met after errors", **self.last_wait)
-                    return True
-            except Exception as e:
-                errors += 1; k = err_kind(e); kinds[k] = kinds.get(k, 0) + 1
-            time.sleep(step)
-        self.last_wait = {"what": what, "met": False, "attempts": attempts, "errors": kinds, "s": round(mono() - t, 2), "bound_s": timeout}
-        self.ev("wait not met", **self.last_wait); return False
+    def wait(self, what, pred, timeout, step=0.2, obs=OBS):
+        """Polls pred until it holds or the bound passes. last_wait keeps the attempts, the failed and valid attempts
+        (an attempt is valid when pred returned without raising), the error kinds, the wait's coverage and largest gap
+        with no valid attempt (node_coverage at one per step_s; wait_unresolved uses them), and per node the reads made
+        by pred (attempts, valid, failed, error kinds). It is logged when the wait had errors or was not met."""
+        t = mono(); attempts = 0; kinds = {}; good = []; self._wacct, self._wthread = {}, threading.get_ident()
+        def record(met):
+            t_end = mono(); cov = node_coverage([{"t": x, "node": "w", "ok": True} for x in good], "w", t, t_end, obs["step_s"])
+            failed = sum(kinds.values())
+            self.last_wait = {"what": what, "met": met, "attempts": attempts, "failed_attempts": failed, "valid_attempts": attempts - failed,
+                              "errors": kinds, "s": round(t_end - t, 2), "coverage": cov["coverage"], "max_gap_s": cov["max_gap_s"],
+                              "per_node": self._wacct}
+            if not met: self.last_wait["bound_s"] = timeout
+            self._wacct = None
+        try:
+            while mono() - t < timeout:
+                attempts += 1
+                try:
+                    ok = pred(); good.append(mono())
+                    if ok:
+                        record(True)
+                        if kinds: self.ev("wait met after errors", **self.last_wait)
+                        return True
+                except Exception as e:
+                    k = err_kind(e); kinds[k] = kinds.get(k, 0) + 1
+                time.sleep(step)
+            record(False); self.ev("wait not met", **self.last_wait); return False
+        finally: self._wacct = None
 
     # processes
     def up(self, l):
@@ -768,8 +854,8 @@ class Net:
         if self.skew.get(l):
             env["LD_PRELOAD"] = FAKETIME_LIB; env["FAKETIME"] = f"{self.skew[l]:+g}"; env["FAKETIME_DONT_FAKE_MONOTONIC"] = "1"
         p = self._spawn(l, cmd, env)
-        self.procs[l] = p
-        self.ev("start", node=l, miner=miner, peers=list(peers), relayed=relayed, stop_at=stop_at, pid=p.pid)
+        self.procs[l] = p; self.started[l] = {"phase": self.phase, "t": self.t(), "pid": p.pid}
+        self.pev("start", node=l, pid=p.pid, phase=self.phase, miner=miner, peers=list(peers), relayed=relayed, stop_at=stop_at)
         if wait_up and not self.wait(f"{l} answers RPC", lambda: self.up(l) or p.poll() is not None, 60):
             raise RuntimeError(f"{l} did not answer RPC")
     def stop(self, ls=None):
@@ -777,17 +863,17 @@ class Net:
         for l in ls:  # reorg counters reset at a restart: read them first
             p = self.procs.get(l)
             if p is None: continue
-            if p.poll() is not None: self.segments.append({"t": self.t(), "phase": self.phase, "node": l, "exited": p.returncode, "note": "counters not readable: the process had exited"}); continue
+            if p.poll() is not None: self.segments.append(self._seg(l, p, exited=p.returncode, note="counters not readable: the process had exited")); continue
             try:
                 x = self.tip(l)
-                self.segments.append({"t": self.t(), "phase": self.phase, "node": l, "reorgs": x["reorgs"], "maxReorgDepth": x["maxReorgDepth"],
-                                      "syncSessions": x["syncSessions"], "head": short(x)})
-            except Exception as e: self.segments.append({"t": self.t(), "phase": self.phase, "node": l, "error": err_kind(e)})
+                self.segments.append(self._seg(l, p, reorgs=x["reorgs"], maxReorgDepth=x["maxReorgDepth"], syncSessions=x["syncSessions"], head=short(x)))
+            except Exception as e: self.segments.append(self._seg(l, p, error=err_kind(e)))
+        stopped = []
         for l in ls:
             p = self.procs.pop(l, None)
-            if p: self._terminate(l, p)
+            if p: self._terminate(l, p); stopped.append((l, p))
         for l in ls: self._await_ports_closed(l)
-        if ls: self.ev("stop", nodes=ls)
+        for l, p in stopped: self.pev("stop", node=l, pid=p.pid, phase=self.phase)
     def relay_port(self, dialer, listener): return RELAY0 + 4 * IDX[dialer] + IDX[listener]
     def relay(self, dialer, listener, delay=(0.0, 0.0)):
         k = (dialer, listener)
@@ -976,7 +1062,7 @@ def grow_sides(n, sides, base_h, depth):
     while len(frozen) < len(sides) and mono() - t < BOUNDS["side_depth"]:
         for k, s in enumerate(sides):
             if k in frozen or n.procs[s[0]].poll() is None: continue
-            n.procs.pop(s[0]); n.run(s[0], peers=s[1:] if len(s) > 1 else (), listen=len(s) > 1)
+            n.reap(s[0]); n.run(s[0], peers=s[1:] if len(s) > 1 else (), listen=len(s) > 1)
             frozen.add(k); n.ev("side frozen", side=s, height=n.tip(s[0])["number"])
         time.sleep(0.1)
     if len(frozen) < len(sides): raise RuntimeError("partitioned mining did not reach the target depth")
@@ -1022,9 +1108,9 @@ def resume_and_check(n, ls, miners, label):
     """#143's criterion: H = highest head when mining resumes + kSafe; every node above H + kSafe within the bound;
     one canonical (hash, stateRoot, receiptsRoot) at every height 1..H; then the miners stop and one totalWork is
     required on one snapshot (the very reading that met the wait), whose every head must equal its independently
-    computed W. One check event; each wait's attempts and errors are kept. Verdicts: pass; unresolved-not-grown
-    (mining did not reach the height: not a protocol result); insufficient-coverage (a wait ended with reads that
-    all failed); fail-disagreement / fail-work (valid reads, the criterion not met)."""
+    computed W. One check event; each wait's record is kept. Verdicts (judge_criterion): pass; unresolved-not-grown
+    (mining did not reach the height: not a protocol result); insufficient-coverage (an unmet wait that could not
+    see: wait_unresolved); fail-disagreement / fail-work (valid reads, the criterion not met)."""
     n.phase = "resume"
     top = max(n.tip(l)["number"] for l in ls); k_safe = n.st("a")["retention"]["kSafe"]; H = top + k_safe
     n.layout([ls], miners=miners)
@@ -1040,12 +1126,7 @@ def resume_and_check(n, ls, miners, label):
     equal = n.wait("one totalWork on one snapshot", one_work, BOUNDS["one_work"]); waits["one_work"] = n.last_wait
     ws = {l: n.pywork(l, seen["s"][l]["number"]) for l in ls} if equal else {}
     w_ok = equal and all(bad is None and w == seen["s"][l]["work"] for l, (w, bad) in ws.items())
-    blind = any(not wi["met"] and wi["errors"] and sum(wi["errors"].values()) >= wi["attempts"] for wi in waits.values())
-    if grown and agree and first is None and equal and w_ok: v = "pass"
-    elif not grown: v = "unresolved-not-grown"
-    elif blind: v = "insufficient-coverage"
-    elif not (agree and first is None): v = "fail-disagreement"
-    else: v = "fail-work"
+    v = judge_criterion(waits, bool(agree and first is None), equal, w_ok)
     return n.check("resume", label=label, miners=list(miners), H=H, kSafe=k_safe, grown=grown, agree_1_to_H=bool(agree and first is None),
                    first_disagreement=first, one_work_same_snapshot=equal, W_each_head_ok=w_ok, waits=waits,
                    heads={l: short(v2) for l, v2 in seen.get("s", {}).items()}, verdict=v)
@@ -1108,12 +1189,12 @@ def reconnect_and_resolve(n, tips, split, label, delay=None):
     t0 = n.t()
     for r in n.relays.values(): r.restore()
     if split["case"] == "tie":
-        known = n.wait("every node stores both tips", lambda: stored_all(n, ls, tips.values()), BOUNDS["deliver"])
+        known = n.wait("every node stores both tips", lambda: stored_all(n, ls, tips.values()), BOUNDS["deliver"]); sw = n.last_wait
         w = sample_window(n, ls, BOUNDS["observe"])
         heads = {l: w["nodes"][l]["last_head"] for l in ls}
         own = {l: next((k for k, t in tips.items() if t["hash"] == heads[l]), "other") for l in ls}
-        return n.check("tie-window", label=label, apart_before=apart, healed_s=t0, stored_both=known, stored_wait=n.last_wait,
-                       tie_choices=own, window=w, verdict=judge_tie(known, w))
+        return n.check("tie-window", label=label, apart_before=apart, healed_s=t0, stored_both=known, stored_wait=sw,
+                       tie_choices=own, window=w, verdict=judge_tie(known, w, sw))
     heavy = tips[split["heavier"]]["hash"]; light = next(t["hash"] for k, t in tips.items() if k != split["heavier"])
     res = sample_resolution(n, ls, heavy, light, next(t["work"] for k, t in tips.items() if k != split["heavier"]), t0)
     w = sample_window(n, ls, BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
@@ -1123,30 +1204,45 @@ def reconnect_and_resolve(n, tips, split, label, delay=None):
 
 def overtake(n, tips, winner_side):
     """From a reconnected tie: one node whose head is on `winner_side`'s branch restarts as a miner with no peer (so
-    its block cannot spread while it is made), mines until its head grows, stops, and restarts without mining, peered
-    through relays (t0: just before that start); the new block must be on that branch and carry more work; then every
-    node's storage and choice (the others kept running all along) and a stability window on the new tip."""
-    ls = MINERS; w_hash = tips[winner_side]["hash"]; n.phase = "overtake"
+    its block cannot spread while it is made), mines until its head grows, and stops. The tip read while it still
+    mined (`new_tip`) can be passed by one more block before SIGTERM, so the target is the head the miner persisted:
+    it restarts once without mining and with no peer (nothing can move its head), that head is read, checked to be
+    `new_tip` or a descendant of it on the chosen branch (else overtake-target-moved, unresolved), and its work is
+    recomputed here from the committed targets and compared with the old tips' work. Then it restarts without mining,
+    peered through relays (t0: just before that start), and every node's storage and choice of the target (the
+    others kept running all along) is judged, then a stability window on the target."""
+    ls = MINERS; w_hash = tips[winner_side]["hash"]; w_num = tips[winner_side]["number"]; n.phase = "overtake"
     miner = next((l for l in ls if n.tip(l)["hash"] == w_hash), None)
     if miner is None: return n.check("overtake", verdict="inconclusive", note="no node on the chosen branch")
     h0 = n.tip(miner)["number"]; old_max = max(t["work"] for t in tips.values())
     others = [l for l in ls if l != miner]
     n.stop([miner]); n.run(miner, miner=True, peers=(), listen=False)
-    grew = n.wait("the overtake miner grows (isolated)", lambda: n.tip(miner)["number"] > h0, BOUNDS["extra_block"], step=0.05)
+    grew = n.wait("the overtake miner grows (isolated)", lambda: n.tip(miner)["number"] > h0, BOUNDS["extra_block"], step=0.05); gw = n.last_wait
     t_prod = n.t(); new = n.tip(miner)
-    branch_ok = n.canon(miner, tips[winner_side]["number"]) == w_hash
+    branch_ok = n.canon(miner, w_num) == w_hash
     held_elsewhere = {l: n.blk(l, new["hash"]) is not None for l in others}
+    n.stop([miner])
+    n.run(miner, peers=(), listen=False)  # the persisted head, read with mining off and no peer
+    final = n.tip(miner)
+    on_new = final["hash"] == new["hash"] or (final["number"] > new["number"] and n.canon(miner, new["number"]) == new["hash"])
+    branch_final = n.canon(miner, w_num) == w_hash
+    w_ind, bad = n.pywork(miner, final["number"]); work_ok = bad is None and w_ind == final["work"]
+    moved = bool(grew) and not (on_new and branch_final)
     n.stop([miner]); t0 = n.t()
     for p in others: n.relay(miner, p)
     n.run(miner, peers=others, listen=True, relayed=True)
     loser = next(t["hash"] for k, t in tips.items() if k != winner_side)
-    res = sample_resolution(n, ls, new["hash"], loser, old_max, t0) if grew else {"verdict": "no-block-produced"}
-    v = judge_overtake(grew, branch_ok, new["work"], old_max, res)
+    target = final
+    if grew and not moved and work_ok: res = sample_resolution(n, ls, target["hash"], loser, old_max, t0)
+    else: res = None
+    v = judge_overtake(grew, branch_ok and branch_final, w_ind if work_ok else None, old_max, res, grow_wait=gw, target_moved=moved, work_ok=work_ok)
     w = sample_window(n, ls, BOUNDS["post_observe"]) if v == "converged" else None
-    return n.check("overtake", miner=miner, winner_side=winner_side, grew=grew, produced_s=t_prod, reconnect_start_s=t0,
-                   new_tip=short(new), new_work_over_old=new["work"] - old_max, branch_ok=branch_ok,
+    return n.check("overtake", miner=miner, winner_side=winner_side, grew=grew, grow_wait=gw, produced_s=t_prod, reconnect_start_s=t0,
+                   new_tip=short(new), target=short(target), target_moved_past_recorded=final["number"] - new["number"],
+                   target_descends_from_new_tip=on_new, target_on_chosen_branch=branch_final,
+                   target_work_independent=hex(w_ind), target_W_ok=work_ok, new_work_over_old=final["work"] - old_max, branch_ok=branch_ok,
                    held_by_others_before_reconnect=held_elsewhere, resolution=res, window=w,
-                   verdict=after_window(v, w, new["hash"]) if w else v)
+                   verdict=after_window(v, w, target["hash"]) if w else v)
 
 # ---------------------------------------------------------------------------------------------------------------
 def roles(seed, swap=False):
@@ -1156,15 +1252,26 @@ def roles(seed, swap=False):
     return lone, pair, r
 
 def trial_ref(n, seed, depth, opt):
-    base = bootstrap(n)
-    n.layout([MINERS], miners=MINERS)
-    n.wait("15 blocks past the base", lambda: min(n.tip(l)["number"] for l in MINERS) >= base["number"] + 15, BOUNDS["bootstrap"])
-    n.layout([MINERS]); n.wait("one totalWork", lambda: len({n.tip(l)["work"] for l in MINERS}) == 1, BOUNDS["sync"])
+    """No partition: every miner mines 15 blocks past the base, the miners stop, and one totalWork is required on one
+    snapshot (the reading that met the wait), whose every head must equal W computed here; every node must agree on
+    (hash, stateRoot, receiptsRoot) at 1..shared (the highest height their canonical chains share). Both waits are
+    kept in the check and judged by judge_criterion (the resume check's rule): pass, unresolved-not-grown,
+    insufficient-coverage, fail-disagreement or fail-work."""
+    base = bootstrap(n); n.phase = "reference"
+    n.layout([MINERS], miners=MINERS); waits = {}
+    n.wait("15 blocks past the base", lambda: min(n.tip(l)["number"] for l in MINERS) >= base["number"] + 15, BOUNDS["bootstrap"]); waits["grown"] = n.last_wait
+    n.layout([MINERS]); seen = {}
+    def one_work():
+        s = {l: n.tip(l) for l in MINERS}; seen["s"] = s; return len({v["work"] for v in s.values()}) == 1
+    equal = n.wait("one totalWork on one snapshot", one_work, BOUNDS["sync"]); waits["one_work"] = n.last_wait
+    ws = {l: n.pywork(l, seen["s"][l]["number"]) for l in MINERS} if equal else {}
+    w_ok = equal and all(bad is None and w == seen["s"][l]["work"] for l, (w, bad) in ws.items())
     shared = lca_height(n, MINERS); recs = full(n, MINERS, work_check=True)
     first = first_disagreement(shared, lambda i, k: n.triple(MINERS[i], k), range(3))
-    ok = first is None and all(r["W_independent_ok"] for r in recs.values())
-    n.check("reference", shared=shared, identical_1_to_shared=first is None, verdict="pass" if ok else "fail")
-    return {"base": short(base), "shared": shared, "nodes": recs, "verdict": "pass" if ok else "fail"}
+    v = judge_criterion(waits, first is None, equal, w_ok)
+    n.check("reference", shared=shared, identical_1_to_shared=first is None, first_disagreement=first, one_work_same_snapshot=equal,
+            W_each_head_ok=w_ok, waits=waits, heads={l: short(x) for l, x in seen.get("s", {}).items()}, verdict=v)
+    return {"base": short(base), "shared": shared, "nodes": recs, "verdict": v}
 
 def split_then(n, seed, depth, extra_for=None, swap=False, with_d=False):
     lone, pair, r = roles(seed, swap)
@@ -1256,18 +1363,18 @@ def trial_order(n, seed, depth, opt):
     def attach(side):
         s0 = side[0]; n.stop([s0]); n.run(s0, peers=["d"], listen=len(side) > 1); n.ev("attach to d", side=side)
     attach(sides[k0])
-    got1 = n.wait("d stores the first side's tip", lambda: n.blk("d", tips[first]["hash"]) is not None, BOUNDS["deliver"])
+    got1 = n.wait("d stores the first side's tip", lambda: n.blk("d", tips[first]["hash"]) is not None, BOUNDS["deliver"]); gw1 = n.last_wait
     d1 = n.tip("d"); t_first = n.t()
     t0 = n.t(); attach(sides[1 - k0])
     if split["case"] == "diff":
         heavy_k = split["heavier"]; light_k = next(k for k in tips if k != heavy_k)
         res = sample_resolution(n, ["d"], tips[heavy_k]["hash"], tips[light_k]["hash"], tips[light_k]["work"], t0)
-        got2 = n.wait("d stores the second side's tip", lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["deliver"])
+        got2 = n.wait("d stores the second side's tip", lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["deliver"]); gw2 = n.last_wait
         w = sample_window(n, ["d"], BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
         v = after_window(res["verdict"], w, tips[heavy_k]["hash"]) if w else res["verdict"]
     else:
-        got2 = n.wait("d stores the second side's tip", lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["deliver"])
-        res = None; w = sample_window(n, ["d"], BOUNDS["observe"]); v = judge_tie(got1 and got2, w)
+        got2 = n.wait("d stores the second side's tip", lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["deliver"]); gw2 = n.last_wait
+        res = None; w = sample_window(n, ["d"], BOUNDS["observe"]); v = judge_tie(got1 and got2, w, [gw1, gw2])
     d2 = n.tip("d")
     kids = fork_children(n, tips, base["number"], "d")
     read = all("error" not in x for x in kids.values())
@@ -1284,7 +1391,7 @@ def trial_order(n, seed, depth, opt):
                                        "met": (d2["hash"] == legacy_expect) if legacy_expect else None},
                 "expectation_rule": {"rule": rule, "met": (d2["hash"] == expect) if expect else None},
                 "d_choice": next((k for k, t in tips.items() if t["hash"] == d2["hash"]), "other")})
-    n.check("order", first=first, d_final=short(d2), resolution=res, window=w, legacy_met=rec["expectation_legacy"]["met"],
+    n.check("order", first=first, d_final=short(d2), resolution=res, window=w, stored_waits=[gw1, gw2], legacy_met=rec["expectation_legacy"]["met"],
             rule_met=rec["expectation_rule"]["met"], verdict=v)
     rec["reconnect_all"] = reconnect_and_resolve(n, tips, split, "all nodes after the order phase")
     n.close_relays()
@@ -1396,7 +1503,8 @@ def trial_deliver(n, seed, depth, opt):
         else:
             bg.stop()
             known = n.wait("d stores both tips", lambda: stored_all(n, ["d"], tips.values()), BOUNDS["deliver"])
-            w = sample_window(n, ["d"], BOUNDS["observe"]); res = {"head_series": bg.head_series(names)}; v = judge_tie(known, w)
+            res = {"head_series": bg.head_series(names), "stored_wait": n.last_wait}
+            w = sample_window(n, ["d"], BOUNDS["observe"]); v = judge_tie(known, w, res["stored_wait"])
         both = stored_all(n, ["d"], tips.values()); dt = n.tip("d")
         try:
             s.settimeout(0.2); dropped = s.recv(65536) == b""
@@ -1435,34 +1543,57 @@ def sha256_file(p):
         for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
     return h.hexdigest()
 
+def git_files_state(repo, files):
+    """For each identity file: its path relative to the repository, whether git tracks it (`git ls-files
+    --error-unmatch`; an ignored or untracked file is not tracked) and whether its content equals HEAD's blob (the
+    SHA-256 of `git show HEAD:<path>` against the file's own SHA-256). A file outside the repository is neither."""
+    rel, tracked, equal = {}, {}, {}
+    for k, p in files.items():
+        r = os.path.relpath(os.path.abspath(p), repo); rel[k] = r
+        if r == ".." or r.startswith(".." + os.sep): tracked[k] = equal[k] = False; continue
+        tracked[k] = subprocess.run(["git", "-C", repo, "ls-files", "--error-unmatch", "--", r], capture_output=True).returncode == 0
+        blob = subprocess.run(["git", "-C", repo, "show", f"HEAD:{r}"], capture_output=True) if tracked[k] else None
+        equal[k] = bool(blob and blob.returncode == 0 and hashlib.sha256(blob.stdout).hexdigest() == sha256_file(p))
+    return {"paths": rel, "tracked": tracked, "head_equal": equal}
+
+IDENTITY_RECORD_KEYS = ("harness_commit", "tool_files_dirty", "hashes", "paths", "tracked", "head_equal", "python", "platform",
+                        "pocold_build", "env", "faketime_lib", "versions")  # copied from identity() into every trial record
+
 def identity(plan_path):
-    """What this run is: the harness commit (the plan's pinned commit must be HEAD, and the tool files unchanged
-    against it), the SHA-256 of the runner, the summary tool, the plan and the node binary, tool versions and the
+    """What this run is: the harness commit (HEAD), the SHA-256 of the runner, the summary tool, the plan, devnet.py,
+    e2e_devnet.py and the node binary, and for each of those five files its path, whether git tracks it and whether it
+    equals HEAD's blob (git_files_state; tool_files_dirty = any is untracked or differs), tool versions and the
     environment settings that change behaviour."""
     repo = os.path.dirname(os.path.dirname(ROOT))
     git = lambda *a: subprocess.run(["git", "-C", repo] + list(a), capture_output=True, text=True).stdout.strip()
     files = {"runner": os.path.abspath(__file__), "summary": os.path.join(HERE, "convergence_study_summary.py"),
              "plan": os.path.abspath(plan_path), "devnet_py": os.path.join(HERE, "devnet.py"), "e2e_wire": os.path.join(ROOT, "tests", "e2e_devnet.py")}
     hashes = {k: sha256_file(p) for k, p in files.items()}; hashes["pocold"] = sha256_file(dn.BIN)
-    rel = {k: os.path.relpath(p, repo) for k, p in files.items()}
-    dirty = git("status", "--porcelain", "--", *rel.values()) if not any(p.startswith("..") for p in rel.values()) else "outside"
+    st = git_files_state(repo, files)
+    dirty = not (all(st["tracked"].values()) and all(st["head_equal"].values()))
     build = json.loads(subprocess.check_output([dn.BIN, "build-info"], text=True))
-    return {"harness_commit": git("rev-parse", "HEAD"), "tool_files_dirty": bool(dirty), "hashes": hashes, "paths": rel,
+    return {"harness_commit": git("rev-parse", "HEAD"), "tool_files_dirty": dirty, "hashes": hashes, **st,
             "python": platform.python_version(), "platform": platform.platform(terse=True), "pocold_build": {k: build.get(k) for k in ("version", "protocolVersion", "commit", "sourceCommit", "consensusSourcesSha256")},
             "env": {k: os.environ.get(k) for k in ("POCOLD_RUN_ARGS", "POCOL_DISCOVERY", "POCOL_K_SAFE")}, "faketime_lib": os.path.exists(FAKETIME_LIB),
             "versions": {"git": subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip(),
                          "libfaketime": subprocess.run(["dpkg-query", "-W", "-f=${Version}", "libfaketime"], capture_output=True, text=True).stdout.strip() or None}}
 
 def check_plan(plan, ident=None):
-    """The plan must carry exactly the bounds, the observation rule, the outcome classes, the delivery orders and the
-    network arguments compiled here; a formal plan must also name the node binary being used (its SHA-256) and lie
-    inside the repository, so that its own hash and cleanliness are checked against the commit. The trial list is the
-    plan's: its hash is in every record, and a formal plan must be unmodified against the commit."""
+    """The plan must carry exactly the bounds, the observation rule, the outcome classes (the verdict table), the
+    delivery orders and the network arguments compiled here. A formal plan must also name the node binary being used
+    (its SHA-256), lie inside the repository, and every identity file (runner, summary, plan, devnet.py,
+    e2e_devnet.py) must be tracked by git and equal HEAD's blob: so the trial list, whose hash is in every record, is
+    the committed one."""
     bad = [k for k, v in (("bounds_s", BOUNDS), ("observation", OBS), ("outcomes", OUTCOMES), ("delivery_orders", DELIVERY_ORDERS), ("net_args", NET_ARGS)) if plan.get(k) != v]
     if ident is not None and plan.get("formal"):
         if (plan.get("node_binary") or {}).get("sha256") != ident["hashes"]["pocold"]: bad.append("node_binary.sha256")
         if ident["paths"]["plan"].startswith(".."): bad.append("plan outside the repository")
-        if ident["tool_files_dirty"] or not ident["harness_commit"]: bad.append("tool files differ from the commit")
+        untracked = sorted(k for k, v in (ident.get("tracked") or {}).items() if not v)
+        differs = sorted(k for k, v in (ident.get("head_equal") or {}).items() if not v and k not in untracked)
+        if untracked: bad.append(f"not tracked by git: {', '.join(untracked)}")
+        if differs: bad.append(f"differs from HEAD: {', '.join(differs)}")
+        if not ident.get("tracked") or not ident.get("head_equal") or not ident["harness_commit"]: bad.append("identity files not checked against HEAD")
+        elif ident["tool_files_dirty"] and not (untracked or differs): bad.append("tool files differ from the commit")
     return bad
 
 def main():
@@ -1480,11 +1611,12 @@ def main():
         if os.path.exists(work): shutil.rmtree(work)
         print(f"== trial {tid}", flush=True); n = Net(work, spec["seed"], tid); t = mono(); wall = time.time()
         rec = {"id": tid, "batch": batch, "kind": spec["kind"], "seed": spec["seed"], "depth_target": spec["depth"], "options": spec.get("options", {}),
-               "started_unix": round(wall, 1), **{k: ident[k] for k in ("harness_commit", "tool_files_dirty", "hashes", "python", "platform", "pocold_build", "env", "faketime_lib", "versions")},
+               "started_unix": round(wall, 1), **{k: ident[k] for k in IDENTITY_RECORD_KEYS},
                "net_args": NET_ARGS, "bounds_s": BOUNDS, "observation": OBS, "ports": {"rpc0": RPC0, "p2p0": P2P0, "relay0": RELAY0}}
         rec.update(run_trial(n, spec))
         after = identity(plan_path)
         rec["hashes_unchanged_after"] = after["hashes"] == ident["hashes"] and after["harness_commit"] == ident["harness_commit"]
+        rec["head_equal_after"] = after["head_equal"]
         rec["checks"] = n.checks; rec["events"] = n.events; rec["counter_segments"] = n.segments; rec["rpc_accounting"] = n.acct
         rec["elapsed_s"] = round(mono() - t, 1)
         with open(os.path.join(out, "results.jsonl"), "a") as f: f.write(json.dumps(rec, default=str) + "\n")
