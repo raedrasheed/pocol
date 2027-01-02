@@ -228,8 +228,8 @@ Measured before and after (the old code from `817c54e4`, the new from this branc
 | `00` + largest U256 amount | 81 | accepted, U256 max | `length` | refused |
 
 On `ddc197ba`: `test_android_jni.py` ran 10 tests with 2 failures and 1 error (its harness does not compile without
-`MAX_AMOUNT_CHARS`); the WPF tests do not compile (no `Wallet.Pasted`, no `MaxAmountChars`); the emulator tests compile
-and fail at run time. After the fixes: `test_android_jni.py` 22 tests OK, `test_android_presence.py` 15 OK,
+`MAX_AMOUNT_CHARS`); the WPF tests do not compile (no `Wallet.Pasted`, no `MaxAmountChars`); the emulator tests compile,
+and their new checks would fail at run time (not run here: the emulator runs only in CI). After the fixes: `test_android_jni.py` 22 tests OK, `test_android_presence.py` 15 OK,
 `test_windows_presence_text.py` 3 OK, `WalletUxTests.Amounts` PASS under Mono from the real sources, the Windows app,
 WPF tests and screenshot program compile as C# 5 against .NET Framework 4.8, the app and emulator tests compile against
 android.jar, and the engine's `cargo test --release --lib` passes (344 tests). The WPF paste and the emulator and WPF language
