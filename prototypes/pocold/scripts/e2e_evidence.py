@@ -97,8 +97,9 @@ def redact_pairs(text):
         if s < pos:
             continue
         word = w.group()
-        m = PAIR_VALUE.match(text, e) if PAIR_NAME.search(word) or PAIR_NAME_END.search(word) else None
-        if m is None and text[e:e + 1] in (' ', '-') and PAIR_KEY.match(text, e + 1) and PAIR_SPLIT_END.search(word):
+        # each pattern character matches one character, so a name that ends the word lies in its last 10 (7) characters
+        m = PAIR_VALUE.match(text, e) if PAIR_NAME.search(word) or PAIR_NAME_END.search(word[-10:]) else None
+        if m is None and text[e:e + 1] in (' ', '-') and PAIR_KEY.match(text, e + 1) and PAIR_SPLIT_END.search(word[-7:]):
             m = PAIR_VALUE.match(text, PAIR_WORD.match(text, e + 1).end())
         if m:
             out += [text[pos:m.start(1)], '[REDACTED]']
@@ -421,7 +422,8 @@ def self_test():
              'http', 'git+ssh', '://', 'u', '@', '/', '.', '+', '1', '\u00e9']
     samples = ['private key=1', 'api-key: "a b"', 'secret"= v', 'x_apikey_y=1 z', 'PASSWORD\t:\t\'q\'', 'private  key=1',
                'a.b-http://u:p@h', '-http://u:p@x', '1http://u:p@x', '\u00e9http://u:p@x', 'x.://u:p@y', 'h://u:p@x://v:w@y',
-               'secret="x"token=2 secret=', 'api key', 'private-keyed=v', 'tokens=1 mytoken=2 \u212aEY=3']
+               'secret="x"token=2 secret=', 'api key', 'private-keyed=v', 'tokens=1 mytoken=2 \u212aEY=3',
+               'my_private_key=abc PRIVATE_KEY: x']
     samples += [''.join(rng.choice(parts) for _ in range(rng.randrange(1, 12))) for _ in range(6000)]
     pick = lambda alphabet, k: ''.join(rng.choice(alphabet) for _ in range(rng.randrange(k)))
     samples += [pick(' (.-+_a1\u00e9', 4) + pick('ahZ9+.-_\u212a\u017f\u00e9', 7) + rng.choice(['://', '://', ':/'])
@@ -529,6 +531,19 @@ def self_test():
             ('ab:2001:db8:0:1:2:3:4:5 end', f'{R} end'),
             # a 5-digit ':N' cannot be a group: it stays a port; a 1-digit one could be, so it is hidden
             ('fe80::1:2:3:4:5:6:9 and 2001:db8:0:0:1:2:3:4:65535', f'{R} and {R}:65535'),
+        ],
+        # each clause of the proof with a case it alone decides (mutation run, 2027-01-02): Rust syntax needs a letter
+        # on its left and an empty R, a '>' a letter on its right and a start after the text's first character, a chain
+        # '::' and a letter on its side; the left and right identifiers must hold g-z; a non-ASCII letter glues nothing
+        'a reading kept only by the clause that proves it': [
+            ('allow [fd00::*] and fd00::{a,b} <td>hostfd00::beef</td>', f'allow [{R}*] and {R}{{a,b}} <td>host{R}</td>'),
+            ('allow x_fd00::* and y_fd00::{a}', f'allow x_{R}* and y_{R}{{a}}'),
+            ('->::cafe_x', f'->{R}_x'),
+            ('::cafez <peer>', f'{R}z <peer>'),  # a '>' at the text's end is no '>' before the candidate
+            ('peer ::cafez:30303 x ::cafe_z::y log::x_fd00:: up id:Node:: up', f'peer {R}z:30303 x {R}_z::y log::x_{R} up id:No{R} up'),
+            ('x fd00::beefy::run Self::Key::de end \u00f1::cafez', f'x {R}y::run Self::Key{R} end \u00f1{R}z'),
+            # a label reading that ends past the whole run's bare reading; a 4-digit ':N' could be a group
+            ('1:2:3:4:5:6:7:8:: x fe80::1:2:3:4:5:6:8080 ok', f'{R} x {R} ok'),
         ],
         'an address and a proven Rust path on one line: the address redacted, the path kept': [
             ('Vec::<u8> dial fd00::beefy, std::{io} peerfd00:: up', f'Vec::<u8> dial {R}y, std::{{io}} peer{R} up'),
