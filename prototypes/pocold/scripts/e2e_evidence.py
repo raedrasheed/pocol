@@ -60,11 +60,66 @@ IPV4_CANDIDATE = re.compile(r'(?<!\d)(?<!\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)
 IPV6_CANDIDATE = re.compile(r'(?<![0-9A-Fa-f:.])[0-9A-Fa-f:.]+(?:%[\w.-]+)?')
 # PAIR: the `\w*`-led names start at a word boundary. A match of one inside a word also matches from the word's start
 # (`\w*` takes the letters before it), so the matches are the same; without the `\b` each position inside a long word run
-# rescanned it, quadratic (2027-01-01).
+# rescanned it, quadratic (2027-01-01). PAIR and USERINFO are the reference definitions: `redact_pairs` and
+# `redact_userinfo` apply them in linear time (below), and the self-test compares the two on short texts.
 PAIR = re.compile(r'(?i)((?:\b\w*secret\w*|\b\w*private[ _-]?key\w*|passw(?:or)?d\w*|passphrase|mnemonic|\b\w*token|api[ _-]?key\w*)["\']?[ \t]*[:=][ \t]*)("[^"\n]*"|\'[^\'\n]*\'|[^\s"\',}]+)')
 BEARER = re.compile(r'(?i)\b((?:bearer|basic)[ \t]+)([A-Za-z0-9._~+/=-]+)')
 COOKIE = re.compile(r'(?i)\b((?:set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)')
 USERINFO = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@:]+:[^/\s@]+@')
+# PAIR one word at a time (owner decision 2027-01-02). PAIR's `\w*` after a key word rescanned the rest of the word at
+# each of the word's occurrences of it ('secret' * N: quadratic), and Python before 3.11 has no possessive quantifier.
+# What follows a name in PAIR (a quote, blank, ':' or '=') is never a word character, so a name always ends where its
+# word ends, or, for 'private key' and 'api key' written with ' ' or '-', where the next word (led by 'key') ends; and
+# the rest of the match (separator and value) depends on that end alone. So a word matches if it holds secret,
+# private[_]key, passw[or]d or api[_]key, or ends in token, passphrase or mnemonic, and the separator and a value
+# follow it; else if it ends in 'private' or 'api', a ' ' or '-' and a word led by 'key' follow, and then the separator
+# and a value. Words inside a replaced value are skipped, as PAIR resumes after it. Each word is searched a bounded
+# number of times, and a value's scan ends at its quote or line end, which no later failing value can reuse: linear.
+PAIR_WORD = re.compile(r'\w+')
+PAIR_NAME = re.compile(r'(?i)secret|private_?key|passw(?:or)?d|api_?key')
+PAIR_NAME_END = re.compile(r'(?i)(?:token|passphrase|mnemonic)\Z')
+PAIR_SPLIT_END = re.compile(r'(?i)(?:private|api)\Z')
+PAIR_KEY = re.compile(r'(?i)key')
+PAIR_VALUE = re.compile(r'["\']?[ \t]*[:=][ \t]*("[^"\n]*"|\'[^\'\n]*\'|[^\s"\',}]+)')
+# USERINFO one scheme run at a time: USERINFO rescanned a run of letters, digits and '+.-' from each letter after a
+# '.', '-' or '+' ('a.' * N: quadratic, on main too). Its scheme must run to the end of the maximal such run (':' is
+# not in it), so the run is followed by '://' and a user:password@, and holds a letter at a word start.
+SCHEME_RUN = re.compile(r'(?i)[a-z0-9+.-]+')
+SCHEME_START = re.compile(r'(?i)\b[a-z]')
+USER_PASSWORD = re.compile(r'://[^/\s@:]+:[^/\s@]+@')
+
+
+def redact_pairs(text):
+    """PAIR.subn(group 1 + '[REDACTED]', text), in linear time: (the text, the number of values replaced)."""
+    out, pos, n = [], 0, 0
+    for w in PAIR_WORD.finditer(text):
+        s, e = w.span()
+        if s < pos:
+            continue
+        word = w.group()
+        m = PAIR_VALUE.match(text, e) if PAIR_NAME.search(word) or PAIR_NAME_END.search(word) else None
+        if m is None and text[e:e + 1] in (' ', '-') and PAIR_KEY.match(text, e + 1) and PAIR_SPLIT_END.search(word):
+            m = PAIR_VALUE.match(text, PAIR_WORD.match(text, e + 1).end())
+        if m:
+            out += [text[pos:m.start(1)], '[REDACTED]']
+            pos = m.end()
+            n += 1
+    return ''.join(out) + text[pos:], n
+
+
+def redact_userinfo(text):
+    """USERINFO.subn(group 1 + '[REDACTED]@', text), in linear time: (the text, the number of credentials replaced)."""
+    out, pos, n = [], 0, 0
+    for r in SCHEME_RUN.finditer(text):
+        s, e = r.span()
+        if s < pos or text[e:e + 3] != '://':
+            continue
+        m = USER_PASSWORD.match(text, e)
+        if m and SCHEME_START.search(text, s, e):
+            out += [text[pos:e + 3], '[REDACTED]@']
+            pos = m.end()
+            n += 1
+    return ''.join(out) + text[pos:], n
 
 
 def secrets_of(root):
@@ -191,10 +246,10 @@ def redact(text, secrets):
         if v in text or v.lower() in text.lower():
             text = re.sub(re.escape(v), '[REDACTED]', text, flags=re.I)
             hit = True
-    text, n = PAIR.subn(lambda m: m.group(1) + '[REDACTED]', text)
+    text, n = redact_pairs(text)
     text, b = BEARER.subn(lambda m: m.group(1) + '[REDACTED]', text)
     text, c = COOKIE.subn(lambda m: m.group(1) + '[REDACTED]', text)
-    text, u = USERINFO.subn(lambda m: m.group(1) + '[REDACTED]@', text)
+    text, u = redact_userinfo(text)
     found = []
 
     def address(m):
@@ -357,6 +412,24 @@ def self_test():
                 if best[k] > cap:
                     return False
         return best[1] < 24 * max(best[0], 1e-4)
+    # The linear scanners give exactly what their reference patterns give, on short texts where the patterns are fast:
+    # fixed edge cases and seeded random joins of the names, separators, values and the characters that fold to them.
+    import random
+    rng = random.Random(20270102)
+    parts = ['secret', 'Private', 'private', 'key', 'KEY', 'api', 'passwd', 'password', 'passphrase', 'mnemonic', 'token',
+             'x', '_', ' ', '-', '=', ':', '"', "'", '\t', ',', '}', '\n', 'v', '\u017f', '\u212a',
+             'http', 'git+ssh', '://', 'u', '@', '/', '.', '+', '1', '\u00e9']
+    samples = ['private key=1', 'api-key: "a b"', 'secret"= v', 'x_apikey_y=1 z', 'PASSWORD\t:\t\'q\'', 'private  key=1',
+               'a.b-http://u:p@h', '-http://u:p@x', '1http://u:p@x', '\u00e9http://u:p@x', 'x.://u:p@y', 'h://u:p@x://v:w@y',
+               'secret="x"token=2 secret=', 'api key', 'private-keyed=v', 'tokens=1 mytoken=2 \u212aEY=3']
+    samples += [''.join(rng.choice(parts) for _ in range(rng.randrange(1, 12))) for _ in range(6000)]
+    pick = lambda alphabet, k: ''.join(rng.choice(alphabet) for _ in range(rng.randrange(k)))
+    samples += [pick(' (.-+_a1\u00e9', 4) + pick('ahZ9+.-_\u212a\u017f\u00e9', 7) + rng.choice(['://', '://', ':/'])
+                + 'u' + pick('u1.-%', 4) + rng.choice(['', '', ':', '@', '/', ' ']) + rng.choice([':', ':', '']) + pick('p1.-:', 4)
+                + rng.choice(['', '', '@', '/', ' ']) + rng.choice(['@', '@', '']) + pick('h./ @', 4)
+                for _ in range(3000)]
+    same = all(redact_pairs(s) == PAIR.subn(lambda m: m.group(1) + '[REDACTED]', s)
+               and redact_userinfo(s) == USERINFO.subn(lambda m: m.group(1) + '[REDACTED]@', s) for s in samples)
     growth = {u: growth_ok(u) for u in ('secret', 'privatekey', 'apikey', 'passwd', 'password', 'private_key',
                                         'SecretPasswdApiKeyPrivateKeyToken', 'a.', 'x-', 'k+')}
     with open(os.path.join(small, 'out', 'run-s', 'n.log'), 'rb') as f:
@@ -516,6 +589,7 @@ def self_test():
             b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: Sha256::digest to [[REDACTED-IP]]:30303\n' in blob,
         'linear on long colon, hex and word runs': linear,
         'linear on a key word repeated in one word, and on letters joined by ".", "-" or "+"': all(growth.values()),
+        'the linear pair and URL-credential scanners give what PAIR and USERINFO give': same,
         'the packaged artifact (zipped, deflated and stored) holds no ambiguous address fragment and keeps the proven paths': zipped,
         **line_checks,
     }
