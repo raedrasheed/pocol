@@ -358,9 +358,254 @@ def self_test():
     c["summary: a trial-level no-split and a tool error are unresolved, and a trial with no split is not counted as a tie"] = (
         "tie-d1-s9" in so["totals"]["unresolved_trials"] and "tie-d1-s8#1" in so["totals"]["unresolved_checks"]
         and so["totals"]["by_case"].get("tie") is None and so["totals"]["by_case"].get("none") == 2)
+    c_err = self_test_r3(c, S, R, W)
     ok = all(c.values())
-    print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "convergence_study --self-test", "checks": c}))
+    print(json.dumps({"result": "PASS" if ok else "FAIL", "scope": "convergence_study --self-test", "checks": c,
+                      **({"case_errors": c_err} if c_err else {})}))
     return 0 if ok else 1
+
+
+def self_test_r3(c, S, R, W):
+    """Third review of round 2 (2027-01-02, findings S1-S9 on d769e5b5): each case was committed failing, before its
+    fix. The network cases run on FakeNet (no process, no socket) with short bounds, restored afterwards."""
+    import ast, contextlib, csv, io, re, tempfile
+    errs = {}
+    def case(name, fn):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()): c[name] = bool(fn())
+        except Exception as e: c[name] = False; errs[name] = err_kind(e)
+    @contextlib.contextmanager
+    def quick(**b):
+        old = dict(BOUNDS); BOUNDS.update(b)
+        try: yield
+        finally: BOUNDS.clear(); BOUNDS.update(old)
+    @contextlib.contextmanager
+    def patched(name, fn):
+        g = globals(); old = g[name]; g[name] = fn
+        try: yield
+        finally: g[name] = old
+    blind = {"met": False, "attempts": 300, "errors": {"URLError": 300}, "s": 60.0, "bound_s": 60}
+    met = {"met": True, "attempts": 3, "errors": {}, "s": 0.6}
+    # N1 (found while writing S1's case): a wait that is not met, or met after errors, must be logged, not raise
+    def n1():
+        f = FakeNet("tie-d1-s1"); f.run("a"); n_ok = [0]
+        def flaky():
+            n_ok[0] += 1
+            if n_ok[0] < 3: raise ConnectionRefusedError()
+            return True
+        unmet = f.wait("never", lambda: False, 0.2, step=0.05) is False and f.last_wait["met"] is False
+        after = f.wait("after errors", flaky, 1.0, step=0.05) is True and f.last_wait["errors"] == {"ConnectionRefusedError": 2}
+        logged = [e["event"] for e in f.events if e["event"].startswith("wait")] == ["wait not met", "wait met after errors"]
+        return unmet and after and logged and [e["what"] for e in f.events if e["event"].startswith("wait")] == ["never", "after errors"]
+    case("N1 wait: an unmet wait and a wait met after errors are logged with their name, without raising", n1)
+    # S1: the reference check keeps its waits
+    def ref_case(grow, c_same=False):
+        f = FakeNet("ref-d0-s1"); f.sync = False; prev = "G"
+        for k in range(1, 6): prev = f.add(f"g{k}", prev)
+        f.add("A", "g5", 1); f.add("B", "g5", 2)
+        for l in MINERS: f.give(l, "g5")
+        f.give("a", "B"); f.give("b", "B"); f.give("c", "B" if c_same else "A")
+        base = {"hash": "g5", "number": 5 - (30 if grow else 0), "work": 5}
+        with quick(bootstrap=0.3, sync=0.3), patched("bootstrap", lambda n, **k: base): rec = trial_ref(f, 1, 0, {})
+        return rec, f.checks[-1]
+    def s1a():
+        rec, ck = ref_case(False)
+        return rec["verdict"] == ck["verdict"] == "unresolved-not-grown" and ck["waits"]["grown"]["met"] is False
+    case("S1 reference: mining never reached base + 15: unresolved-not-grown, not pass", s1a)
+    def s1b():
+        rec, ck = ref_case(True)
+        return rec["verdict"] == ck["verdict"] == "fail-work" and ck["waits"]["one_work"]["met"] is False
+    case("S1 reference: node c stays on a lighter tip for the whole one-totalWork bound: fail-work, not pass", s1b)
+    def s1c():
+        rec, ck = ref_case(True, c_same=True)
+        return ck["verdict"] == "pass" and {l: h.split(":")[1] for l, h in ck["heads"].items()} == {l: "B" for l in MINERS}
+    case("S1 reference: judged on the snapshot that met the one-totalWork wait, whose heads are recorded", s1c)
+    case("S1 criterion: a one-totalWork wait whose every read failed is insufficient coverage, not fail-work",
+         lambda: judge_criterion({"grown": met, "one_work": blind}, True, False, False) == "insufficient-coverage"
+         and judge_criterion({"grown": met, "one_work": met}, True, True, True) == "pass")
+    # S2: one verdict table for the runner and the summary
+    fr = {"id": "ref-d0-s1", "batch": "f", "kind": "ref", "seed": 1, "depth_target": 0, "harness_commit": "x", "hashes": {"runner": "h"},
+          "verdict": "fail", "checks": [{"id": "ref-d0-s1#1", "trial": "ref-d0-s1", "type": "reference", "verdict": "fail"}]}
+    fplan = {"batches": {"f": [{"id": "ref-d0-s1"}]}}
+    def s2a():
+        sm = S.summarize([fr], fplan, "f")
+        return sm["problems"]["unknown_verdicts"] == ["ref-d0-s1", "ref-d0-s1#1"] and S.exit_status(sm) == 1
+    case("S2 summary: a verdict outside the shared table ('fail') is a problem and sets a non-zero exit status", s2a)
+    def s2b():
+        vs = [v for vs in OUTCOMES.values() for v in vs]
+        return len(vs) == len(set(vs)) and all(S.verdict_class(v) == outcome_class(v) != "unknown" for v in vs) and outcome_class("fail") == "unknown"
+    case("S2 summary and runner classify through one table, each verdict in one class; 'fail' is in none", s2b)
+    def s2c():
+        r = dict(fr, verdict="fail-work", checks=[dict(fr["checks"][0], verdict="fail-work")])
+        sm = S.summarize([r], fplan, "f")
+        return sm["totals"]["concern_checks"] == ["ref-d0-s1#1"] and sm["totals"]["checks_by_class"] == {"concern": 1} and S.exit_status(sm) == 0
+    case("S2 summary: a failed reference (fail-work) is a concern check, counted by class", s2c)
+    # S3: the overtake target is the head the miner persisted
+    def ot_case(variant):
+        f = FakeNet("tie-d1-s1"); f.sync = False; prev = "G"
+        for k in range(1, 4): prev = f.add(f"g{k}", prev)
+        f.add("A", "g3"); f.add("B", "g3")
+        for l in MINERS: f.run(l)
+        for l in MINERS: f.give(l, "A" if l == "a" else "B"); f.give(l, "B" if l == "a" else "A")
+        f.sync = True
+        tips = {"a": {"hash": "A", "number": 4, "work": 4}, "bc": {"hash": "B", "number": 4, "work": 4}}
+        def on_run(net, l, miner, stop_at, peers):
+            if miner and l == "a": net.give("a", net.add("H", net.head["a"]))
+        def on_term(net, l, p):  # a second block made between the tip read and SIGTERM
+            if l == "a" and net.mining.get("a") and "H" in net.blocks and "C" not in net.blocks:
+                if variant == "child": net.give("a", net.add("C", "H"))
+                elif variant == "other": net.give("a", net.add("C", "B", 3))
+        f.on_run, f.on_terminate = on_run, on_term
+        with quick(deliver=1.0, converge=1.0, post_observe=0.5, extra_block=2.0): return overtake(f, tips, "a")
+    def s3a():
+        ck = ot_case("child")
+        return ck["verdict"] == "converged" and ck["target"].startswith("6:C") and ck["target_moved_past_recorded"] == 1
+    case("S3 overtake: a second block before SIGTERM: the persisted child is the target, converged, not lighter-kept-confirmed", s3a)
+    case("S3 overtake: a persisted head off the recorded tip's branch: overtake-target-moved, unresolved",
+         lambda: ot_case("other")["verdict"] == "overtake-target-moved")
+    case("S3 overtake: no second block: the recorded tip is the target, converged",
+         lambda: (lambda ck: ck["verdict"] == "converged" and ck["target"].startswith("5:H") and ck["target_moved_past_recorded"] == 0)(ot_case("none")))
+    # S5: not-delivered and no-block-produced only with coverage
+    out = R("a", [(0.0, True, "L", False, None)] + [(0.1 * i, False, None, None, None) for i in range(1, 1000)])
+    case("S5 resolution: one valid read at t0 then a total outage is insufficient coverage, not not-delivered",
+         lambda: judge_resolution(out, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "insufficient-coverage")
+    short10 = R("a", [(0.1 * i, True, "L", False, None) for i in range(100)])
+    case("S5 resolution: valid reads over only 10 s of the 60 s delivery bound do not show non-delivery",
+         lambda: judge_resolution(short10, ["a"], "H", {"a": 10}, 0.0)["verdict"] == "insufficient-coverage")
+    case("S5 tie: a storage wait whose every read failed is insufficient coverage, not not-delivered",
+         lambda: judge_tie(False, {"verdict": "stable"}, blind) == "insufficient-coverage"
+         and judge_tie(False, {"verdict": "stable"}, {"met": False, "attempts": 300, "errors": {}, "s": 60.0}) == "not-delivered")
+    case("S5 overtake: a growth wait whose every read failed is insufficient coverage, not no-block-produced",
+         lambda: judge_overtake(False, True, 5, 4, {"verdict": "converged"}, grow_wait=blind) == "insufficient-coverage"
+         and judge_overtake(False, True, 5, 4, {"verdict": "converged"}, grow_wait=dict(blind, errors={})) == "no-block-produced")
+    poor = {"met": False, "attempts": 300, "errors": {"TimeoutError": 100}, "s": 60.0, "bound_s": 60, "coverage": 0.5, "max_gap_s": 10.0}
+    case("S5 wait: an unmet wait with coverage below the minimum or a gap above the maximum is unresolved",
+         lambda: wait_unresolved(poor) and wait_unresolved(dict(poor, coverage=1.0)) and not wait_unresolved(dict(poor, coverage=1.0, max_gap_s=0.5, errors={}))
+         and not wait_unresolved(met) and wait_unresolved(blind))
+    # S6: counter segments carry their start phase
+    def s6a():
+        f = FakeNet("tie-d1-s1"); f.phase = "bootstrap"; f.run("a"); f.reorg_n["a"] = 1; f.phase = "split"; f.stop(["a"])
+        sg = f.segments[-1]
+        return sg["start_phase"] == "bootstrap" and sg["stop_phase"] == "split" and "start_t" in sg and sg["reorgs"] == 1 and "phase" not in sg
+    case("S6 segment: labelled with the phase its process started in (and the phase it stopped in)", s6a)
+    def s6b():
+        rec = {"id": "tie-d1-s1", "kind": "tie", "seed": 1, "depth_target": 1, "counter_segments": [
+            {"node": "a", "start_phase": "bootstrap", "stop_phase": "split", "reorgs": 1, "maxReorgDepth": 1},
+            {"node": "a", "start_phase": "heal", "stop_phase": "heal", "reorgs": 2, "maxReorgDepth": 3}]}
+        row = S.trial_row(rec); return row["reorgs_after_bootstrap"] == 2 and row["max_reorg_depth_after_bootstrap"] == 3
+    case("S6 summary: reorgs of a process started in bootstrap are not counted after bootstrap", s6b)
+    def s6c():
+        f = FakeNet("tie-d1-s1"); f.sync = False; prev = "G"
+        for k in range(1, 6): prev = f.add(f"g{k}", prev)
+        for l in MINERS: f.run(l); f.give(l, "g5")
+        f.sync = True
+        def on_run(net, l, miner, stop_at, peers):
+            if stop_at is not None:
+                h = net.head[l]
+                while net.blocks[h][0] < stop_at: h = net.add(f"{l}{net.blocks[h][0] + 1}", h)
+                net.give(l, h); net.procs[l].returncode = 0
+        f.on_run = on_run
+        with quick(side_agree=1.0): grow_sides(f, [["a"], ["b", "c"]], 5, [1, 1])
+        ex = [s for s in f.segments if s.get("exited") == 0]
+        evs = [e for e in f.events if e["event"] == "exited"]
+        return (sorted(s["node"] for s in ex) == ["a", "b"] and all(s["start_phase"] == "split" and "counters not readable" in s["note"] for s in ex)
+                and sorted(e["node"] for e in evs) == ["a", "b"] and all(e.get("id") for e in evs))
+    case("S6 grow_sides: a --stop-at miner that exits by itself leaves an 'exited, counters not readable' segment and event", s6c)
+    # S7: per-node read accounting
+    mixf = R("a", [(0.1 * i, i % 7 != 3, "L" if i < 12 else "H", i >= 10, 20 if i >= 10 else None) for i in range(200)])
+    def s7a():
+        r = judge_resolution(mixf, ["a"], "H", {"a": 10}, 0.0)["nodes"]["a"]; rd = r["reads"]
+        return (r["verdict"] == "converged" and rd["attempts"] == r["valid"] + r["failed"] == 200 and rd["errors"] == {"TimeoutError": r["failed"]}
+                and r["failed"] > 0 and rd["first_valid_s"] == 0.0 and rd["last_valid_s"] == 19.9 and rd["max_gap_s"] == 0.2)
+    case("S7 resolution: every node entry carries its reads (attempts, valid, failed, error kinds, first and last valid read, largest gap)", s7a)
+    def s7b():
+        al = R("a", [(0.1 * i, True, "H", True, 20) for i in range(5)]) + R("b", [(0.1 * i, True, "L" if i < 12 else "H", i >= 10, 20 if i >= 10 else None) for i in range(50)])
+        j = judge_resolution(al, ["a", "b"], "H", {"a": 10, "b": 10}, 0.0); a = j["nodes"]["a"]
+        return (j["verdict"] == "converged" and a["verdict"] == "already-on-heavier" and "latency_bound_s" not in a and "same_sample" not in a
+                and "latency_s" not in a and j["nodes"]["b"]["verdict"] == "converged")
+    case("S7 resolution: a node already on the heavier tip at its first valid read is already-on-heavier, with no latency bound", s7b)
+    def s7c():
+        f = FakeNet("tie-d1-s1")
+        for l in ("a", "b"): f.run(l)
+        f.fail = {"b"}
+        f.wait("both answer", lambda: all(f.tip(l)["number"] >= 0 for l in ("a", "b")), 0.3, step=0.05)
+        w = f.last_wait; pn = w.get("per_node") or {}
+        return (pn["a"]["valid"] > 0 and pn["b"]["failed"] > 0 and pn["b"]["valid"] == 0 and pn["b"]["errors"] == {"ConnectionRefusedError": pn["b"]["failed"]}
+                and w["coverage"] == 0.0 and w["valid_attempts"] == 0 and wait_unresolved(w))
+    case("S7 wait: per-node attempts, valid and failed reads and error kinds, and the wait's own coverage", s7c)
+    # S8: process events with ids, exported by the summary
+    def s8a():
+        f = FakeNet("tie-d1-s1"); f.run("a"); f.run("b", peers=["a"]); f.stop(["a", "b"]); f.run("a")
+        pe = [e for e in f.events if e["event"] in ("start", "stop", "exited")]
+        return [e.get("id") for e in pe] == [f"tie-d1-s1@{k}" for k in range(1, 6)] and [e.get("node") for e in pe] == ["a", "b", "a", "b", "a"]
+    case("S8 events: every process start and stop is its own event, with an id <trial>@<k> and its node", s8a)
+    def s8b():
+        f = FakeNet("tie-d1-s1"); f.run("a"); f.stop(["a"])
+        rec = {"id": "tie-d1-s1", "batch": "e", "kind": "tie", "seed": 1, "depth_target": 1, "harness_commit": "x", "hashes": {"runner": "h"}, "checks": [], "events": f.events}
+        sm = S.summarize([rec], {"batches": {"e": [{"id": "tie-d1-s1"}]}}, "e")
+        d = tempfile.mkdtemp(prefix="cs-selftest-sum-"); S.write(sm, d)
+        rows = list(csv.DictReader(open(os.path.join(d, "events-e.csv"))))
+        return ([r["id"] for r in rows] == ["tie-d1-s1@1", "tie-d1-s1@2"] and rows[0]["trial"] == "tie-d1-s1" and rows[1]["event"] == "stop"
+                and sm["rows"][0]["process_starts"] == 1 and sm["rows"][0]["process_stops"] == 1
+                and sm["totals"]["process_events_by_type"] == {"start": 1, "stop": 1} and sm["problems"]["duplicate_event_ids"] == [])
+    case("S8 summary: events-<batch>.csv from the same records, with per-trial process start and stop counts", s8b)
+    # S4: identity files tracked and equal to HEAD
+    def s4a():
+        d = tempfile.mkdtemp(prefix="cs-selftest-git-")
+        g = lambda *a: subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"] + list(a), capture_output=True, check=True)
+        g("init", "-q"); open(os.path.join(d, ".gitignore"), "w").write("target/\n"); open(os.path.join(d, "plan.json"), "w").write("{}\n")
+        g("add", ".gitignore", "plan.json"); g("commit", "-qm", "x")
+        os.makedirs(os.path.join(d, "target")); open(os.path.join(d, "target", "p.json"), "w").write('{"edited": 1}\n')
+        st = git_files_state(d, {"plan": os.path.join(d, "target", "p.json"), "committed": os.path.join(d, "plan.json")})
+        ok1 = st["tracked"] == {"plan": False, "committed": True} and st["head_equal"] == {"plan": False, "committed": True} and st["paths"]["plan"] == "target/p.json"
+        open(os.path.join(d, "plan.json"), "w").write('{"edited": 2}\n')
+        st2 = git_files_state(d, {"committed": os.path.join(d, "plan.json")})
+        shutil.rmtree(d, ignore_errors=True)
+        return ok1 and st2["tracked"]["committed"] and not st2["head_equal"]["committed"]
+    case("S4 identity: an ignored copy of the plan is not tracked, and an edited tracked file differs from HEAD's blob", s4a)
+    def s4b():
+        plan = {"bounds_s": BOUNDS, "observation": OBS, "outcomes": OUTCOMES, "delivery_orders": DELIVERY_ORDERS, "net_args": NET_ARGS,
+                "formal": True, "node_binary": {"sha256": "n"}}
+        ident = {"hashes": {"pocold": "n"}, "paths": {"plan": "prototypes/pocold/target/p.json", "runner": "r"}, "tool_files_dirty": False, "harness_commit": "x",
+                 "tracked": {"plan": False, "runner": True}, "head_equal": {"plan": False, "runner": True}}
+        good = dict(ident, tracked={"plan": True, "runner": True}, head_equal={"plan": True, "runner": True})
+        edited = dict(good, head_equal={"plan": True, "runner": False})
+        bad = check_plan(plan, ident)
+        return (any("plan" in b and "tracked" in b for b in bad) and check_plan(plan, good) == []
+                and any("runner" in b and "HEAD" in b for b in check_plan(plan, edited)))
+    case("S4 check_plan: a formal plan or tool file that git does not track, or that differs from HEAD, is refused", s4b)
+    case("S4 record: every trial record carries the identity files' paths, tracked flags and HEAD comparison",
+         lambda: {"paths", "tracked", "head_equal", "hashes", "harness_commit"} <= set(IDENTITY_RECORD_KEYS))
+    # S9: the pinned plan states the rules the code applies
+    def s9a():
+        p = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "development", "reports", "evidence-2027-01-02-issue-141-study-r2", "PLAN.json")
+        plan = json.load(open(p)); rules = json.dumps(plan["outcome_rules"])
+        allv = [v for vs in OUTCOMES.values() for v in vs]
+        missing = [v for v in allv if not re.search(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])", rules)]
+        if missing: errs["S9 verdicts missing from the plan's outcome_rules"] = missing
+        return plan["outcomes"] == OUTCOMES and not missing and "previous valid read" in plan["outcome_rules"]["timing"]
+    case("S9 plan: outcome_rules lists every verdict with its class, and the same-sample bound is the time since the previous valid read", s9a)
+    def s9b():
+        tree = ast.parse(open(os.path.abspath(__file__)).read()); found = set()
+        def consts(e):
+            if isinstance(e, ast.Constant) and isinstance(e.value, str): return {e.value}
+            if isinstance(e, ast.IfExp): return consts(e.body) | consts(e.orelse)
+            return set()
+        for top in tree.body:
+            if isinstance(top, (ast.FunctionDef, ast.ClassDef)) and (top.name.startswith("self_test") or top.name.startswith("_Fake") or top.name == "FakeNet"): continue
+            for x in ast.walk(top):
+                if isinstance(x, ast.keyword) and x.arg == "verdict": found |= consts(x.value)
+                elif isinstance(x, ast.Assign) and any((isinstance(t, ast.Name) and t.id == "v") or (isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == "verdict") for t in x.targets):
+                    found |= consts(x.value)
+                elif isinstance(x, ast.FunctionDef) and (x.name.startswith("judge_") or x.name == "after_window"):
+                    for y in ast.walk(x):
+                        if isinstance(y, ast.Return): found |= consts(y.value)
+                        if isinstance(y, ast.Dict): found |= {v for e in y.values for v in consts(e)}
+        unknown = sorted(v for v in found if outcome_class(v) == "unknown")
+        if unknown: errs["S9 verdicts the code emits with no class"] = unknown
+        return len(found) >= 20 and not unknown
+    case("S9 code: every verdict literal the runner can emit has a class in the table", s9b)
+    return errs
 
 # ---------------------------------------------------------------------------------------------------------------
 class Relay:
@@ -446,10 +691,22 @@ class Net:
         c = {"id": f"{self.tid}#{len(self.checks) + 1}", "trial": self.tid, "type": kind, "t": self.t()}; c.update(kw)
         self.checks.append(c); self.ev(f"check {kind}", id=c["id"], verdict=kw.get("verdict")); return c
 
+    # seams: the self-test's FakeNet replaces these four (no process, no socket); behaviour unchanged here
+    def _transport(self, l, m, p, timeout): return dn.rpc(RPC0 + IDX[l], m, p, timeout)
+    def _spawn(self, l, cmd, env):
+        return subprocess.Popen(cmd, stdout=open(os.path.join(self.work, f"{l}.log"), "ab"), stderr=subprocess.STDOUT,
+                                start_new_session=True, env=env)
+    def _terminate(self, l, p):
+        try: os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+    def _await_ports_closed(self, l):
+        t = mono()
+        while mono() - t < 30 and (port_open(RPC0 + IDX[l]) or port_open(P2P0 + IDX[l])): time.sleep(0.1)
+
     # RPC, every call counted per node
     def rpc(self, l, m, p=None, timeout=10):
         a = self.acct[l]; a["attempts"] += 1
-        try: v = dn.rpc(RPC0 + IDX[l], m, p, timeout); a["valid"] += 1; return v
+        try: v = self._transport(l, m, p, timeout); a["valid"] += 1; return v
         except Exception as e:
             a["failed"] += 1; k = err_kind(e); a["errors"][k] = a["errors"].get(k, 0) + 1; raise
     def st(self, l): return self.rpc(l, "pocol_status")
@@ -497,7 +754,7 @@ class Net:
 
     # processes
     def up(self, l):
-        try: dn.rpc(RPC0 + IDX[l], "pocol_status", None, 2); return True
+        try: self._transport(l, "pocol_status", None, 2); return True
         except Exception: return False
     def run(self, l, miner=False, peers=(), listen=True, stop_at=None, wait_up=True, relayed=False):
         i = IDX[l]; assert l not in self.procs, l
@@ -510,8 +767,7 @@ class Net:
         env = dict(os.environ)
         if self.skew.get(l):
             env["LD_PRELOAD"] = FAKETIME_LIB; env["FAKETIME"] = f"{self.skew[l]:+g}"; env["FAKETIME_DONT_FAKE_MONOTONIC"] = "1"
-        p = subprocess.Popen(cmd, stdout=open(os.path.join(self.work, f"{l}.log"), "ab"), stderr=subprocess.STDOUT,
-                             start_new_session=True, env=env)
+        p = self._spawn(l, cmd, env)
         self.procs[l] = p
         self.ev("start", node=l, miner=miner, peers=list(peers), relayed=relayed, stop_at=stop_at, pid=p.pid)
         if wait_up and not self.wait(f"{l} answers RPC", lambda: self.up(l) or p.poll() is not None, 60):
@@ -529,12 +785,8 @@ class Net:
             except Exception as e: self.segments.append({"t": self.t(), "phase": self.phase, "node": l, "error": err_kind(e)})
         for l in ls:
             p = self.procs.pop(l, None)
-            if p:
-                try: os.killpg(p.pid, signal.SIGTERM)
-                except ProcessLookupError: pass
-        for l in ls:
-            t = mono()
-            while mono() - t < 30 and (port_open(RPC0 + IDX[l]) or port_open(P2P0 + IDX[l])): time.sleep(0.1)
+            if p: self._terminate(l, p)
+        for l in ls: self._await_ports_closed(l)
         if ls: self.ev("stop", nodes=ls)
     def relay_port(self, dialer, listener): return RELAY0 + 4 * IDX[dialer] + IDX[listener]
     def relay(self, dialer, listener, delay=(0.0, 0.0)):
@@ -558,6 +810,73 @@ class Net:
                         if cut: r.cut()
                 self.run(l, miner=l in miners, peers=s[:k], listen=True, relayed=relayed)
         self.ev("layout", sides=sides, miners=list(miners), isolated=list(isolated), relayed=relayed, cut=cut)
+
+class _FakeProc:
+    seq = [1000]
+    def __init__(self): _FakeProc.seq[0] += 1; self.pid = _FakeProc.seq[0]; self.returncode = None
+    def poll(self): return self.returncode
+
+class _FakeRelay:
+    def __init__(self): self.delay_up = self.delay_down = 0.0; self.stats = {}
+    def cut(self): pass
+    def restore(self): pass
+    def close(self): pass
+
+class FakeNet(Net):
+    """A synthetic network for --self-test only: no process, no socket, no port. blocks: hash -> (number, work,
+    parent). Every node has a head and a set of stored blocks. When a node starts (sync on), it and its running peers
+    all take the heaviest head among them, with its ancestors. Scenario hooks: on_run(net, l, miner, stop_at, peers)
+    after a start, on_terminate(net, l, proc) just before a stop's SIGTERM would be sent. `fail`: nodes whose reads
+    raise. A node that is not running refuses its reads, as a stopped pocold does."""
+    def __init__(self, tid="fake-d0-s1"):
+        super().__init__("/nonexistent-fake-net", 1, tid)
+        self.blocks = {"G": (0, 0, None)}; self.head = {l: "G" for l in L}; self.stored = {l: {"G"} for l in L}
+        self.fail, self.sync, self.mining, self.reorg_n = set(), True, {}, {l: 0 for l in L}
+        self.on_run = self.on_terminate = None; self.peer_n = {l: 0 for l in L}
+    def add(self, h, parent, dw=1):
+        n0, w0, _ = self.blocks[parent]; self.blocks[h] = (n0 + 1, w0 + dw, parent); return h
+    def chain(self, h):
+        out = []
+        while h is not None: out.append(h); h = self.blocks[h][2]
+        return out
+    def give(self, l, h):
+        """Node l stores h and its ancestors and moves to it if it is heavier than its head."""
+        self.stored[l].update(self.chain(h))
+        if self.blocks[h][1] > self.blocks[self.head[l]][1]:
+            if self.head[l] not in self.chain(h): self.reorg_n[l] += 1
+            self.head[l] = h
+    def running(self, l): return l in self.procs and self.procs[l].poll() is None
+    def _b(self, x):
+        num, w, par = self.blocks[x]
+        return {"hash": x, "number": hex(num), "totalDifficulty": hex(w), "difficulty": hex(1), "stateRoot": "s", "receiptsRoot": "r", "parentHash": par}
+    def _transport(self, l, m, p, timeout):
+        if l in self.fail or not self.running(l): raise ConnectionRefusedError()
+        h = self.head[l]; num, w, _ = self.blocks[h]
+        if m == "pocol_status":
+            return {"head": {"hash": h, "height": num, "totalWork": hex(w), "signed": False}, "peers": [{}] * self.peer_n[l],
+                    "stats": {"reorgs": self.reorg_n[l], "syncSessions": 0}, "retention": {"maxReorgDepth": 0, "kSafe": 2}}
+        if m == "eth_getBlockByHash": return self._b(p[0]) if p[0] in self.stored[l] else None
+        if m == "eth_getBlockByNumber":
+            k = int(p[0], 16); x = next((y for y in self.chain(h) if self.blocks[y][0] == k), None); return self._b(x) if x else None
+        raise RuntimeError({"code": -32601})
+    def pywork(self, l, top):
+        x = next(y for y in self.chain(self.head[l]) if self.blocks[y][0] == top); return self.blocks[x][1], None
+    def _spawn(self, l, cmd, env): return _FakeProc()
+    def _terminate(self, l, p):
+        if self.on_terminate: self.on_terminate(self, l, p)
+        p.returncode = -15
+    def _await_ports_closed(self, l): pass
+    def relay(self, dialer, listener, delay=(0.0, 0.0)):
+        return self.relays.setdefault((dialer, listener), _FakeRelay())
+    def run(self, l, miner=False, peers=(), listen=True, stop_at=None, wait_up=True, relayed=False):
+        super().run(l, miner=miner, peers=peers, listen=listen, stop_at=stop_at, wait_up=wait_up, relayed=relayed)
+        self.mining[l] = miner
+        group = [l] + [x for x in peers if self.running(x)]
+        for x in group: self.peer_n[x] = max(self.peer_n[x], len(group) - 1)
+        if self.sync:
+            best = max((self.head[x] for x in group), key=lambda h: self.blocks[h][1])
+            for x in group: self.give(x, best)
+        if self.on_run: self.on_run(self, l, miner, stop_at, list(peers))
 
 def port_open(p):
     with socket.socket() as s:
