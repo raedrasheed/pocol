@@ -12,11 +12,16 @@ Google Play, creating a release, restarting production services, production keys
 
 ## Requirements (summary of the owner's message)
 
+Historical requirements of 2026-12-08, kept as they were given. For PR #144 the owner decisions of 2027-01 (below,
+"Owner decisions on PR #144") replace the input and MAX-fill parts of UX-01 and UX-02 (marked here) and isolate the
+revalidation test hook; everything else stands.
+
 - **UX-01**: thousands separators for every displayed PCOL amount on Android and Windows (balance, transactions,
   rewards, bonds, fees, maximum totals, reviews, other amounts); every decimal digit kept up to 18; no floating point,
   rounding, truncation or scientific notation; canonical engine values, blockchain data and stored balances unchanged;
   only amounts (never addresses, hashes or identifiers); correctly grouped pasted amounts accepted and normalised,
-  malformed grouping and ambiguous input refused; readable on narrow screens; the visual identity kept.
+  malformed grouping and ambiguous input refused (input part superseded by decision 5.1: the field now takes digits and
+  '.' only, a grouped amount is refused with a correction); readable on narrow screens; the visual identity kept.
 - **UX-02**: a MAX button beside "Amount in PCOL" on both apps; the local command `{"method":"max_send","to":"0x…"}`
   returning type, amount, amountWei, maximumFee, balance, basisHeight as exact decimal strings; maximum = spendable
   balance − maximum total fee in exact U256 wei; the existing fee rule, 21,000-gas policy for ordinary transfers only, and
@@ -88,7 +93,8 @@ Confirmed and corrected:
 5. (2/2) Windows: MAX stayed disabled when the engine started with the Send window open; now refreshed on start.
 6. (1/2) The baseline (before screenshots) step could leave the emulator with a larger font scale or a running app;
    it now force-stops the app, removes its screenshots and restores the font scale, with its own small time bounds.
-Refuted but taken because they are cheap and make things safer or clearer: in a locale or culture that writes decimals
+Refuted but taken because they are cheap and make things safer or clearer (the locale part superseded by decision 5.1,
+which accepts no comma in any language): in a locale or culture that writes decimals
 with a comma, no comma is accepted in the amount (the review found "1,500" could be meant as 1.5 there; the skeptics
 noted the old field never accepted a comma, which is exactly why the new unfiltered field must refuse it there); the
 emulator checks that a label or the balance is whole (its last character on the one line); Windows shows why Review did
@@ -141,6 +147,105 @@ the baseline step's share of the run step's time (now bounded to about 11 minute
     evidence and in the failure message.
   - `dumpsys battery reset` restores the emulator's battery, and the restored state is logged.
   - The Battery Saver assertion, its 5 s bound and DeviceEnergy are unchanged.
+
+## Owner decisions on PR #144 (2027-01)
+
+PR #144 (`claude/wallet-138-refresh`) is #138's wallet UX reapplied on main `d4dd6e53` with the review follow-ups, and
+is to become the proposed functional replacement of #138 (which stays as it is). Two decisions for it, apart from the
+historical requirements above:
+
+### 5.1 One number format, identical on Android and Windows
+
+| place | rule |
+|---|---|
+| digits | `0123456789` in every language (no locale digits) |
+| input field and MAX | digits without thousands separators and `.` as the decimal point when needed: `1234567.5` |
+| balance, activity/history, review, confirmation | `,` thousands separator and `.` decimal point: `1,234,567.5 PCOL` |
+| precision | up to 18 decimals, no silent rounding, no floating point for money |
+| review screen | amount, maximum fee and total by the same rule, plus a short explanation, in the UI language, of `,` and `.` |
+
+The MAX value placed in the field must pass Review as it is in every language; no decimal comma is inferred from the
+device language (this replaces the comma-decimal locale logic of the 2027-01 review); an ambiguous value such as
+`1,500` is never silently converted (typing and pasting follow the ungrouped rule, with a clear correction in the UI
+languages); the displayed text is kept apart from the exact value the engine receives, with wei equality proven from
+the max_send answer to the confirmed amount; MAX stays read only, and Review plus explicit confirmation stay before any
+signing.
+
+How it is implemented (VA-SPEC §9 items 2, 5 and 7):
+- One rule per app, the same vectors and texts: `WalletText.typedAmount`/`amountProblem`/`typingProblem`/`wei`/
+  `fieldAmount`/`amountMessage`/`inputRule`/`formatNote`/`maxInconsistent` and the Windows `Wallet.Typed`/
+  `AmountProblem`/`TypingProblem`/`Wei`/`FieldAmount`/`AmountMessage`/`InputRule`/`FormatNote`/`MaxInconsistent`
+  (English and Arabic, the languages the apps have; the host test checks that every Android text is in Wallet.cs).
+  Removed: `WalletText.commaDecimal`/`maxField`/`AMOUNT_FORMAT`/`AMOUNT_FORMAT_PLAIN` and `Wallet.CommaDecimal`/
+  `MaxField`/`AmountFormat`/`AmountFormatPlain`, and the grouped input form. Neither app reads the locale or culture
+  for an amount; WPF windows render European digits (`NumberSubstitution`).
+- The Send dialog states the rule under the field and shows the correction while typing, after a paste and at Review
+  (which then sends nothing); the field reads left to right in every layout direction. MAX fills the engine's canonical
+  `amount` only when its wei is the answer's `amountWei`. The review (transfer, registration, top-up, rejoin) adds the
+  explanation of `,` and `.` in the UI language.
+- The stale-answer protection is unchanged (SendMax on Android, the in-flight MAX on Windows); a language change
+  between a MAX press and its answer changes nothing in what is filled or sent.
+- The engine is unchanged by 5.1; `max_send` stays read only (no quote, signature or pool entry).
+
+Why earlier tests changed: the tests that expected MAX to fill `1,234,566.123456789012345678` (Android `walletUx`,
+Windows `WalletUxTests`) and Review to send a grouped `1,000.5` as `1000.5` (both, and the host 'amounts' round trip of
+the grouped form) now expect the canonical digits in the field and a comma refused with the correction, as 5.1
+requires; the 2027-01 review's de-DE round trip and `maxField` source pin were replaced by the four-language checks
+and a pin that MainActivity reads no locale.
+
+Examples (both apps, every language; the engine's canonical `amount` and its `amountWei`):
+
+| input or MAX answer | field | Review sends | review shows | wei |
+|---|---|---|---|---|
+| MAX `1234566.123456789012345678` | `1234566.123456789012345678` | same | `1,234,566.123456789012345678 PCOL` | 1234566123456789012345678 |
+| typed `1234567.5` | as typed | `1234567.5` | `1,234,567.5 PCOL` | 1234567500000000000000000 |
+| MAX `0.000000000000000001` | as is | same | `0.000000000000000001 PCOL` | 1 |
+| pasted `1,500` or `1,000.5` | as pasted | nothing (comma correction) | — | — |
+| typed `١٢٣` / `1٫5` / `1 000` | as typed | nothing (digits / format) | — | — |
+| `0.0000000000000000001` / `0` | as typed | nothing (18 decimals / zero) | — | — |
+
+### 5.2 The revalidation test hook is not in the library
+
+`Node::requeue_unsettled` (a `pub #[doc(hidden)]` test hook) was compiled into every build of the library. It is now
+a private method under `#[cfg(test)]` in `prototypes/pocold/src/node.rs`, used only by the library's own unit test
+`node::wallet_revalidation_tests` (MAX and Review wait while a requeued transaction is unsettled; the hook keeps
+POOL_MAX_BYTES, one byte over refused, exactly at it queued). The integration tests (`tests/v3_execution.rs`) no
+longer use it: they reach the same waits through public behaviour, a new head while the pool holds more than one
+revalidation slice (`Limits::pool_slice` zero for that head, restored after), which is what a running node sees between
+its background steps. No production API, RPC path or cargo feature was added (`pocold/Cargo.toml` is consensus-pinned
+and unchanged). Proof: a `compile_fail` example on `Node::pool_pending` (`cargo test --doc pool_pending`, in the
+consensus rules workflow) and a scratch crate with a path dependency that calls the hook: it built before (dev and
+release) and fails after with `error[E0599]: no method named requeue_unsettled found for mutable reference &mut Node`
+in both. `Node::spendable` and the pool's limits and rules are unchanged. (`Node::requeue_for_revalidation`, a
+doc-hidden test helper that settles at once, comes from main and is left as main has it.)
+
+### #138's functions on PR #144
+
+Every change of #138 (`adc74c60..ef64048f`) is on this branch (the reapplied patch matches #138's per file), except
+`PresenceDownloaderTests.cs`, whose 13 h to 14 h step main already has from PR #142 (the file stays as main has it).
+
+| #138 function | on #144 |
+|---|---|
+| UX-01 grouped display (balance, activity, mining card, reviews, engine texts) | covered, unchanged |
+| UX-01 input: strict grouped form accepted and normalised | changed (5.1): digits and `.` only, a comma refused with a correction |
+| UX-01 ASCII-only trimming, identical on both apps | covered |
+| UX-02 `max_send` engine API, conservative basis, exact wei, read only | covered, unchanged (more tests) |
+| UX-02 Review revalidation on the conservative basis; pool-revalidation wait | covered, unchanged |
+| UX-02 MAX button, note, enablement, errors | covered |
+| UX-02 MAX fill grouped (later: canonical in comma-decimal locales) | changed (5.1): the canonical amount in every language, checked against amountWei |
+| UX-02 stale-answer protection (Android SendMax, Windows in-flight MAX) | covered, unchanged |
+| UX-02 review: grouped amounts, explicit Confirm & sign | covered; the review adds the `,`/`.` explanation (5.1) |
+| UX-03 centred bottom navigation | covered, unchanged |
+| test hook `Node::requeue_unsettled` (pub, doc-hidden) | changed (5.2): test-only, public behaviour covered by the integration tests |
+| emulator, WPF and screenshot CI; API 26 Wi-Fi and API 35 Battery Saver harness fixes | covered; screenshots extended (5.1) |
+
+CI only (no KVM or Windows here): the Android emulator job (API 26 and 35: `walletUx` with `numberFormat`, phone and
+wide, font scales 1.3 and 2.0), the Windows WPF job (`WalletUxTests` with `NumberFormat`), and their screenshots
+(VA-SPEC §9 item 7). Locally, each seen failing first where the requirement changed: engine `--lib` 344, `--test
+v3_execution` 45, `--doc pool_pending` 2; `test_android_jni.py` 20, `test_android_presence.py` 15,
+`test_windows_presence_text.py` 3; `WalletUxTests.Amounts` under Mono from the real sources; the Windows sources, WPF
+tests and screenshot program compiled as C# 5 against .NET Framework 4.8; the app and emulator tests compiled against
+android.jar.
 
 ## Open items for the owner
 
