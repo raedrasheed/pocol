@@ -140,12 +140,14 @@ def judge_window(samples, nodes, t_start, t_end, step=None, obs=OBS):
     return {"verdict": verdict, "nodes": per, "window_s": round(t_end - t_start, 3), "step_s": step}
 
 
-def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=OBS):
+def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=OBS, before=None):
     """Samples {"t", "node", "ok", "head", "stored", "stored_td"} taken from t0 (the moment the heavier branch could
     start to arrive). light_works: {node: the lighter tip's total work}. Per node, always: `reads` (node_coverage from
     t0 to the node's last sample: attempts, valid, failed, error kinds, first and last valid read, largest gap), and a
     verdict: insufficient-coverage (no valid sample within the delivery bound), already-on-heavier (on the heavier tip
-    at its first valid read: no switch was seen, so no latency or bound is given), not-delivered (heavier tip not
+    at its first valid read, and not known to be on another head before t0: no switch was seen, so no latency or
+    bound is given; before = {node: its head read at or before t0}, and a node known to be on another head then is
+    judged as below, its switch bounded from t0), not-delivered (heavier tip not
     stored within the delivery bound, with sufficient coverage over [t0, t0 + deliver]; without it,
     insufficient-coverage), eligibility-unproven (stored, but not shown to carry more work than the lighter tip), converged (on the heavier
     tip within the convergence bound counted from its own first storage evidence; `latency_s` when the switch was seen
@@ -162,7 +164,9 @@ def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=
         r = {"valid": len(good), "failed": len(mine) - len(good),
              "reads": node_coverage(samples, l, t0, max([t0] + [s["t"] for s in mine]), obs["step_s"])}
         if not any(s["t"] - t0 <= bounds["deliver"] for s in good): r["verdict"] = "insufficient-coverage"; per[l] = r; continue
-        if good[0]["head"] == heavy:
+        hb = (before or {}).get(l)
+        if before is not None: r["head_before_t0"] = hb
+        if good[0]["head"] == heavy and hb in (None, heavy):
             r["verdict"] = "already-on-heavier"; r["on_s"] = round(good[0]["t"] - t0, 3); per[l] = r; continue
         st = next((s for s in good if s["stored"]), None)
         if st is None or st["t"] - t0 > bounds["deliver"]:
@@ -992,6 +996,14 @@ def rlp_decode(b):
 
 def short(t): return f"{t['number']}:{t['hash'][:12]}:w={t['work']:#x}"
 
+def heads_now(n, ls):
+    """Each node's head hash, or None where the read failed (unknown: judge_resolution then applies its default)."""
+    out = {}
+    for l in ls:
+        try: out[l] = n.tip(l)["hash"]
+        except Exception: out[l] = None
+    return out
+
 # ---------------------------------------------------------------------------------------------------------------
 # Samplers (network side) feeding the pure verdicts
 def sample_window(n, ls, secs, step=None):
@@ -1005,11 +1017,12 @@ def sample_window(n, ls, secs, step=None):
     return judge_window(samples, ls, t_start, n.t(), step)
 
 
-def sample_resolution(n, ls, heavy, light, light_work, t0=None):
+def sample_resolution(n, ls, heavy, light, light_work, t0=None, before=None):
     """Samples every node every OBS["resolution_step_s"] from t0 until each node is on the heavier tip or past its
     bounds; returns judge_resolution's verdict with the per-node times. light: the lighter tip's hash; light_work:
     its total work (the same block carries the same totalDifficulty everywhere; a node on the heavier side need not
-    hold the lighter tip). Each node's own reading of the lighter tip is kept as `light_td_read` where it holds it."""
+    hold the lighter tip). Each node's own reading of the lighter tip is kept as `light_td_read` where it holds it.
+    before: each node's head read at or before t0 (judge_resolution)."""
     step = OBS["resolution_step_s"]; t0 = n.t() if t0 is None else t0; samples = []; light_w = {}; mismatch = False
     done, first_store = set(), {}
     hard_end = t0 + BOUNDS["deliver"] + BOUNDS["converge"] + 1
@@ -1030,7 +1043,7 @@ def sample_resolution(n, ls, heavy, light, light_work, t0=None):
             except Exception as e: s = {"t": n.t(), "node": l, "ok": False, "head": None, "stored": None, "stored_td": None, "err": err_kind(e)}
             samples.append(s)
         time.sleep(step)
-    j = judge_resolution(samples, ls, heavy, {l: light_work for l in ls}, t0)
+    j = judge_resolution(samples, ls, heavy, {l: light_work for l in ls}, t0, before=before)
     j["light_work"] = light_work; j["light_td_read"] = light_w
     if mismatch: j["verdict"] = "tool-error"; j["note"] = "a node reported another total work for the lighter tip"
     return j
@@ -1195,7 +1208,7 @@ def reconnect_and_resolve(n, tips, split, label, delay=None):
     ls = MINERS; n.phase = "heal"
     n.layout([ls], relayed=True, delay=delay, cut=True)
     apart = n.wait("every node up and apart before the heal", lambda: all(n.tip(l)["peers"] == 0 for l in ls), BOUNDS["heal_isolated"])
-    t0 = n.t()
+    before = heads_now(n, ls); t0 = n.t()
     for r in n.relays.values(): r.restore()
     if split["case"] == "tie":
         known = n.wait("every node stores both tips", lambda: stored_all(n, ls, tips.values()), BOUNDS["deliver"]); sw = n.last_wait
@@ -1205,7 +1218,7 @@ def reconnect_and_resolve(n, tips, split, label, delay=None):
         return n.check("tie-window", label=label, apart_before=apart, healed_s=t0, stored_both=known, stored_wait=sw,
                        tie_choices=own, window=w, verdict=judge_tie(known, w, sw))
     heavy = tips[split["heavier"]]["hash"]; light = next(t["hash"] for k, t in tips.items() if k != split["heavier"])
-    res = sample_resolution(n, ls, heavy, light, next(t["work"] for k, t in tips.items() if k != split["heavier"]), t0)
+    res = sample_resolution(n, ls, heavy, light, next(t["work"] for k, t in tips.items() if k != split["heavier"]), t0, before)
     w = sample_window(n, ls, BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
     return n.check("resolution", label=label, apart_before=apart, healed_s=t0, heavy=heavy, light=light, resolution=res, window=w,
                    stored_lighter_too=stored_all(n, ls, tips.values()), verdict=after_window(res["verdict"], w, heavy) if w else res["verdict"])
@@ -1237,12 +1250,12 @@ def overtake(n, tips, winner_side):
     branch_final = n.canon(miner, w_num) == w_hash
     w_ind, bad = n.pywork(miner, final["number"]); work_ok = bad is None and w_ind == final["work"]
     moved = bool(grew) and not (on_new and branch_final)
-    n.stop([miner]); t0 = n.t()
+    n.stop([miner]); before = dict(heads_now(n, others), **{miner: final["hash"]}); t0 = n.t()
     for p in others: n.relay(miner, p)
     n.run(miner, peers=others, listen=True, relayed=True)
     loser = next(t["hash"] for k, t in tips.items() if k != winner_side)
     target = final
-    if grew and not moved and work_ok: res = sample_resolution(n, ls, target["hash"], loser, old_max, t0)
+    if grew and not moved and work_ok: res = sample_resolution(n, ls, target["hash"], loser, old_max, t0, before)
     else: res = None
     v = judge_overtake(grew, branch_ok and branch_final, w_ind if work_ok else None, old_max, res, grow_wait=gw, target_moved=moved, work_ok=work_ok)
     w = sample_window(n, ls, BOUNDS["post_observe"]) if v == "converged" else None
@@ -1377,7 +1390,7 @@ def trial_order(n, seed, depth, opt):
     t0 = n.t(); attach(sides[1 - k0])
     if split["case"] == "diff":
         heavy_k = split["heavier"]; light_k = next(k for k in tips if k != heavy_k)
-        res = sample_resolution(n, ["d"], tips[heavy_k]["hash"], tips[light_k]["hash"], tips[light_k]["work"], t0)
+        res = sample_resolution(n, ["d"], tips[heavy_k]["hash"], tips[light_k]["hash"], tips[light_k]["work"], t0, {"d": d1["hash"]})
         got2 = n.wait("d stores the second side's tip", lambda: n.blk("d", tips[second]["hash"]) is not None, BOUNDS["deliver"]); gw2 = n.last_wait
         w = sample_window(n, ["d"], BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
         v = after_window(res["verdict"], w, tips[heavy_k]["hash"]) if w else res["verdict"]
@@ -1490,7 +1503,7 @@ def trial_deliver(n, seed, depth, opt):
             mixed = [(b, 0) for b in H + Lb]; rng.shuffle(mixed); plan = mixed
         s = socket.create_connection(("127.0.0.1", P2P0 + IDX["d"]))
         s.sendall(e.hello(info["chainId"], genesis, genesis, 0, 0, b"study-deliver", info))
-        bg = BgSampler(n, "d", tips[heavy_k]["hash"], tips[light_k]["hash"])
+        d_before = heads_now(n, ["d"]); bg = BgSampler(n, "d", tips[heavy_k]["hash"], tips[light_k]["hash"])
         t_first_heavy = None; t_first = n.t()
         for b, wait_s in plan:
             if wait_s: time.sleep(wait_s)
@@ -1505,7 +1518,7 @@ def trial_deliver(n, seed, depth, opt):
             n.wait("d on the heavier tip or past the bounds", lambda: any(x["ok"] and x["head"] == heavy_h and x["stored"] for x in bg.samples[-3:]),
                    BOUNDS["deliver"] + BOUNDS["converge"])
             bg.stop()
-            res = judge_resolution(bg.samples, ["d"], heavy_h, {"d": tips[light_k]["work"]}, t_first_heavy)
+            res = judge_resolution(bg.samples, ["d"], heavy_h, {"d": tips[light_k]["work"]}, t_first_heavy, before=d_before)
             res["head_series"] = bg.head_series(names)
             w = sample_window(n, ["d"], BOUNDS["post_observe"]) if res["verdict"] == "converged" else None
             v = after_window(res["verdict"], w, heavy_h) if w else res["verdict"]
