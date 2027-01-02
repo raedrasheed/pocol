@@ -228,3 +228,18 @@ results.
 
 The formal plan is `PLAN.json` in this folder. The plan generator and the development plan (`formal: false`) are
 kept outside the repository; the development plan is not evidence.
+
+## v4, the verifier's four residuals (fixed before v4 was pinned)
+
+The independent verifier of the v4 fixes found four minor residuals. Each got a failing case in `e2f7caba` (80 of 84 cases
+passed), then a fix. No formal trial ran on any v4 commit before these fixes.
+
+| Id | Residual | Fix |
+|---|---|---|
+| R4a | A head read before t0 that failed counted as "not on another head", so a node on the heavier tip at its first read was marked already-on-heavier: no latency bound, and the eligibility check skipped. | already-on-heavier needs a head read on the heavier tip at or before t0. A failed read (None) is judged as a switch after t0, with its same-sample bound counted from t0. |
+| R4b | `stop()` logged a `stop` event for a process that had already exited, so exits were undercounted and stops overcounted on error paths. | That process now gets an `exited` event with the return code it exited with. |
+| R4c | W was recomputed by height on the live chain, not on the snapshot's head. A head that moved to an equal-work chain in between would give a false fail-work. | `pywork(..., expect=hash)` checks the canonical block at the snapshot height before and after the computation. A mismatch gives `head-moved`, a new unresolved verdict, after the disagreement check. The reference and resume records carry `moved`. |
+| R4d | The reference check passed an equal-work tie at the top without showing it (seen in the dev run: c on another block at height 27, same work). | The check records `one_head`. The verdict rule (#143's criterion) is unchanged: this is shown, not judged. Whether it should be judged is left to the owner. |
+
+The plan generator now lives in the repository (`make_plan.py` in this directory; it writes `PLAN.json` here and, with a
+second argument, a development plan elsewhere), so the plan can be rebuilt from the repository alone.

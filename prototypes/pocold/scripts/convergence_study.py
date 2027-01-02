@@ -61,7 +61,8 @@ CONCERN = {"oscillation", "lighter-kept-confirmed",      # would be evidence of 
            "fail-disagreement", "fail-work"}             # reference / resume / overtake: valid reads, criterion not met
 UNRESOLVED = {"no-block-produced", "overtake-not-heavier", "overtake-target-moved", "not-delivered", "eligibility-unproven",
               "insufficient-coverage", "tool-error", "inconclusive", "no-split", "not-connected-before",
-              "unresolved-not-grown", "disconnect-not-observed", "reconnect-not-observed", "process-restarted"}
+              "unresolved-not-grown", "disconnect-not-observed", "reconnect-not-observed", "process-restarted",
+              "head-moved"}                                # reference / resume: a head moved between the snapshot and the W check
 assert not (PROTOCOL & CONCERN or PROTOCOL & UNRESOLVED or CONCERN & UNRESOLVED)
 OUTCOMES = {"protocol": sorted(PROTOCOL), "concern": sorted(CONCERN), "unresolved": sorted(UNRESOLVED)}
 DELIVERY_ORDERS = ["heavier-first", "lighter-first", "heavier-tip-first", "lighter-tip-first", "interleaved-shuffled",
@@ -145,9 +146,9 @@ def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=
     start to arrive). light_works: {node: the lighter tip's total work}. Per node, always: `reads` (node_coverage from
     t0 to the node's last sample: attempts, valid, failed, error kinds, first and last valid read, largest gap), and a
     verdict: insufficient-coverage (no valid sample within the delivery bound), already-on-heavier (on the heavier tip
-    at its first valid read, and not known to be on another head before t0: no switch was seen, so no latency or
-    bound is given; before = {node: its head read at or before t0}, and a node known to be on another head then is
-    judged as below, its switch bounded from t0), not-delivered (heavier tip not
+    at its first valid read, and read on the heavier tip at or before t0: no switch was seen, so no latency or
+    bound is given; before = {node: its head read at or before t0}; a node read on another head then, or whose read
+    then failed (None), is judged as below, its switch bounded from t0), not-delivered (heavier tip not
     stored within the delivery bound, with sufficient coverage over [t0, t0 + deliver]; without it,
     insufficient-coverage), eligibility-unproven (stored, but not shown to carry more work than the lighter tip), converged (on the heavier
     tip within the convergence bound counted from its own first storage evidence; `latency_s` when the switch was seen
@@ -166,7 +167,7 @@ def judge_resolution(samples, nodes, heavy, light_works, t0, bounds=BOUNDS, obs=
         if not any(s["t"] - t0 <= bounds["deliver"] for s in good): r["verdict"] = "insufficient-coverage"; per[l] = r; continue
         hb = (before or {}).get(l)
         if before is not None: r["head_before_t0"] = hb
-        if good[0]["head"] == heavy and hb in (None, heavy):
+        if good[0]["head"] == heavy and (hb == heavy if before is not None else True):
             r["verdict"] = "already-on-heavier"; r["on_s"] = round(good[0]["t"] - t0, 3); per[l] = r; continue
         st = next((s for s in good if s["stored"]), None)
         if st is None or st["t"] - t0 > bounds["deliver"]:
@@ -243,15 +244,18 @@ def wait_unresolved(w, obs=OBS):
     if w.get("attempts") and failed >= w["attempts"]: return True
     return (w.get("coverage") is not None and w["coverage"] < obs["min_coverage"]) or (w.get("max_gap_s") is not None and w["max_gap_s"] > obs["max_gap_s"])
 
-def judge_criterion(waits, agree_ok, equal, w_ok, obs=OBS):
+def judge_criterion(waits, agree_ok, equal, w_ok, obs=OBS, moved=False):
     """#143's criterion (reference and resume checks): waits = {"grown", ["agree"], "one_work"} as wait records.
     Growth not reached: unresolved-not-grown (insufficient-coverage when that wait could not see); any other wait
     unresolved by coverage: insufficient-coverage; disagreement on 1..H: fail-disagreement; no one totalWork on one
-    snapshot, or a head whose totalWork differs from W computed here: fail-work; else pass."""
+    snapshot, or a head whose totalWork differs from W computed here: fail-work; else pass. moved: a snapshot head was
+    no longer the node's canonical block at its height when W was computed (head-moved, unresolved: W was not judged
+    on the snapshot's chain); it is checked after the disagreement, which does not depend on it."""
     g = waits.get("grown")
     if g is not None and not g["met"]: return "insufficient-coverage" if wait_unresolved(g, obs) else "unresolved-not-grown"
     if any(wait_unresolved(w, obs) for w in waits.values()): return "insufficient-coverage"
     if not agree_ok: return "fail-disagreement"
+    if moved: return "head-moved"
     if not (equal and w_ok): return "fail-work"
     return "pass"
 
@@ -844,13 +848,17 @@ class Net:
     def target_of(self, l, n):
         hdr = self.rpc(l, "pocol_getBlockRlp", [hex(n)])["header"][2:]
         return int.from_bytes(rlp_decode(bytes.fromhex(hdr))[0][0][8], "big")  # as e2e_devnet.py target_of
-    def pywork(self, l, top):
+    def pywork(self, l, top, expect=None):
         """W computed here from node l's committed targets over its canonical 1..top (consensus.md §5 work(t), §9 W);
-        every block's difficulty and totalDifficulty must equal it. Returns (W, first height that differs or None)."""
+        every block's difficulty and totalDifficulty must equal it. Returns (W, first height that differs or None).
+        expect: the snapshot's head hash at `top`; when the canonical block there is another one (the head moved),
+        returns (None, "moved") and W is not judged."""
+        if expect is not None and self.rpc(l, "eth_getBlockByNumber", [hex(top), False])["hash"] != expect: return None, "moved"
         total, bad = 0, None
         for n in range(1, top + 1):
             w = 2**256 // (self.target_of(l, n) + 1); total += w; b = self.rpc(l, "eth_getBlockByNumber", [hex(n), False])
             if bad is None and (int(b["difficulty"], 16) != w or int(b["totalDifficulty"], 16) != total): bad = n
+        if expect is not None and self.rpc(l, "eth_getBlockByNumber", [hex(top), False])["hash"] != expect: return None, "moved"
         return total, bad
 
     # waits: attempts and errors are counted and reported, never dropped
@@ -904,11 +912,12 @@ class Net:
         if wait_up and not self.wait(f"{l} answers RPC", lambda: self.up(l) or p.poll() is not None, 60):
             raise RuntimeError(f"{l} did not answer RPC")
     def stop(self, ls=None):
-        ls = [l for l in (ls or list(self.procs))]
+        ls = [l for l in (ls or list(self.procs))]; exited = {}
         for l in ls:  # reorg counters reset at a restart: read them first
             p = self.procs.get(l)
             if p is None: continue
-            if p.poll() is not None: self.segments.append(self._seg(l, p, exited=p.returncode, note="counters not readable: the process had exited")); continue
+            if p.poll() is not None:
+                self.segments.append(self._seg(l, p, exited=p.returncode, note="counters not readable: the process had exited")); exited[l] = p.returncode; continue
             try:
                 x = self.tip(l)
                 self.segments.append(self._seg(l, p, reorgs=x["reorgs"], maxReorgDepth=x["maxReorgDepth"], syncSessions=x["syncSessions"], head=short(x)))
@@ -918,7 +927,9 @@ class Net:
             p = self.procs.pop(l, None)
             if p: self._terminate(l, p); stopped.append((l, p))
         for l in ls: self._await_ports_closed(l)
-        for l, p in stopped: self.pev("stop", node=l, pid=p.pid, phase=self.phase)
+        for l, p in stopped:
+            if l in exited: self.pev("exited", node=l, pid=p.pid, returncode=exited[l], phase=self.phase)
+            else: self.pev("stop", node=l, pid=p.pid, phase=self.phase)
     def relay_port(self, dialer, listener): return RELAY0 + 4 * IDX[dialer] + IDX[listener]
     def relay(self, dialer, listener, delay=(0.0, 0.0)):
         k = (dialer, listener)
@@ -990,8 +1001,10 @@ class FakeNet(Net):
         if m == "eth_getBlockByNumber":
             k = int(p[0], 16); x = next((y for y in self.chain(h) if self.blocks[y][0] == k), None); return self._b(x) if x else None
         raise RuntimeError({"code": -32601})
-    def pywork(self, l, top):
-        x = next(y for y in self.chain(self.head[l]) if self.blocks[y][0] == top); return self.blocks[x][1], None
+    def pywork(self, l, top, expect=None):
+        x = next(y for y in self.chain(self.head[l]) if self.blocks[y][0] == top)
+        if expect is not None and x != expect: return None, "moved"
+        return self.blocks[x][1], None
     def _spawn(self, l, cmd, env): return _FakeProc()
     def _terminate(self, l, p):
         if self.on_terminate: self.on_terminate(self, l, p)
@@ -1178,10 +1191,11 @@ def resume_and_check(n, ls, miners, label):
     def one_work():
         s = {l: n.tip(l) for l in ls}; seen["s"] = s; return len({v["work"] for v in s.values()}) == 1
     equal = n.wait("one totalWork on one snapshot", one_work, BOUNDS["one_work"]); waits["one_work"] = n.last_wait
-    ws = {l: n.pywork(l, seen["s"][l]["number"]) for l in ls} if equal else {}
+    ws = {l: n.pywork(l, seen["s"][l]["number"], expect=seen["s"][l]["hash"]) for l in ls} if equal else {}
+    moved = sorted(l for l, (w, bad) in ws.items() if bad == "moved")
     w_ok = equal and all(bad is None and w == seen["s"][l]["work"] for l, (w, bad) in ws.items())
-    v = judge_criterion(waits, bool(agree and first is None), equal, w_ok)
-    return n.check("resume", label=label, miners=list(miners), H=H, kSafe=k_safe, grown=grown, agree_1_to_H=bool(agree and first is None),
+    v = judge_criterion(waits, bool(agree and first is None), equal, w_ok, moved=bool(moved))
+    return n.check("resume", label=label, miners=list(miners), H=H, kSafe=k_safe, grown=grown, agree_1_to_H=bool(agree and first is None), moved=moved,
                    first_disagreement=first, one_work_same_snapshot=equal, W_each_head_ok=w_ok, waits=waits,
                    heads={l: short(v2) for l, v2 in seen.get("s", {}).items()}, verdict=v)
 
@@ -1318,13 +1332,15 @@ def trial_ref(n, seed, depth, opt):
     def one_work():
         s = {l: n.tip(l) for l in MINERS}; seen["s"] = s; return len({v["work"] for v in s.values()}) == 1
     equal = n.wait("one totalWork on one snapshot", one_work, BOUNDS["sync"]); waits["one_work"] = n.last_wait
-    ws = {l: n.pywork(l, seen["s"][l]["number"]) for l in MINERS} if equal else {}
+    ws = {l: n.pywork(l, seen["s"][l]["number"], expect=seen["s"][l]["hash"]) for l in MINERS} if equal else {}
+    moved = sorted(l for l, (w, bad) in ws.items() if bad == "moved")
     w_ok = equal and all(bad is None and w == seen["s"][l]["work"] for l, (w, bad) in ws.items())
     shared = lca_height(n, MINERS); recs = full(n, MINERS, work_check=True)
     first = first_disagreement(shared, lambda i, k: n.triple(MINERS[i], k), range(3))
-    v = judge_criterion(waits, first is None, equal, w_ok)
+    v = judge_criterion(waits, first is None, equal, w_ok, moved=bool(moved))
+    one_head = len({x["hash"] for x in seen["s"].values()}) == 1 if equal else None  # shown, not judged (#143's criterion)
     n.check("reference", shared=shared, identical_1_to_shared=first is None, first_disagreement=first, one_work_same_snapshot=equal,
-            W_each_head_ok=w_ok, waits=waits, heads={l: short(x) for l, x in seen.get("s", {}).items()}, verdict=v)
+            W_each_head_ok=w_ok, moved=moved, one_head=one_head, waits=waits, heads={l: short(x) for l, x in seen.get("s", {}).items()}, verdict=v)
     return {"base": short(base), "shared": shared, "nodes": recs, "verdict": v}
 
 def split_then(n, seed, depth, extra_for=None, swap=False, with_d=False):
