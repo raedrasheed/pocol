@@ -613,6 +613,38 @@ def self_test_r3(c, S, R, W):
                 and sm["rows"][0]["process_starts"] == 1 and sm["rows"][0]["process_stops"] == 1
                 and sm["totals"]["process_events_by_type"] == {"start": 1, "stop": 1} and sm["problems"]["duplicate_event_ids"] == [])
     case("S8 summary: events-<batch>.csv from the same records, with per-trial process start and stop counts", s8b)
+    # fourth review round (the v4 verifier): four residuals, each with its case
+    def r4a():  # an unreadable head before t0 proves no head before t0: the switch is bounded from t0
+        sw = R("b", [(0.4 + 0.1 * i, True, "H", True, 20) for i in range(5)])
+        jb = judge_resolution(sw, ["b"], "H", {"b": 10}, 0.0, before={"b": None})["nodes"]["b"]
+        return jb["verdict"] == "converged" and jb.get("same_sample") and abs(jb["latency_bound_s"] - 0.4) < 1e-6
+    case("R4a resolution: a head read before t0 that failed is no evidence of the heavier tip: converged with a bound, not already-on-heavier", r4a)
+    def r4b():  # a process that had already exited is logged as an exit, not as a stop
+        f = FakeNet("tie-d1-s1"); f.run("a"); f.run("b"); f.procs["a"].returncode = 0; f.stop(["a", "b"])
+        pe = [(e["event"], e.get("node")) for e in f.events if e["event"] in ("stop", "exited")]
+        return pe == [("exited", "a"), ("stop", "b")]
+    case("R4b stop(): a process that had already exited gets an 'exited' event, not a 'stop' one", r4b)
+    def r4c():  # W is computed on the snapshot's own chain: a head that moved is unresolved, never fail-work
+        f = FakeNet("ref-d0-s1"); f.sync = False; prev = "G"
+        for k in range(1, 4): prev = f.add(f"g{k}", prev)
+        f.give("a", "g3"); w, bad = f.pywork("a", 3, expect="g3"); w2, bad2 = f.pywork("a", 3, expect="other")
+        return (bad is None and bad2 == "moved" and w2 is None
+                and judge_criterion({"grown": met, "one_work": met}, True, True, False, moved=True) == "head-moved"
+                and judge_criterion({"grown": met, "one_work": met}, False, True, False, moved=True) == "fail-disagreement"
+                and outcome_class("head-moved") == "unresolved")
+    case("R4c criterion: a head that moved between the snapshot and the W computation is head-moved (unresolved), not fail-work", r4c)
+    def r4d():  # the reference records whether the one-totalWork snapshot is one block, without changing the verdict
+        rec, ck = ref_case(True, c_same=True)
+        f = FakeNet("ref-d0-s1"); f.sync = False; prev = "G"
+        for k in range(1, 6): prev = f.add(f"g{k}", prev)
+        f.add("B", "g5", 2); f.add("B2", "g5", 2)
+        for l in MINERS: f.give(l, "g5")
+        f.give("a", "B"); f.give("b", "B"); f.give("c", "B2")
+        base = {"hash": "g5", "number": -25, "work": 5}
+        with quick(bootstrap=0.3, sync=0.3), patched("bootstrap", lambda n, **k: base): trial_ref(f, 1, 0, {})
+        tie = f.checks[-1]
+        return ck["one_head"] is True and tie["one_head"] is False and tie["verdict"] == "pass"
+    case("R4d reference: one_head is recorded (an equal-work tie at the top passes #143's criterion and is shown)", r4d)
     # S4: identity files tracked and equal to HEAD
     def s4a():
         d = tempfile.mkdtemp(prefix="cs-selftest-git-")
