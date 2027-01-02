@@ -31,6 +31,8 @@ internal sealed partial class Wallet {
  void Message(string text){lastSubmitted="";Get<TextBlock>("Message").Text=text;}
  void Hook(string name,Action action){Get<Button>(name).Click+=(s,e)=>action();}
  Wallet(){using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Wallet.xaml"))window=(Window)XamlReader.Load(stream);
+  // Owner decision 5.1 (2027-01): digits 0-9 in every language (no digit shapes from the culture), in every window.
+  NumberSubstitution.SetSubstitution(window,NumberSubstitutionMethod.European);
   window.Width=Math.Min(window.Width,Math.Max(window.MinWidth,SystemParameters.WorkArea.Width-32));window.Height=Math.Min(window.Height,Math.Max(window.MinHeight,SystemParameters.WorkArea.Height-32));
   var logo=ImageResource("pocol-logo.png");var icon=ImageResource("pocol-icon.png");
   Get<Image>("BrandLogo").Source=logo;Get<Image>("AssetIcon").Source=icon;Get<Image>("BalanceMark").Source=icon;window.Icon=icon;
@@ -136,7 +138,8 @@ internal sealed partial class Wallet {
  }
 
  TextBlock Label(string text,double size){return new TextBlock{Text=text,FontSize=size,FontWeight=size>=18?FontWeights.SemiBold:FontWeights.Normal,TextWrapping=TextWrapping.Wrap,LineHeight=size*1.5,Margin=new Thickness(0,4,0,8),Foreground=Brush(size<17?"#A1B1C3":"#F4F8FB")};}
- Window Dialog(string title,StackPanel body){return new Window{Title=title,Owner=window,Icon=window.Icon,WindowStartupLocation=WindowStartupLocation.CenterOwner,Width=520,MaxHeight=Math.Max(400,SystemParameters.WorkArea.Height-80),SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,Background=Brush("#0B1623"),Foreground=Brush("#F4F8FB"),FontFamily=new FontFamily("Segoe UI"),FontSize=14,Resources=window.Resources,UseLayoutRounding=true,Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=new Border{Padding=new Thickness(28),Child=body}}};}
+ Window Dialog(string title,StackPanel body){var w=NewDialog(title,body);NumberSubstitution.SetSubstitution(w,NumberSubstitutionMethod.European);return w;}
+ Window NewDialog(string title,StackPanel body){return new Window{Title=title,Owner=window,Icon=window.Icon,WindowStartupLocation=WindowStartupLocation.CenterOwner,Width=520,MaxHeight=Math.Max(400,SystemParameters.WorkArea.Height-80),SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,Background=Brush("#0B1623"),Foreground=Brush("#F4F8FB"),FontFamily=new FontFamily("Segoe UI"),FontSize=14,Resources=window.Resources,UseLayoutRounding=true,Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=new Border{Padding=new Thickness(28),Child=body}}};}
  Button Btn(string title){return new Button{Content=title,Style=(Style)window.FindResource(typeof(Button)),Margin=new Thickness(0,12,0,0)};}
  void Send(){SendWindow().ShowDialog();}
  // Wallet UX-01: amounts a person reads are grouped by thousands with commas, every digit kept (the Android WalletText
@@ -149,26 +152,63 @@ internal sealed partial class Wallet {
   for(int i=0;i<whole.Length;i++){if(i>0&&(whole.Length-i)%3==0)o.Append(',');o.Append(whole[i]);}
   return o.Append(rest).ToString();
  }
- // The canonical amount (no separators) for what was typed or pasted: plain digits, or thousands grouped by commas only
- // (a first group of 1 to 3 digits without a leading zero, then groups of 3), at most 18 decimals; null otherwise.
- internal static string Typed(string typed){return Typed(typed,false);}
- // commaDecimal: Windows writes decimals with a comma here, so "1,500" could mean 1.5 and any comma is refused.
- internal static string Typed(string typed,bool commaDecimal){
-  // Only space, tab, CR and LF around it are dropped, as on Android (Trim() would also drop U+00A0 and other spaces).
-  if(typed==null)return null;string t=typed.Trim(' ','\t','\r','\n');
-  if(Regex.IsMatch(t,"^(?:"+"[0-9]+(\\.[0-9]{1,18})?"+")\\z",RegexOptions.CultureInvariant))return t;
-  if(!commaDecimal&&Regex.IsMatch(t,"^(?:"+"[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]{1,18})?"+")\\z",RegexOptions.CultureInvariant))return t.Replace(",","");
-  return null;
+ // Owner decision 5.1 (2027-01), one number format on Windows and Android (WalletText), whatever the culture: digits
+ // 0-9 only; the amount box and MAX take digits without thousands separators and '.' for decimals (1234567.5); balances,
+ // activity, reviews and confirmations show ',' between thousands and '.' for decimals (1,234,567.5 PCOL, Group); up to
+ // 18 decimals, exact (string work only, no floating point). The box's text is the exact value the engine receives;
+ // nothing typed or pasted is converted.
+ internal const string U256MaxWei="115792089237316195423570985008687907853269984665640564039457584007913129639935";
+ // The canonical amount the engine receives for what was typed or pasted, or null when AmountProblem names a problem.
+ internal static string Typed(string typed){return AmountProblem(typed)==null?Trimmed(typed):null;}
+ // Only space, tab, CR and LF around it are dropped, as on Android (Trim() would also drop U+00A0 and other spaces).
+ internal static string Trimmed(string s){return s.Trim(' ','\t','\r','\n');}
+ // Why a typed or pasted amount is refused, or null: "empty", "comma" (any comma: "1,500" could mean 1500 or 1.5, so it
+ // is never read as either), "digits" (digits other than 0-9), "decimals" (more than 18), "zero", "large" (more than the
+ // largest U256 in wei) or "format" (other separators, spaces inside, signs, exponents, a bare point).
+ internal static string AmountProblem(string typed){
+  string t=typed==null?"":Trimmed(typed);
+  if(t.Length==0)return "empty";
+  if(t.IndexOf(',')>=0)return "comma";
+  foreach(char c in t)if(char.IsDigit(c)&&(c<'0'||c>'9'))return "digits";
+  if(!Regex.IsMatch(t,"^(?:"+"[0-9]+(\\.[0-9]+)?"+")\\z",RegexOptions.CultureInvariant))return "format";
+  int dot=t.IndexOf('.');if(dot>=0&&t.Length-dot-1>18)return "decimals";
+  string w=WeiDigits(t).TrimStart('0');
+  if(w.Length==0)return "zero";
+  return w.Length>U256MaxWei.Length||(w.Length==U256MaxWei.Length&&string.CompareOrdinal(w,U256MaxWei)>0)?"large":null;
  }
- // Wallet UX-01/02: whether the current culture writes decimals with a comma (then no comma is accepted at all).
- internal static bool CommaDecimal(){return System.Globalization.CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator==",";}
- // Wallet UX-02: the text MAX puts in the amount box for the engine's canonical amount: grouped, except where the
- // culture writes decimals with a comma, whose Review takes no comma (UX-01), so the canonical digits there. What MAX
- // writes must pass the same window's Review unchanged.
- internal static string MaxField(string amount,bool commaDecimal){return commaDecimal?amount:Group(amount);}
- internal const string AmountFormatPlain="Enter the amount in digits with a point for decimals (up to 18 decimal places) and no thousands separators.";
+ // While typing: the same problems, except none yet for an empty box, a zero (0, 0., 0.0: digits may follow) or a number
+ // still waiting for its decimals (12.); Review reports those.
+ internal static string TypingProblem(string typed){
+  string p=AmountProblem(typed);
+  if(p==null||p=="empty"||p=="zero")return null;
+  return p=="format"&&Regex.IsMatch(Trimmed(typed),"^[0-9]+\\.\\z",RegexOptions.CultureInvariant)?null:p;
+ }
+ // The exact value in wei of an accepted amount, as decimal digits (null when refused).
+ internal static string Wei(string amount){if(Typed(amount)==null)return null;string w=WeiDigits(Trimmed(amount)).TrimStart('0');return w.Length==0?"0":w;}
+ static string WeiDigits(string t){int dot=t.IndexOf('.');string whole=dot<0?t:t.Substring(0,dot),frac=dot<0?"":t.Substring(dot+1);return whole+frac+new string('0',Math.Max(0,18-frac.Length));}
+ // What MAX puts in the amount box for the engine's canonical amount: that amount unchanged (no grouping, in every
+ // culture), so the same window's Review receives exactly it; null when it is not one the box accepts.
+ internal static string FieldAmount(string amount){return amount!=null&&amount==Typed(amount)?amount:null;}
+ // The correction shown for a problem (AmountProblem), in the UI language: English or Arabic (the Android texts).
+ internal static string AmountMessage(string problem,bool arabic){
+  string[] m;
+  switch(problem??""){
+   case "empty":m=new[]{"Enter an amount.","أدخل المبلغ."};break;
+   case "comma":m=new[]{"Commas are not accepted in the amount: 1,500 could mean 1500 or 1.5. Type digits only, with a point for decimals, for example 1234567.5.","لا تُقبل الفواصل في المبلغ: قد تعني 1,500 إما 1500 أو 1.5. اكتب الأرقام فقط، مع نقطة للكسور العشرية، مثل 1234567.5."};break;
+   case "digits":m=new[]{"Use the digits 0123456789 only, with a point for decimals, for example 1234567.5.","استخدم الأرقام 0123456789 فقط، مع نقطة للكسور العشرية، مثل 1234567.5."};break;
+   case "decimals":m=new[]{"Use at most 18 decimal places.","استخدم 18 منزلة عشرية على الأكثر."};break;
+   case "zero":m=new[]{"Enter an amount greater than zero.","أدخل مبلغًا أكبر من الصفر."};break;
+   case "large":m=new[]{"This amount is too large.","هذا المبلغ كبير جدًا."};break;
+   default:m=new[]{"Enter the amount in digits with a point for decimals and no thousands separators, signs or spaces, for example 1234567.5.","أدخل المبلغ بالأرقام مع نقطة للكسور العشرية ودون فواصل للآلاف أو إشارات أو مسافات، مثل 1234567.5."};break;
+  }
+  return m[arabic?1:0];
+ }
+ // The Send window's input rule under the amount, and the review's explanation of the displayed form, in the UI language.
+ internal static string InputRule(bool arabic){return arabic?"اكتب الأرقام فقط، مع نقطة للكسور العشرية ودون فواصل للآلاف، مثل 1234567.5.":"Type digits only, with a point for decimals and no thousands separators, for example 1234567.5.";}
+ internal static string FormatNote(bool arabic){return arabic?"في المبالغ المعروضة تفصل الفاصلة ',' بين الآلاف وتدل النقطة '.' على الكسور العشرية: 1,234,567.5 PCOL تعني 1234567.5 PCOL.":"In the amounts shown, ',' separates thousands and '.' marks decimals: 1,234,567.5 PCOL means 1234567.5 PCOL.";}
+ // A MAX answer whose amount and amountWei disagree fills nothing.
+ internal static string MaxInconsistent(bool arabic){return arabic?"أعطى MAX إجابة غير متسقة، لذا لم يُملأ أي شيء. أدخل المبلغ بنفسك.":"MAX gave an inconsistent answer, so nothing was filled in. Enter the amount yourself.";}
  internal static bool FullAddress(string to){return to!=null&&Regex.IsMatch(to.Trim(),"^(?:"+"0x[0-9a-fA-F]{40}"+")\\z",RegexOptions.CultureInvariant);}
- internal const string AmountFormat="Enter the amount in digits with up to 18 decimal places. Separate thousands only with commas, for example 1,000.5.";
  internal const string MaxLabel="MAX";
  internal const string MaxNote="MAX fills in your spendable balance less the maximum network fee, which stays reserved. You can still edit the amount; Review checks it again.";
  internal const string MaxUnavailable="Connect your wallet and enter a full 0x recipient address to use MAX.";
@@ -177,7 +217,7 @@ internal sealed partial class Wallet {
  // amount text, the account and the engine process; the answer fills the amount only for the latest press of the window
  // still open, when none of them changed. Closing the window, editing a field, another press, an engine restart or
  // another account make it stale.
- Window sendWindow;TextBox sendTo,sendAmount;TextBlock sendNote;Button sendMaxButton;Action sendRefresh;
+ Window sendWindow;TextBox sendTo,sendAmount;TextBlock sendNote,sendError;Button sendMaxButton;Action sendRefresh;
  int maxSeq,maxCurrent,maxInFlight;string maxTo="",maxAmount="",maxAccount="";Process maxEngine;bool filling;
  bool EngineRunning(){return commandSink!=null||(engine!=null&&!engine.HasExited);}
  internal Window SendWindow(){
@@ -187,14 +227,20 @@ internal sealed partial class Wallet {
   var to=new TextBox{Tag="send-to"};AutomationProperties.SetName(to,"Recipient address");body.Children.Add(to);
   body.Children.Add(Label("Amount in PCOL",13));
   var row=new Grid{Margin=new Thickness(0,8,0,18)};row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-  var amount=new TextBox{Tag="send-amount",Margin=new Thickness(0)};AutomationProperties.SetName(amount,"Amount in PCOL");row.Children.Add(amount);
+  // Left to right in every flow direction: the digits and '.' as typed.
+  var amount=new TextBox{Tag="send-amount",Margin=new Thickness(0),FlowDirection=FlowDirection.LeftToRight};AutomationProperties.SetName(amount,"Amount in PCOL");row.Children.Add(amount);
   var max=new Button{Content=MaxLabel,Tag="send-max",Style=(Style)window.FindResource("Secondary"),Margin=new Thickness(10,0,0,0),MinWidth=76,Padding=new Thickness(16,0,16,0),VerticalAlignment=VerticalAlignment.Stretch};
   AutomationProperties.SetName(max,"MAX: fill in the largest amount you can send");Grid.SetColumn(max,1);row.Children.Add(max);body.Children.Add(row);
+  // The input rule and, for what is in the box now, its correction, in the UI language (Arabic right to left).
+  bool arabic=PresenceText.Arabic;var dir=arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
+  var rule=Label(InputRule(arabic),13);rule.Tag="send-rule";rule.FlowDirection=dir;body.Children.Add(rule);
+  var error=Label("",14);error.Tag="send-error";error.FlowDirection=dir;error.FontWeight=FontWeights.SemiBold;error.Foreground=Brush("#F4F8FB");error.Visibility=Visibility.Collapsed;body.Children.Add(error);
   var note=Label(MaxNote,13);note.Tag="send-note";body.Children.Add(note);
   body.Children.Add(Label("Review the recipient, amount and maximum fee before signing.",13));
   var review=Btn("Review transfer");review.Tag="send-review";body.Children.Add(review);var dialog=Dialog("Send PCOL",body);
   Action enable=()=>{max.IsEnabled=EngineRunning()&&FullAddress(to.Text);};
-  to.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;enable();};amount.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;};
+  // The same rule while typing and after a paste (both change the text): the correction, never a change to the text.
+  to.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;enable();};amount.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;ShowAmountProblem(error,TypingProblem(amount.Text));};
   max.Click+=(s,e)=>{
    string recipient=to.Text.Trim();
    if(!EngineRunning()||!FullAddress(recipient)){note.Text=MaxUnavailable;return;}
@@ -204,26 +250,34 @@ internal sealed partial class Wallet {
    if(pending){maxCurrent=seq;maxInFlight=seq;}
   };
   review.Click+=(s,e)=>{
-   bool commaDecimal=CommaDecimal();
-   string canonical=Typed(amount.Text,commaDecimal);if(canonical==null){note.Text=commaDecimal?AmountFormatPlain:AmountFormat;return;}
-   bool before=pending;Command(Cmd("method","quote_send","to",to.Text.Trim(),"amount",canonical));
+   // One rule in every culture (owner decision 5.1): the box's text is sent as it is, or refused with the reason.
+   string problem=AmountProblem(amount.Text);if(problem!=null){ShowAmountProblem(error,problem);return;}
+   bool before=pending;Command(Cmd("method","quote_send","to",to.Text.Trim(),"amount",Typed(amount.Text)));
    // Not sent (no engine, or a request still pending): the reason in the window too, which stays open.
    if(pending&&!before)dialog.Close();else note.Text=Get<TextBlock>("Message").Text;};
-  dialog.Closed+=(s,e)=>{if(sendWindow==dialog){sendWindow=null;sendTo=null;sendAmount=null;sendNote=null;sendMaxButton=null;sendRefresh=null;maxCurrent=0;}};
-  sendWindow=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendMaxButton=max;sendRefresh=enable;enable();
+  dialog.Closed+=(s,e)=>{if(sendWindow==dialog){sendWindow=null;sendTo=null;sendAmount=null;sendNote=null;sendError=null;sendMaxButton=null;sendRefresh=null;maxCurrent=0;}};
+  sendWindow=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendError=error;sendMaxButton=max;sendRefresh=enable;enable();
   return dialog;
  }
  void MaxAnswer(int seq,Dictionary<string,object> d,string type){
   if(seq!=maxCurrent||sendWindow==null||!sendWindow.IsVisible)return;
   maxCurrent=0;
   if(type=="error"){sendNote.Text=Text(d,"message");return;}
-  string amount=Text(d,"amount");
-  if(Typed(amount)!=amount)return;
   if(sendTo.Text.Trim()!=maxTo||sendAmount.Text!=maxAmount||address!=maxAccount||engine!=maxEngine||!string.Equals(Text(d,"to"),maxTo,StringComparison.OrdinalIgnoreCase))return;
-  // In the form this window's Review accepts (UX-01: a comma-decimal culture takes no comma), so MAX reaches Review unchanged.
-  filling=true;try{sendAmount.Text=MaxField(amount,CommaDecimal());sendAmount.CaretIndex=sendAmount.Text.Length;}finally{filling=false;}
+  // Owner decision 5.1: the engine's canonical amount, unchanged in every culture (no grouping), and only when it is the
+  // answer's exact wei: what the box shows is what Review sends.
+  string field=FieldAmount(Text(d,"amount"));
+  if(field==null||Wei(field)!=Text(d,"amountWei")){sendNote.Text=MaxInconsistent(PresenceText.Arabic);return;}
+  filling=true;try{sendAmount.Text=field;sendAmount.CaretIndex=sendAmount.Text.Length;}finally{filling=false;}
   sendNote.Text=MaxFilled(Text(d,"maximumFee"));
  }
+ // The correction for a problem under the amount (collapsed when there is none), in the UI language.
+ static void ShowAmountProblem(TextBlock error,string problem){
+  if(problem==null){error.Text="";error.Visibility=Visibility.Collapsed;return;}
+  error.Text=AmountMessage(problem,PresenceText.Arabic);error.Visibility=Visibility.Visible;
+ }
+ // Owner decision 5.1: the review's explanation of ',' and '.', in the UI language (Arabic right to left).
+ TextBlock FormatLabel(){var t=Label(FormatNote(PresenceText.Arabic),13);t.Tag="review-format";t.FlowDirection=PresenceText.Arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;return t;}
  // Activity rows: the engine's transaction kinds (a registration by replacement is a "registration").
  static string KindLabel(string kind){return kind=="registration"?"Mining registration":kind=="rejoin"?"Mining rejoin · exit":kind=="reactivation"?"Mining reactivation":kind=="topup"?"Bond top-up":"Sent PCOL";}
  static IEnumerable<string> Strings(Dictionary<string,object> d,string key){object v;if(!d.TryGetValue(key,out v)||!(v is IEnumerable)||v is string)yield break;foreach(object item in (IEnumerable)v)if(item is string)yield return (string)item;}
@@ -265,10 +319,10 @@ internal sealed partial class Wallet {
   foreach(string line in replace)body.Children.Add(Label(line,14));body.Children.Add(Label("Network "+Text(q,"chainId"),13));body.Children.Add(Label("To",13));body.Children.Add(new TextBox{Text=Text(q,"to"),IsReadOnly=true,FontSize=13});body.Children.Add(Label((reg?"Bond now: ":top?"Top-up: ":"Amount: ")+Group(Text(q,"amount"))+" PCOL",19));
   if(reg&&Flag(q,"probation"))body.Children.Add(Label("The rest of the "+Group(Text(q,"bondTarget"))+" PCOL bond is earned from your mining rewards. You can top it up any time.",13));
   if(top)body.Children.Add(Label("Bond held now: "+Group(Text(q,"bondHeld"))+" of "+Group(Text(q,"bondTarget"))+" PCOL. If rewards fill part of it first, the extra top-up returns to you.",13));
-  if(top&&Text(q,"note").Length>0)body.Children.Add(Label(Text(q,"note"),13));body.Children.Add(Label("Maximum fee: "+Group(Text(q,"maximumFee"))+" PCOL",14));body.Children.Add(Label("Maximum total: "+Group(Text(q,"maximumTotal"))+" PCOL",17));body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));var button=Btn("Confirm & sign");button.Tag="review-confirm";body.Children.Add(button);var dialog=Dialog("Review transaction",body);button.Click+=(s,e)=>{confirmed();Command(Cmd("method","confirm","quote_id",Text(q,"quoteId")));dialog.Close();};return dialog;}
+  if(top&&Text(q,"note").Length>0)body.Children.Add(Label(Text(q,"note"),13));body.Children.Add(Label("Maximum fee: "+Group(Text(q,"maximumFee"))+" PCOL",14));body.Children.Add(Label("Maximum total: "+Group(Text(q,"maximumTotal"))+" PCOL",17));body.Children.Add(FormatLabel());body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));var button=Btn("Confirm & sign");button.Tag="review-confirm";body.Children.Add(button);var dialog=Dialog("Review transaction",body);button.Click+=(s,e)=>{confirmed();Command(Cmd("method","confirm","quote_id",Text(q,"quoteId")));dialog.Close();};return dialog;}
  void ReviewRejoin(Dictionary<string,object> q){var body=new StackPanel();body.Children.Add(Label(Text(q,"kind")=="rejoin"?"Review mining rejoin":"Review mining reactivation",26));body.Children.Add(Label("Network "+Text(q,"chainId"),13));body.Children.Add(Label("Registry",13));body.Children.Add(new TextBox{Text=Text(q,"to"),IsReadOnly=true,FontSize=13});
   object steps;if(q.TryGetValue("steps",out steps)&&steps is IEnumerable&&!(steps is string)){int i=1;foreach(object step in (IEnumerable)steps){if(step is string){body.Children.Add(Label(i+". "+(string)step,14));i++;}}}
-  body.Children.Add(Label("Transactions signed by this wallet: up to "+Text(q,"transactions"),14));body.Children.Add(Label("Amount: 0 PCOL · the bond stays locked",17));body.Children.Add(Label("Maximum fees: "+Group(Text(q,"maximumFee"))+" PCOL",17));body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));
+  body.Children.Add(Label("Transactions signed by this wallet: up to "+Text(q,"transactions"),14));body.Children.Add(Label("Amount: 0 PCOL · the bond stays locked",17));body.Children.Add(Label("Maximum fees: "+Group(Text(q,"maximumFee"))+" PCOL",17));body.Children.Add(FormatLabel());body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));
   var button=Btn("Confirm & start rejoin");body.Children.Add(button);var dialog=Dialog("Review mining rejoin",body);bool confirmed=false;button.Click+=(s,e)=>{confirmed=true;Command(Cmd("method","confirm","quote_id",Text(q,"quoteId")));dialog.Close();};dialog.ShowDialog();if(!confirmed)Command(Cmd("method","cancel"));}
  void Receive(){var body=new StackPanel();body.Children.Add(Label("Receive PCOL",27));body.Children.Add(Label("Use this address on the same PoCol network only.",14));body.Children.Add(new TextBox{Text=address,IsReadOnly=true,FontSize=14,TextWrapping=TextWrapping.Wrap});var copy=Btn("Copy public address");copy.Click+=(s,e)=>Copy();body.Children.Add(copy);Dialog("Receive PCOL",body).ShowDialog();}
  void Copy(){try{Clipboard.SetText(address);Message("Public address copied.");}catch(Exception e){Message(e.Message);}}

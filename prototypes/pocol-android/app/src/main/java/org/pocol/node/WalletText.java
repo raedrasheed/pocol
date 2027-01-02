@@ -130,30 +130,67 @@ final class WalletText {
         for(int i=0;i<whole.length();i++){if(i>0&&(whole.length()-i)%3==0)out.append(',');out.append(whole.charAt(i));}
         return out.append(rest).toString();
     }
-    /** Wallet UX-01: the canonical amount (no separators) the engine receives for what was typed or pasted, or null when
-     *  it is not one exact form: plain digits ("1000.5") or thousands grouped by commas only, three digits per group after
-     *  a first group of 1 to 3 without a leading zero ("1,000.5"); at most 18 decimals after a point. Anything else
-     *  (other separators, "1,00", "1.000,5", spaces inside, signs, exponents) is refused, never guessed. */
-    static String typedAmount(String typed){return typedAmount(typed,false);}
-    /** As above; `commaDecimal`: the device writes decimals with a comma, so "1,500" could mean 1.5 there and any comma is
-     *  refused (plain digits with a point only). */
-    static String typedAmount(String typed,boolean commaDecimal){
-        if(typed==null)return null;String t=trimmed(typed);
-        if(t.matches("[0-9]+(\\.[0-9]{1,18})?"))return t;
-        if(!commaDecimal&&t.matches("[1-9][0-9]{0,2}(,[0-9]{3})+(\\.[0-9]{1,18})?"))return t.replace(",","");
-        return null;
+    /** Owner decision 5.1 (2027-01), one number format on Android and Windows, whatever the device language:
+     *  digits 0-9 only; the amount field and MAX take digits without thousands separators and '.' for decimals
+     *  (1234567.5); balances, activity, reviews and confirmations show ',' between thousands and '.' for decimals
+     *  (1,234,567.5 PCOL, `grouped`); up to 18 decimals, exact (string and BigInteger work only, no floating point).
+     *  The field's text is the exact value the engine receives; nothing typed or pasted is converted. */
+    static final java.math.BigInteger U256_MAX=java.math.BigInteger.ONE.shiftLeft(256).subtract(java.math.BigInteger.ONE);
+    /** The canonical amount the engine receives for what was typed or pasted (only ASCII space, tab, CR and LF around it
+     *  dropped), or null when `amountProblem` names a problem. */
+    static String typedAmount(String typed){return amountProblem(typed)==null?trimmed(typed):null;}
+    /** Why a typed or pasted amount is refused, or null when it is accepted: "empty", "comma" (any comma: "1,500" could
+     *  mean 1500 or 1.5, so it is never read as either), "digits" (digits other than 0-9, such as Arabic-Indic ones),
+     *  "decimals" (more than 18), "zero", "large" (more than the largest U256 in wei) or "format" (anything else: other
+     *  separators, spaces inside, signs, exponents, a bare point). */
+    static String amountProblem(String typed){
+        String t=typed==null?"":trimmed(typed);
+        if(t.isEmpty())return "empty";
+        if(t.indexOf(',')>=0)return "comma";
+        for(int i=0;i<t.length();i++){char c=t.charAt(i);if(Character.isDigit(c)&&(c<'0'||c>'9'))return "digits";}
+        if(!t.matches("[0-9]+(\\.[0-9]+)?"))return "format";
+        int dot=t.indexOf('.');if(dot>=0&&t.length()-dot-1>18)return "decimals";
+        if((dot<0?t:t.substring(0,dot)).replaceFirst("^0+","").length()>60)return "large";
+        java.math.BigInteger w=new java.math.BigInteger(weiDigits(t));
+        if(w.signum()==0)return "zero";
+        return w.compareTo(U256_MAX)>0?"large":null;
     }
-    /** Wallet UX-01/02: whether `locale` writes decimals with a comma (then no comma is accepted at all). */
-    static boolean commaDecimal(java.util.Locale locale){return new java.text.DecimalFormatSymbols(locale).getDecimalSeparator()==',';}
-    /** Wallet UX-02: the text MAX puts in the amount field for the engine's canonical `amount`: grouped, except where
-     *  the locale writes decimals with a comma, whose Review takes no comma (UX-01), so the canonical digits there. What
-     *  MAX writes must pass the same dialog's Review unchanged. */
-    static String maxField(String amount,boolean commaDecimal){return commaDecimal?amount:grouped(amount);}
+    /** While typing: the same problems, except none yet for an empty field, a zero (0, 0., 0.0: the digits may follow) or
+     *  a number still waiting for its decimals (12.); Review reports those. */
+    static String typingProblem(String typed){
+        String p=amountProblem(typed);
+        if(p==null||p.equals("empty")||p.equals("zero"))return null;
+        return p.equals("format")&&trimmed(typed).matches("[0-9]+\\.")?null:p;
+    }
+    /** The exact value in wei of an accepted amount, as decimal digits (null when refused). */
+    static String wei(String amount){return typedAmount(amount)==null?null:new java.math.BigInteger(weiDigits(trimmed(amount))).toString();}
+    private static String weiDigits(String t){int dot=t.indexOf('.');String whole=dot<0?t:t.substring(0,dot),frac=dot<0?"":t.substring(dot+1);StringBuilder b=new StringBuilder(whole).append(frac);for(int i=frac.length();i<18;i++)b.append('0');return b.toString();}
+    /** What MAX puts in the amount field for the engine's canonical `amount`: that amount unchanged (no grouping, in
+     *  every language), so the same dialog's Review receives exactly it; null when it is not one the field accepts. */
+    static String fieldAmount(String amount){return amount!=null&&amount.equals(typedAmount(amount))?amount:null;}
     /** Only space, tab, CR and LF around a typed or pasted amount are dropped, as on Windows (String.trim() would also
      *  drop other control characters, .NET Trim() other Unicode spaces such as U+00A0): anything else stays and is refused. */
     static String trimmed(String s){int a=0,b=s.length();while(a<b&&" \t\r\n".indexOf(s.charAt(a))>=0)a++;while(b>a&&" \t\r\n".indexOf(s.charAt(b-1))>=0)b--;return s.substring(a,b);}
-    static final String AMOUNT_FORMAT_PLAIN="Enter the amount in digits with a point for decimals (up to 18 decimal places) and no thousands separators.";
-    static final String AMOUNT_FORMAT="Enter the amount in digits with up to 18 decimal places. Separate thousands only with commas, for example 1,000.5.";
+    /** The correction shown for `problem` (amountProblem), in the UI language: English or Arabic. */
+    static String amountMessage(String problem,boolean arabic){
+        String[] m;
+        switch(problem==null?"":problem){
+            case "empty":m=new String[]{"Enter an amount.","أدخل المبلغ."};break;
+            case "comma":m=new String[]{"Commas are not accepted in the amount: 1,500 could mean 1500 or 1.5. Type digits only, with a point for decimals, for example 1234567.5.","لا تُقبل الفواصل في المبلغ: قد تعني 1,500 إما 1500 أو 1.5. اكتب الأرقام فقط، مع نقطة للكسور العشرية، مثل 1234567.5."};break;
+            case "digits":m=new String[]{"Use the digits 0123456789 only, with a point for decimals, for example 1234567.5.","استخدم الأرقام 0123456789 فقط، مع نقطة للكسور العشرية، مثل 1234567.5."};break;
+            case "decimals":m=new String[]{"Use at most 18 decimal places.","استخدم 18 منزلة عشرية على الأكثر."};break;
+            case "zero":m=new String[]{"Enter an amount greater than zero.","أدخل مبلغًا أكبر من الصفر."};break;
+            case "large":m=new String[]{"This amount is too large.","هذا المبلغ كبير جدًا."};break;
+            default:m=new String[]{"Enter the amount in digits with a point for decimals and no thousands separators, signs or spaces, for example 1234567.5.","أدخل المبلغ بالأرقام مع نقطة للكسور العشرية ودون فواصل للآلاف أو إشارات أو مسافات، مثل 1234567.5."};
+        }
+        return m[arabic?1:0];
+    }
+    /** The Send dialog's input rule under the amount, in the UI language. */
+    static String inputRule(boolean arabic){return arabic?"اكتب الأرقام فقط، مع نقطة للكسور العشرية ودون فواصل للآلاف، مثل 1234567.5.":"Type digits only, with a point for decimals and no thousands separators, for example 1234567.5.";}
+    /** The review's explanation of the displayed form, in the UI language. */
+    static String formatNote(boolean arabic){return arabic?"في المبالغ المعروضة تفصل الفاصلة ',' بين الآلاف وتدل النقطة '.' على الكسور العشرية: 1,234,567.5 PCOL تعني 1234567.5 PCOL.":"In the amounts shown, ',' separates thousands and '.' marks decimals: 1,234,567.5 PCOL means 1234567.5 PCOL.";}
+    /** A MAX answer whose amount and amountWei disagree fills nothing. */
+    static String maxInconsistent(boolean arabic){return arabic?"أعطى MAX إجابة غير متسقة، لذا لم يُملأ أي شيء. أدخل المبلغ بنفسك.":"MAX gave an inconsistent answer, so nothing was filled in. Enter the amount yourself.";}
     /** Wallet UX-02: the Send dialog's MAX button. */
     static final String MAX_LABEL="MAX";
     static final String MAX_NOTE="MAX fills in your spendable balance less the maximum network fee, which stays reserved. You can still edit the amount; Review checks it again.";

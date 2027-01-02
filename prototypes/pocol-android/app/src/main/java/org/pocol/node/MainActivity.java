@@ -52,7 +52,7 @@ public final class MainActivity extends Activity {
     private final SendMax sendMax=new SendMax();
     private AlertDialog sendDialog;
     private EditText sendTo,sendAmount;
-    private TextView sendNote;
+    private TextView sendNote,sendError;
     private Runnable sendRefresh;
     private boolean filling;
     /** Stage 4 PR C2 (owner decision C2 A1): requests awaited by id, and the kinds of commands whose service replies
@@ -186,8 +186,9 @@ public final class MainActivity extends Activity {
         TextView version=text("PoCol Wallet · "+appVersion(),12,MUTED,false);version.setGravity(Gravity.CENTER);content.addView(version);
     }
     /** Send PCOL. Wallet UX-02: MAX beside the amount asks the engine (max_send) for the largest transfer to the
-     *  recipient; the amount stays editable, and Review quotes exactly what is in the field. UX-01: a pasted amount
-     *  grouped by commas is accepted in its strict form and sent canonical; anything ambiguous is refused here. */
+     *  recipient; the amount stays editable, and Review quotes exactly what is in the field. Owner decision 5.1
+     *  (2027-01): the field takes digits without thousands separators and '.' for decimals in every language, typed or
+     *  pasted; anything else (a comma above all) is refused with the correction in the UI language, never converted. */
     private void send(){
         if(service==null){notice("Connect your wallet before sending.");return;}
         if(sendDialog!=null){AlertDialog old=sendDialog;sendDialog=null;old.dismiss();}
@@ -196,11 +197,15 @@ public final class MainActivity extends Activity {
         TextView caption=text("Amount in PCOL",13,MUTED,true);form.addView(caption);
         LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);form.addView(row,new LinearLayout.LayoutParams(-1,-2));
         // The numeric keyboard, without its key filter: a pasted "1,000.5" (or anything else) reaches the strict check
-        // as it is, instead of being silently stripped of characters.
-        EditText amount=new EditText(this);amount.setId(View.generateViewId());caption.setLabelFor(amount.getId());amount.setHint("0.00");amount.setTextColor(INK);amount.setHintTextColor(MUTED);amount.setTextSize(16);amount.setSingleLine(true);amount.setRawInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);amount.setMinHeight(dp(54));amount.setPadding(dp(14),dp(12),dp(14),dp(12));amount.setBackground(surface(BG,12));amount.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);amount.setTag("send-amount");
+        // as it is, instead of being silently stripped of characters. Left to right in every layout direction.
+        EditText amount=new EditText(this);amount.setTextDirection(View.TEXT_DIRECTION_LTR);amount.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);amount.setId(View.generateViewId());caption.setLabelFor(amount.getId());amount.setHint("0.00");amount.setTextColor(INK);amount.setHintTextColor(MUTED);amount.setTextSize(16);amount.setSingleLine(true);amount.setRawInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);amount.setMinHeight(dp(54));amount.setPadding(dp(14),dp(12),dp(14),dp(12));amount.setBackground(surface(BG,12));amount.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);amount.setTag("send-amount");
         row.addView(amount,new LinearLayout.LayoutParams(0,-2,1));
         Button max=new Button(this);max.setText(WalletText.MAX_LABEL);max.setAllCaps(false);max.setTextSize(14);max.setTextColor(INK);max.setTypeface(Typeface.create("sans-serif-medium",0));max.setBackground(touch(SOFT,12));max.setMinHeight(dp(54));max.setMinWidth(dp(64));max.setPadding(dp(12),0,dp(12),0);max.setTag("send-max");max.setContentDescription("MAX: fill in the largest amount you can send");
-        LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(-2,-2);mp.setMargins(dp(8),0,0,0);row.addView(max,mp);gap(form,12);
+        LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(-2,-2);mp.setMargins(dp(8),0,0,0);row.addView(max,mp);
+        // The input rule and, for what is in the field now, its correction, in the UI language (Arabic right to left).
+        boolean arabic=PresenceText.arabic();int dir=arabic?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR;
+        TextView rule=text(WalletText.inputRule(arabic),12,MUTED,false);rule.setTag("send-rule");rule.setLayoutDirection(dir);rule.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);form.addView(rule);
+        TextView error=text("",13,INK,true);error.setTag("send-error");error.setLayoutDirection(dir);error.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);error.setVisibility(View.GONE);form.addView(error);gap(form,12);
         TextView note=text(WalletText.MAX_NOTE,13,MUTED,false);note.setTag("send-note");form.addView(note);
         form.addView(text("You will review the recipient, amount and maximum fee before signing.",13,MUTED,false));
         // MAX only while the engine is there and the recipient is a full address; an edit makes any MAX answer stale.
@@ -211,6 +216,13 @@ public final class MainActivity extends Activity {
             public void afterTextChanged(android.text.Editable e){if(!filling)sendMax.invalidate();enableMax.run();}
         };
         to.addTextChangedListener(edited);amount.addTextChangedListener(edited);
+        // The same rule while typing and after a paste: the correction as soon as the text cannot become an amount (an
+        // empty field or a number still waiting for its decimals shows none), never a change to the text.
+        amount.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence c,int a,int b,int d){}
+            public void onTextChanged(CharSequence c,int a,int b,int d){}
+            public void afterTextChanged(android.text.Editable e){showAmountProblem(error,WalletText.typingProblem(e.toString()));}
+        });
         max.setOnClickListener(v->{
             String recipient=to.getText().toString().trim();
             if(service==null||!WalletText.fullAddress(recipient)){note.setText(WalletText.MAX_UNAVAILABLE);return;}
@@ -218,14 +230,13 @@ public final class MainActivity extends Activity {
             if(!command(object("method","max_send","to",recipient),"max"))sendMax.notSent();
         });
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Send PCOL").setView(scrollBody(form)).setNegativeButton("Cancel",null).setPositiveButton("Review",null).create();
-        dialog.setOnDismissListener(d->{if(sendDialog==dialog){sendDialog=null;sendTo=null;sendAmount=null;sendNote=null;sendRefresh=null;sendMax.invalidate();}});
+        dialog.setOnDismissListener(d->{if(sendDialog==dialog){sendDialog=null;sendTo=null;sendAmount=null;sendNote=null;sendError=null;sendRefresh=null;sendMax.invalidate();}});
         dialog.setOnShowListener(v->{styleDialog(dialog);enableMax.run();dialog.getButton(-1).setOnClickListener(b->{
-            // A device that writes decimals with a comma takes no comma at all (UX-01: "1,500" could mean 1.5 there).
-            boolean commaDecimal=WalletText.commaDecimal(java.util.Locale.getDefault());
-            String canonical=WalletText.typedAmount(amount.getText().toString(),commaDecimal);
-            if(canonical==null){note.setText(commaDecimal?WalletText.AMOUNT_FORMAT_PLAIN:WalletText.AMOUNT_FORMAT);return;}
-            if(command(object("method","quote_send","to",to.getText().toString().trim(),"amount",canonical),"general"))dialog.dismiss();});});
-        sendDialog=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendRefresh=enableMax;
+            // One rule in every language (owner decision 5.1): the field's text is sent as it is, or refused with the reason.
+            String typed=amount.getText().toString(),problem=WalletText.amountProblem(typed);
+            if(problem!=null){showAmountProblem(error,problem);return;}
+            if(command(object("method","quote_send","to",to.getText().toString().trim(),"amount",WalletText.typedAmount(typed)),"general"))dialog.dismiss();});});
+        sendDialog=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendError=error;sendRefresh=enableMax;
         dialog.show();
     }
     /** Wallet UX-02: a MAX answer fills the amount only when it answers the open dialog's latest MAX and nothing it
@@ -237,18 +248,24 @@ public final class MainActivity extends Activity {
         String type=Json.str(a.response,"type");
         if(type.equals("error")){sendNote.setText(Json.str(a.response,"message"));return;}
         if(!type.equals("max_send"))return;
-        String amount=Json.str(a.response,"amount");
-        if(WalletText.typedAmount(amount)==null||!amount.equals(WalletText.typedAmount(amount)))return;
         if(!sendMax.unchanged(sendTo.getText().toString().trim(),sendAmount.getText().toString(),snapshot.optString("address"),Json.str(a.response,"to")))return;
-        // In the form this dialog's Review accepts (UX-01: a comma-decimal locale takes no comma), so MAX reaches Review unchanged.
-        filling=true;try{sendAmount.setText(WalletText.maxField(amount,WalletText.commaDecimal(java.util.Locale.getDefault())));sendAmount.setSelection(sendAmount.length());}finally{filling=false;}
+        // Owner decision 5.1: the engine's canonical amount, unchanged in every language (no grouping, no locale), and
+        // only when it is the answer's exact wei: what the field shows is what Review sends.
+        String field=WalletText.fieldAmount(Json.str(a.response,"amount"));
+        if(field==null||!WalletText.wei(field).equals(Json.str(a.response,"amountWei"))){sendNote.setText(WalletText.maxInconsistent(PresenceText.arabic()));return;}
+        filling=true;try{sendAmount.setText(field);sendAmount.setSelection(sendAmount.length());}finally{filling=false;}
         sendNote.setText(WalletText.maxFilled(Json.str(a.response,"maximumFee")));
+    }
+    /** The correction for `problem` under the amount (hidden when there is none), in the UI language. */
+    private void showAmountProblem(TextView error,String problem){
+        if(problem==null){error.setText("");error.setVisibility(View.GONE);return;}
+        error.setText(WalletText.amountMessage(problem,PresenceText.arabic()));error.setVisibility(View.VISIBLE);
     }
     private void receive(){
         LinearLayout c=dialogBody();c.addView(text("Receive PCOL",24,INK,true));c.addView(text("Use this address on the same PoCol network only.",14,MUTED,false));gap(c,12);TextView a=text(address,15,INK,true);a.setTypeface(Typeface.MONOSPACE);a.setPadding(dp(14),dp(16),dp(14),dp(16));a.setBackground(surface(BG,12));a.setTextIsSelectable(true);c.addView(a);gap(c,12);button(c,"Copy address",true,this::copy);button(c,"Share address",false,()->startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,address),"Share PoCol address")));AlertDialog d=new AlertDialog.Builder(this).setView(scrollBody(c)).setNegativeButton("Done",null).create();d.show();styleDialog(d);
     }
     private void reviewRow(LinearLayout body,String label,String value,boolean account){
-        body.addView(text(label,12,MUTED,true));TextView v=text(value,account?13:18,INK,!account);v.setTextIsSelectable(true);if(account)v.setTypeface(Typeface.MONOSPACE);body.addView(v);gap(body,10);
+        body.addView(text(label,12,MUTED,true));TextView v=text(value,account?13:18,INK,!account);v.setTextIsSelectable(true);v.setTextDirection(View.TEXT_DIRECTION_LTR);if(account)v.setTypeface(Typeface.MONOSPACE);body.addView(v);gap(body,10);
     }
     private static String[] strings(JSONArray a){if(a==null)return new String[0];String[] out=new String[a.length()];for(int i=0;i<out.length;i++)out[i]=a.optString(i);return out;}
     private void review(JSONObject q){
@@ -263,7 +280,10 @@ public final class MainActivity extends Activity {
         if(top)body.addView(text("Bond held now: "+WalletText.grouped(q.optString("bondHeld"))+" of "+WalletText.grouped(q.optString("bondTarget"))+" PCOL. If rewards fill part of it first, the extra top-up returns to you.",13,MUTED,false));
         if(top&&!q.optString("note").isEmpty())body.addView(text(q.optString("note"),13,MUTED,false));
         if(registration&&q.optBoolean("probation"))body.addView(text("The rest of the "+WalletText.grouped(q.optString("bondTarget"))+" PCOL bond is earned from your mining rewards. You can top it up any time.",13,MUTED,false));
-        reviewRow(body,rejoin?"Maximum fees":"Maximum fee",WalletText.grouped(q.optString("maximumFee"))+" PCOL",false);reviewRow(body,"Maximum total",WalletText.grouped(q.optString("maximumTotal"))+" PCOL",false);body.addView(text("Review expires in 60 seconds.",12,MUTED,false));
+        reviewRow(body,rejoin?"Maximum fees":"Maximum fee",WalletText.grouped(q.optString("maximumFee"))+" PCOL",false);reviewRow(body,"Maximum total",WalletText.grouped(q.optString("maximumTotal"))+" PCOL",false);
+        // Owner decision 5.1: what ',' and '.' mean in these amounts, in the UI language (Arabic right to left).
+        TextView format=text(WalletText.formatNote(PresenceText.arabic()),12,MUTED,false);format.setTag("review-format");format.setLayoutDirection(PresenceText.arabic()?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR);format.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);body.addView(format);
+        body.addView(text("Review expires in 60 seconds.",12,MUTED,false));
         quoteDialog=new AlertDialog.Builder(this).setTitle(registration?(replacing!=null?"Review registration by replacement":"Review registration"):top?"Review bond top-up":rejoin?"Review mining rejoin":"Review transfer").setView(scrollBody(body)).setNegativeButton("Cancel",(d,w)->command(object("method","cancel"))).setPositiveButton("Confirm & sign",(d,w)->command(object("method","confirm","quote_id",id))).setOnCancelListener(d->command(object("method","cancel"))).create();quoteDialog.show();styleDialog(quoteDialog);
     }
     /** Sends the role chosen in Settings; the engine's next snapshot carries it and re-renders the tabs. The role already
