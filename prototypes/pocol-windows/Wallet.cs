@@ -194,6 +194,21 @@ internal sealed partial class Wallet {
  // What MAX puts in the amount box for the engine's canonical amount: that amount unchanged (no grouping, in every
  // culture), so the same window's Review receives exactly it; null when it is not one the box accepts.
  internal static string FieldAmount(string amount){return amount!=null&&amount==Typed(amount)?amount:null;}
+ // WPF keeps only the text before the first line break of a paste into a single-line box (its paste filter stops at CR,
+ // LF, VT, FF, NEL, LS or PS), which would turn two pasted lines "1000" and "5" into 1000 silently. So a paste with a
+ // line break is checked whole, as Android keeps it: the box's text with `pasted` in place of the selection. When line
+ // breaks remain inside it, the paste is refused with `problem` and the box keeps its text (null). Otherwise the box gets
+ // that text without what surrounds the amount (the same amount; the rule then checks it). A drop has no known position,
+ // so a dropped text with a line break is refused. Without a line break: null and no problem, WPF pastes it unchanged.
+ internal static readonly char[] LineBreaks={'\r','\n','\v','\f','\u0085','\u2028','\u2029'};
+ internal static string Pasted(string box,int start,int length,string pasted,bool drop,out string problem){
+  problem=null;
+  if(pasted==null||pasted.IndexOfAny(LineBreaks)<0)return null;
+  if(drop){problem=AmountProblem(pasted)??"format";return null;}
+  string whole=box.Substring(0,start)+pasted+box.Substring(start+length),kept=Trimmed(whole);
+  if(kept.IndexOfAny(LineBreaks)<0)return kept;
+  problem=AmountProblem(whole)??"format";return null;
+ }
  // The correction shown for a problem (AmountProblem), in the UI language: English or Arabic (the Android texts).
  internal static string AmountMessage(string problem,bool arabic){
   string[] m;
@@ -247,6 +262,15 @@ internal sealed partial class Wallet {
   Action enable=()=>{max.IsEnabled=EngineRunning()&&FullAddress(to.Text);};
   // The same rule while typing and after a paste (both change the text): the correction, never a change to the text.
   to.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;enable();};amount.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;ShowAmountProblem(rule,error,TypingProblem(amount.Text));};
+  // A paste (or a drop) with a line break, which WPF would cut to its first line: checked whole instead (Pasted).
+  DataObject.AddPastingHandler(amount,(s,e)=>{
+   var data=e.SourceDataObject;string pasted=data!=null&&data.GetDataPresent(DataFormats.UnicodeText,true)?data.GetData(DataFormats.UnicodeText,true) as string:null;
+   string problem,kept=Pasted(amount.Text,amount.SelectionStart,amount.SelectionLength,pasted,e.IsDragDrop,out problem);
+   if(kept==null&&problem==null)return;
+   e.CancelCommand();
+   if(problem!=null){ShowAmountProblem(rule,error,problem);return;}
+   amount.Text=kept;amount.CaretIndex=kept.Length;
+  });
   max.Click+=(s,e)=>{
    string recipient=to.Text.Trim();
    if(!EngineRunning()||!FullAddress(recipient)){note.Text=MaxUnavailable;return;}
