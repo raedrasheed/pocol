@@ -73,6 +73,9 @@ jobs:
           cargo +1.99.1 test --release --locked --manifest-path prototypes/lp1-node/Cargo.toml --lib
           cargo +1.99.1 test --release --locked --manifest-path prototypes/lp4-execution/Cargo.toml --lib
           cargo +1.99.1 test --release --locked --manifest-path prototypes/pocold/Cargo.toml --test v3_scaffold --test v3_membership --test v3_fork_choice --test v3_execution
+          # Wallet UX owner decision 5.2: the library a consumer links has no revalidation test hook (a compile_fail
+          # example on Node::pool_pending); the hook's own test runs with the library's unit tests (--lib above).
+          cargo +1.99.1 test --release --locked --manifest-path prototypes/pocold/Cargo.toml --doc pool_pending
           # FN-4: the fresh network's committed profiles (deploy/mainnet/v3-profile.json, v3-rehearsal-profile.json), and
           # their A13 store-mode model (network_budget.rs: the figure install-linux.sh, the READMEs and REHEARSAL.md quote).
           cargo +1.99.1 test --release --locked --manifest-path prototypes/pocold/Cargo.toml --test fn4_profiles --test launch_delay_asert --test network_budget

@@ -67,6 +67,18 @@ mod on_chain {
         panic!("private fixture solution not found");
     }
 
+    /// Wallet UX-02 revalidation on the public path (owner decision 5.2): a new head (an empty block) while the pool holds
+    /// more than one revalidation slice of transactions. With a zero `Limits::pool_slice` the head revalidates one of them
+    /// (`rebuild_pool` runs one slice) and leaves the rest queued, so `Node::pool_pending` holds until `pool_settle`, as
+    /// a running node sees it between its background steps. The slice is restored afterwards.
+    fn unsettled_head(node:&mut pocold::node::Node,clock:&std::cell::Cell<u64>){
+        let pooled=node.pool.txs.len();assert!(pooled>=2,"more than one transaction to revalidate: {pooled}");
+        let slice=node.cfg.limits.pool_slice;node.cfg.limits.pool_slice=std::time::Duration::ZERO;
+        clock.set(clock.get()+4);let b=solve(node,Vec::new(),clock.get());assert!(node.import(b,None).unwrap());
+        node.cfg.limits.pool_slice=slice;
+        assert!(node.pool_pending(),"the new head left revalidation to do");
+    }
+
     /// The A03 identity of a USER phase without a creation fee: the sender's balance falls by exactly
     /// gas_used·effective_price + value, Escrow (the coinbase) gains the tips, and the supply falls by exactly
     /// gas_used·base_fee, the EIP-1559 base burn. No receipt carries a log a transaction did not emit.
@@ -419,6 +431,259 @@ mod on_chain {
         let before=balance(&node,me);let b=solve(&node,selection.txs,cfg.g_ts+8);assert!(node.import(b,None).unwrap());
         let lost=before-balance(&node,me);assert!(lost<=pocold::wallet::amount(q["maximumTotal"].as_str().unwrap()).unwrap()&&lost>U256::from(10u128.pow(15)),"{lost} {q}");
         assert_eq!(balance(&node,to),U256::from(10u128.pow(15)),"a new account receives the value; no creation fee");
+    }
+
+    /// Wallet UX-02 `max_send` on a v3 node through Wallet::handle: the largest ordinary transfer is the conservative
+    /// spendable balance less exactly 21,000 x the wallet's maximum fee (exact wei, the approved reply fields); nothing
+    /// is quoted, replaced, signed or pooled by it, so a reviewed quote still confirms; this account's pending outgoing
+    /// transactions are reserved at gas limit x max fee + value and pending incoming funds are never counted; Review
+    /// (quote_send) accepts the MAX amount and refuses a stale one after the balance dropped; a balance equal to the
+    /// maximum fee, an empty account, invalid and unsupported recipients and an offline wallet are refused.
+    #[test]
+    fn the_wallet_max_send_reserves_the_maximum_fee_and_changes_nothing(){
+        let dir=Temp::new();let cfg=node_cfg(|_|{});
+        let mut node=pocold::node::Node::open(node_config(&dir,false),node_spec(&cfg)).unwrap();let alice=devnet::account_key("alice");
+        let home_dir=Temp::new();let home=pocold::launcher::Home::open(&home_dir.0).unwrap();let me=home.key().unwrap().address();
+        let clock=std::cell::Cell::new(cfg.g_ts);
+        let mine=|node:&mut pocold::node::Node,want:usize|{clock.set(clock.get()+4);let p=node.chain.full_entry(&node.chain.head).unwrap();let selection=node.template_selection(&p,clock.get());
+            assert_eq!(selection.txs.len(),want);let b=solve(node,selection.txs,clock.get());assert!(node.import(b,None).unwrap());};
+        let mut wallet=pocold::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        let to=new_address(173);
+        let max=|w:&mut pocold::wallet::Wallet,n:&mut pocold::node::Node,to:&str|w.handle(n,&serde_json::json!({"method":"max_send","to":to}).to_string());
+        let send=|w:&mut pocold::wallet::Wallet,n:&mut pocold::node::Node,amount:&str|w.handle(n,&serde_json::json!({"method":"quote_send","to":format!("{to:#x}"),"amount":amount}).to_string());
+        let wei=|v:&serde_json::Value,k:&str|pocold::wallet::amount(v[k].as_str().unwrap()).unwrap();
+        let fee_now=|node:&pocold::node::Node|(next_base(node)*U256::from(2)+U256::from(1_000_000_000u64))*U256::from(21_000u64);
+        let t=format!("{to:#x}");
+        // An empty account: nothing to send.
+        let e=max(&mut wallet,&mut node,&t);assert!(e["type"]=="error"&&e["message"].as_str().unwrap().starts_with("Not enough PCOL to send"),"{e}");
+        let fund=priced_tx(&alice,0,me,U256::from(10u128.pow(18)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(fund,false).unwrap();
+        mine(&mut node,1);
+        // Normal: exact wei, the approved fields only.
+        let (bal,cost)=(balance(&node,me),fee_now(&node));
+        let m=max(&mut wallet,&mut node,&t);
+        assert_eq!(m,serde_json::json!({"type":"max_send","to":t,"amount":pocold::wallet::coins(bal-cost),"amountWei":(bal-cost).to_string(),
+            "maximumFee":pocold::wallet::coins(cost),"balance":pocold::wallet::coins(bal),"basisHeight":node.chain.head().height}),"{m}");
+        // Read only: a reviewed quote survives MAX and still confirms; nothing was pooled by MAX.
+        let q=send(&mut wallet,&mut node,"0.001");assert_eq!(q["type"],"quote","{q}");
+        let pooled=node.pool.txs.len();
+        assert_eq!(max(&mut wallet,&mut node,&t),m,"the same state gives the same answer");assert_eq!(node.pool.txs.len(),pooled,"MAX signs and pools nothing");
+        let done=wallet.handle(&mut node,&serde_json::json!({"method":"confirm","quote_id":q["quoteId"]}).to_string());assert_eq!(done["type"],"submitted","the quote reviewed before MAX confirms: {done}");
+        // Pending outgoing: reserved at gas limit x max fee + value (the pool's overdraft rule), not at its expected cost.
+        let spendable=bal-U256::from(10u128.pow(15))-wei(&q,"maximumFee");
+        let m3=max(&mut wallet,&mut node,&t);
+        assert_eq!((m3["amountWei"].as_str().unwrap(),m3["balance"].as_str().unwrap()),((spendable-cost).to_string().as_str(),pocold::wallet::coins(spendable).as_str()),"{m3}");
+        // Pending incoming: never counted.
+        let gift=priced_tx(&alice,1,me,U256::from(5*10u128.pow(17)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(gift,false).unwrap();
+        assert_eq!(max(&mut wallet,&mut node,&t),m3,"pending incoming funds do not raise MAX");
+        // Review revalidates: the MAX amount is quoted as is (never changed), with the same maximum fee.
+        let r=send(&mut wallet,&mut node,m3["amount"].as_str().unwrap());
+        assert_eq!((&r["type"],&r["amount"],&r["maximumFee"],&r["maximumTotal"]),(&serde_json::json!("quote"),&m3["amount"],&m3["maximumFee"],&serde_json::json!(pocold::wallet::coins(spendable))),"{r}");
+        // A stale MAX after another outgoing transfer is refused at review, not reduced.
+        let q2=send(&mut wallet,&mut node,"0.002");
+        assert_eq!(wallet.handle(&mut node,&serde_json::json!({"method":"confirm","quote_id":q2["quoteId"]}).to_string())["type"],"submitted");
+        let stale=send(&mut wallet,&mut node,m3["amount"].as_str().unwrap());
+        assert_eq!((stale["type"].as_str(),stale["message"].as_str()),(Some("error"),Some("Insufficient available balance for the amount and maximum fee")),"{stale}");
+        mine(&mut node,3);
+        // After inclusion: the new head balance (the gift now counts) and the head's fee.
+        let (bal,cost)=(balance(&node,me),fee_now(&node));
+        let m4=max(&mut wallet,&mut node,&t);assert_eq!((wei(&m4,"amount"),wei(&m4,"maximumFee"),m4["basisHeight"].as_u64()),(bal-cost,cost,Some(node.chain.head().height)),"{m4}");
+        // A balance equal to the maximum fee leaves nothing to send: pool a transfer leaving exactly that.
+        let leave=send(&mut wallet,&mut node,&pocold::wallet::coins(bal-cost-cost));
+        assert_eq!(wallet.handle(&mut node,&serde_json::json!({"method":"confirm","quote_id":leave["quoteId"]}).to_string())["type"],"submitted");
+        let e=max(&mut wallet,&mut node,&t);assert!(e["type"]=="error"&&e["message"].as_str().unwrap().starts_with("Not enough PCOL to send"),"{e}");
+        // While a new head's revalidation is still to do, this account's own unmined transaction is in neither the pool
+        // nor the pending state: MAX and Review wait instead of ignoring it; once settled it is reserved. The public path
+        // (owner decision 5.2: no test hook in the library): the pool holds more than one revalidation slice when a new
+        // head arrives (here a zero slice, Limits::pool_slice, and three pooled transactions), as a running node sees it
+        // between its background steps. The unit test node::wallet_revalidation_tests covers the same waits.
+        let key=home.key().unwrap();let nonce=node.pool_view().account(&me).map(|a|a.info.nonce).unwrap();
+        let other=priced_tx(&alice,2,new_address(176),U256::from(1u64),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(other,false).unwrap();
+        let own=Tx{chain_id:777938,nonce,max_priority:U256::from(1_000_000_000u64),max_fee:cost/U256::from(21_000u64),gas:21_000,to:Some(to),value:U256::ZERO,data:Default::default()}.sign_1559(&key);
+        node.submit_tx(own.clone(),false).unwrap();
+        unsettled_head(&mut node,&clock);
+        assert!(node.pool_pending()&&!node.pool.txs.iter().any(|(_,r)|r==&own),"the own transaction waits for revalidation");
+        for e in [max(&mut wallet,&mut node,&t),send(&mut wallet,&mut node,"0.000000000000000001")]{
+            assert_eq!(e["message"],"The node is still checking pending transactions after a new block. Try again in a moment.","{e}");
+        }
+        node.pool_settle();assert!(!node.pool_pending()&&node.pool.txs.iter().any(|(_,r)|r==&own),"settled");
+        let e=max(&mut wallet,&mut node,&t);assert!(e["type"]=="error"&&e["message"].as_str().unwrap().starts_with("Not enough PCOL to send"),"the own transaction is reserved: {e}");
+        // Recipients: the send screen's rule (full address, not zero, precompile, system program or contract).
+        let contract=alice.address().create(3);
+        let deploy=Tx{chain_id:777938,nonce:3,max_priority:U256::from(7),max_fee:next_base(&node)*U256::from(2)+U256::from(7),gas:200_000,to:None,value:U256::ZERO,
+            data:Bytes::from(vec![0x60,0x00,0x60,0x00,0x53,0x60,0x01,0x60,0x00,0xf3])}.sign_1559(&alice);
+        node.submit_tx(deploy,false).unwrap();mine(&mut node,4);
+        assert!(node.chain.view_of(&node.chain.head).unwrap().account(&contract).is_some_and(|a|a.info.code.as_ref().is_some_and(|c|!c.is_empty())),"the fixture contract has code");
+        for (bad,why) in [("0x1234","Enter the full 0x address (42 characters)"),(&format!("0x{}","zz".repeat(20)) as &str,"Invalid recipient address"),
+            (&format!("{:#x}",Address::ZERO),"Cannot send to zero, precompile or reserved system addresses"),(&format!("{:#x}",Address::with_last_byte(1)),"Cannot send to zero, precompile or reserved system addresses"),
+            (&format!("{:#x}",apply::program_address(0)),"Cannot send to zero, precompile or reserved system addresses"),(&format!("{contract:#x}"),"This send screen supports account transfers only")]{
+            let e=max(&mut wallet,&mut node,bad);assert_eq!((e["type"].as_str(),e["message"].as_str()),(Some("error"),Some(why)),"{bad}: {e}");
+        }
+        // Offline (the engine's own checks, as for quote_send): refused before any arithmetic.
+        let mut online=pocold::wallet::Wallet::new(&home).unwrap();
+        let e=max(&mut online,&mut node,&t);assert_eq!(e["message"],"Connect to the network before sending","{e}");
+    }
+
+    /// Wallet UX-02: a bond is held by the registry, never in the account balance MAX starts from.
+    #[test]
+    fn the_wallet_max_send_never_counts_a_locked_bond(){
+        let dir=Temp::new();let cfg=node_cfg(|_|{});
+        let mut node=pocold::node::Node::open(node_config(&dir,false),node_spec(&cfg)).unwrap();let alice=devnet::account_key("alice");
+        let home_dir=Temp::new();let home=pocold::launcher::Home::open(&home_dir.0).unwrap();let me=home.key().unwrap().address();
+        let mut clock=cfg.g_ts;
+        let mut mine=|node:&mut pocold::node::Node,want:usize|{clock+=4;let p=node.chain.full_entry(&node.chain.head).unwrap();let selection=node.template_selection(&p,clock);
+            assert_eq!(selection.txs.len(),want);let b=solve(node,selection.txs,clock);assert!(node.import(b,None).unwrap());};
+        let fund=priced_tx(&alice,0,me,U256::from(10u128.pow(18)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(fund,false).unwrap();
+        mine(&mut node,1);
+        let mut wallet=pocold::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"set_mode","mode":"miner"}"#)["type"],"mode");
+        let q=wallet.handle(&mut node,r#"{"method":"quote_register","bond":"0.5"}"#);assert_eq!(q["type"],"quote","{q}");
+        assert_eq!(wallet.handle(&mut node,&serde_json::json!({"method":"confirm","quote_id":q["quoteId"]}).to_string())["type"],"submitted");
+        mine(&mut node,1);
+        let status=wallet.status(&node);assert_eq!(status["bondHeld"],"0.5","{status}");
+        let m=wallet.handle(&mut node,&serde_json::json!({"method":"max_send","to":format!("{:#x}",new_address(174))}).to_string());
+        let bal=balance(&node,me);
+        assert_eq!((&m["balance"],&status["balance"]),(&serde_json::json!(pocold::wallet::coins(bal)),&serde_json::json!(pocold::wallet::coins(bal))),"{m}");
+        assert!(bal<U256::from(5*10u128.pow(17)),"the 0.5 PCOL bond left the account: {bal}");
+        assert_eq!(pocold::wallet::amount(m["amount"].as_str().unwrap()).unwrap()+pocold::wallet::amount(m["maximumFee"].as_str().unwrap()).unwrap(),bal,"{m}");
+    }
+
+    /// Owner decision 5.1 (2027-01), the engine side of one number format: the max_send answer's amountWei is exactly its
+    /// `amount` (the canonical text both apps put in the field unchanged), Review (quote_send) with that text quotes the
+    /// same wei with the same maximum fee, and the transaction Confirm signs, the pool holds and the chain includes
+    /// carries exactly that value, the recipient receiving it. MAX follows the fee of each new head (a reviewed amount is
+    /// never changed), a recipient change answers the same amount for the new recipient, another account has its own
+    /// basis, and this account's pooled and deferred (parked for the next block) transactions are each deducted exactly
+    /// once, at gas limit x max fee + value, while unconfirmed incoming funds count for nothing.
+    #[test]
+    fn the_wallet_max_send_wei_is_the_field_the_review_and_the_signed_value(){
+        let dir=Temp::new();let cfg=node_cfg(|c|{c.accounts.push(("filler".into(),U256::from(10u128.pow(24))));});
+        let gl=node_spec(&cfg).cp().GAS_LIMIT;
+        let mut config=node_config(&dir,false);config.limits.pool_gas_max=Some(gl+42_000);
+        let mut node=pocold::node::Node::open(config,node_spec(&cfg)).unwrap();let alice=devnet::account_key("alice");
+        let home_dir=Temp::new();let home=pocold::launcher::Home::open(&home_dir.0).unwrap();let key=home.key().unwrap();let me=key.address();
+        let clock=std::cell::Cell::new(cfg.g_ts);
+        let mine=|node:&mut pocold::node::Node,want:usize|{clock.set(clock.get()+4);let p=node.chain.full_entry(&node.chain.head).unwrap();let selection=node.template_selection(&p,clock.get());
+            assert_eq!(selection.txs.len(),want);let b=solve(node,selection.txs.clone(),clock.get());assert!(node.import(b,None).unwrap());selection.txs};
+        let mut wallet=pocold::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        let (r1,r2)=(new_address(177),new_address(178));let (t1,t2)=(format!("{r1:#x}"),format!("{r2:#x}"));
+        let max=|w:&mut pocold::wallet::Wallet,n:&mut pocold::node::Node,to:&str|w.handle(n,&serde_json::json!({"method":"max_send","to":to}).to_string());
+        let wei=|v:&serde_json::Value,k:&str|pocold::wallet::amount(v[k].as_str().unwrap()).unwrap();
+        let fee_now=|node:&pocold::node::Node|(next_base(node)*U256::from(2)+U256::from(1_000_000_000u64))*U256::from(21_000u64);
+        let fund=|node:&mut pocold::node::Node,nonce:u64|{let raw=priced_tx(&alice,nonce,me,U256::from(10u128.pow(18)),21_000,next_base(node)*U256::from(2)+U256::from(7));node.submit_tx(raw,false).unwrap();};
+        fund(&mut node,0);mine(&mut node,1);
+        // The field is the answer's amount; its wei is amountWei; Review quotes exactly it; Confirm signs exactly it.
+        let bal=balance(&node,me);let m=max(&mut wallet,&mut node,&t1);assert_eq!(m["type"],"max_send","{m}");
+        let field=m["amount"].as_str().unwrap().to_string();
+        assert!(!field.contains(',')&&field.bytes().all(|c|c.is_ascii_digit()||c==b'.'),"canonical digits and a point: {field}");
+        assert_eq!((pocold::wallet::amount(&field).unwrap().to_string(),wei(&m,"amount")+wei(&m,"maximumFee")),(m["amountWei"].as_str().unwrap().to_string(),bal),"{m}");
+        let q=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":t1,"amount":field}).to_string());
+        assert_eq!((q["type"].as_str(),q["amount"].as_str(),&q["maximumFee"],wei(&q,"maximumTotal")),(Some("quote"),Some(field.as_str()),&m["maximumFee"],bal),"{q}");
+        let done=wallet.handle(&mut node,&serde_json::json!({"method":"confirm","quote_id":q["quoteId"]}).to_string());assert_eq!(done["type"],"submitted","{done}");
+        let value=U256::from_str_radix(m["amountWei"].as_str().unwrap(),10).unwrap();
+        let expected=Tx{chain_id:777938,nonce:0,max_priority:U256::from(1_000_000_000u64),max_fee:wei(&m,"maximumFee")/U256::from(21_000u64),gas:21_000,to:Some(r1),value,data:Default::default()}.sign_1559(&key);
+        assert_eq!(mine(&mut node,1),vec![expected],"the signed and included transaction carries exactly amountWei");
+        assert_eq!(balance(&node,r1),value,"the recipient receives exactly amountWei");
+        assert!(balance(&node,me)<=wei(&m,"maximumFee"),"only the unused part of the reserved fee is left: {}",balance(&node,me));
+        // The fee of each new head: MAX follows it exactly; an amount reviewed at another fee is quoted unchanged or refused.
+        fund(&mut node,1);mine(&mut node,1);
+        let (bal,f1)=(balance(&node,me),fee_now(&node));let m1=max(&mut wallet,&mut node,&t1);
+        assert_eq!((wei(&m1,"amount"),wei(&m1,"maximumFee")),(bal-f1,f1),"{m1}");
+        clock.set(clock.get()+4);let b=solve(&node,Vec::new(),clock.get());assert!(node.import(b,None).unwrap());
+        let (bal2,f2)=(balance(&node,me),fee_now(&node));assert_eq!(bal2,bal);assert_ne!(f1,f2,"an empty block changes the next base fee");
+        let m2=max(&mut wallet,&mut node,&t1);assert_eq!((wei(&m2,"amount"),wei(&m2,"maximumFee")),(bal-f2,f2),"{m2}");
+        let (lower,higher)=if f2<f1{(&m1,&m2)}else{(&m2,&m1)};
+        let ok=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":t1,"amount":lower["amount"]}).to_string());
+        assert_eq!((ok["type"].as_str(),&ok["amount"]),(Some("quote"),&lower["amount"]),"the smaller MAX is quoted unchanged: {ok}");
+        let stale=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":t1,"amount":higher["amount"]}).to_string());
+        if f2<f1{assert_eq!(stale["type"],"quote","the fee fell: the earlier MAX still fits, unchanged: {stale}")}
+        else{assert_eq!(stale["message"],"Insufficient available balance for the amount and maximum fee","the fee rose: the earlier MAX is refused, not reduced: {stale}")}
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"cancel"}"#)["type"],"cancelled");
+        // Another recipient: the same amount, answered for it. Another account: its own basis (nothing yet).
+        let m3=max(&mut wallet,&mut node,&t2);assert_eq!((&m3["to"],&m3["amount"],&m3["amountWei"]),(&serde_json::json!(t2),&m2["amount"],&m2["amountWei"]),"{m3}");
+        let other_dir=Temp::new();let other=pocold::launcher::Home::open(&other_dir.0).unwrap();
+        let mut second=pocold::wallet::Wallet::new(&other).unwrap().without_network_checks();
+        let e=max(&mut second,&mut node,&t1);assert!(e["type"]=="error"&&e["message"].as_str().unwrap().starts_with("Not enough PCOL to send"),"{e}");
+        assert_eq!(max(&mut wallet,&mut node,&t1),m2,"the other account's request changes nothing for this one");
+        // Pooled and deferred (parked) outgoing transactions, each deducted once at its worst case; incoming ignored.
+        let (c1,c2)=(fee_now(&node)/U256::from(21_000u64),fee_now(&node)/U256::from(21_000u64)+U256::from(3u64));
+        let pooled=Tx{chain_id:777938,nonce:1,max_priority:U256::from(1_000_000_000u64),max_fee:c1,gas:21_000,to:Some(r2),value:U256::from(10u128.pow(17)),data:Default::default()}.sign_1559(&key);
+        node.submit_tx(pooled,false).unwrap();
+        node.submit_tx(priced_tx(&alice,2,me,U256::from(5*10u128.pow(17)),21_000,next_base(&node)*U256::from(2)+U256::from(7)),false).unwrap();
+        node.submit_tx(priced_tx(&devnet::account_key("filler"),0,r2,U256::from(1u64),gl,next_base(&node)*U256::from(2)+U256::from(7)),false).unwrap();
+        let deferred=Tx{chain_id:777938,nonce:2,max_priority:U256::from(1_000_000_000u64),max_fee:c2,gas:21_000,to:Some(r2),value:U256::from(2*10u128.pow(17)),data:Default::default()}.sign_1559(&key);
+        assert_eq!(node.submit_tx(deferred.clone(),false).unwrap_err(),pocold::node::POOL_PARKED,"held for the next block");
+        assert!(node.pool_parked().contains(&deferred));
+        let committed=U256::from(21_000u64)*c1+U256::from(10u128.pow(17))+U256::from(21_000u64)*c2+U256::from(2*10u128.pow(17));
+        let m4=max(&mut wallet,&mut node,&t1);
+        assert_eq!((wei(&m4,"balance"),wei(&m4,"amount"),wei(&m4,"maximumFee")),(bal-committed,bal-committed-fee_now(&node),fee_now(&node)),"each once: {m4}");
+        let r=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":t1,"amount":m4["amount"]}).to_string());
+        assert_eq!((r["type"].as_str(),&r["amount"],wei(&r,"maximumTotal")),(Some("quote"),&m4["amount"],bal-committed),"{r}");
+        let over=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":t1,"amount":pocold::wallet::coins(wei(&m4,"amount")+U256::from(1u64))}).to_string());
+        assert_eq!(over["message"],"Insufficient available balance for the amount and maximum fee","one wei more: {over}");
+    }
+
+    /// Wallet UX-02 review basis on the other Wallet::quote callers: registration and bond top-up keep working on the
+    /// conservative basis (with this account's own transfer pending, and exactly at its boundary); an amount covered
+    /// only by an unconfirmed incoming transfer is refused at Review, as the pool's overdraft rule refuses the same
+    /// signed transaction at Confirm (so no quote that could have been submitted is lost); and while the pool is being
+    /// revalidated they ask to try again a moment later, then work.
+    #[test]
+    fn registration_and_top_up_keep_working_on_the_conservative_review_basis(){
+        let dir=Temp::new();let cfg=node_cfg(|_|{});
+        let mut node=pocold::node::Node::open(node_config(&dir,false),node_spec(&cfg)).unwrap();let alice=devnet::account_key("alice");
+        let home_dir=Temp::new();let home=pocold::launcher::Home::open(&home_dir.0).unwrap();let key=home.key().unwrap();let me=key.address();
+        let clock=std::cell::Cell::new(cfg.g_ts);
+        let mine=|node:&mut pocold::node::Node,want:usize|{clock.set(clock.get()+4);let p=node.chain.full_entry(&node.chain.head).unwrap();let selection=node.template_selection(&p,clock.get());
+            assert_eq!(selection.txs.len(),want);let b=solve(node,selection.txs,clock.get());assert!(node.import(b,None).unwrap());};
+        // A new head with revalidation still to do (the public path, owner decision 5.2): two of alice's transfers pooled.
+        let mut alice_nonce=1u64;
+        let unsettled=|node:&mut pocold::node::Node,nonce:&mut u64|{
+            for _ in 0..2{let raw=priced_tx(&alice,*nonce,new_address(176),U256::from(1u64),21_000,next_base(node)*U256::from(2)+U256::from(7));node.submit_tx(raw,false).unwrap();*nonce+=1;}
+            unsettled_head(node,&clock);};
+        let fund=priced_tx(&alice,0,me,U256::from(10u128.pow(18)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(fund,false).unwrap();
+        mine(&mut node,1);
+        let mut wallet=pocold::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"set_mode","mode":"miner"}"#)["type"],"mode");
+        let confirm=|w:&mut pocold::wallet::Wallet,n:&mut pocold::node::Node,q:&serde_json::Value|w.handle(n,&serde_json::json!({"method":"confirm","quote_id":q["quoteId"]}).to_string());
+        let wei=|v:&serde_json::Value,k:&str|pocold::wallet::amount(v[k].as_str().unwrap()).unwrap();
+        const WAIT:&str="The node is still checking pending transactions after a new block. Try again in a moment.";
+        // Revalidation still to do: registration waits, then works once settled.
+        unsettled(&mut node,&mut alice_nonce);
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"quote_register","bond":"0.5"}"#)["message"],WAIT);
+        node.pool_settle();assert!(!node.pool_pending());
+        // This account's own transfer pending: registration with a bond is quoted, confirmed and included.
+        let t=wallet.handle(&mut node,&serde_json::json!({"method":"quote_send","to":format!("{:#x}",new_address(175)),"amount":"0.1"}).to_string());
+        assert_eq!(confirm(&mut wallet,&mut node,&t)["type"],"submitted");
+        let q=wallet.handle(&mut node,r#"{"method":"quote_register","bond":"0.5"}"#);assert_eq!(q["type"],"quote","{q}");
+        assert_eq!(confirm(&mut wallet,&mut node,&q)["type"],"submitted");
+        mine(&mut node,4);
+        let status=wallet.status(&node);assert_eq!((&status["registryStatus"],&status["bondHeld"]),(&serde_json::json!("probation"),&serde_json::json!("0.5")),"{status}");
+        // Top-up: waits during revalidation, then quoted, confirmed and included.
+        unsettled(&mut node,&mut alice_nonce);
+        assert_eq!(wallet.handle(&mut node,r#"{"method":"quote_top_up","amount":"0.001"}"#)["message"],WAIT);
+        node.pool_settle();assert!(!node.pool_pending());
+        let q=wallet.handle(&mut node,r#"{"method":"quote_top_up","amount":"0.001"}"#);assert_eq!(q["type"],"quote","{q}");
+        assert_eq!(confirm(&mut wallet,&mut node,&q)["type"],"submitted");
+        mine(&mut node,3);
+        assert_eq!(wallet.status(&node)["bondHeld"],"0.501");
+        // Exactly at the boundary: the whole balance less the maximum fee is quoted; one wei more is not.
+        let probe=wallet.handle(&mut node,r#"{"method":"quote_top_up","amount":"0.001"}"#);let cost=wei(&probe,"maximumFee");
+        let bal=balance(&node,me);
+        let edge=wallet.handle(&mut node,&serde_json::json!({"method":"quote_top_up","amount":pocold::wallet::coins(bal-cost)}).to_string());
+        assert_eq!((edge["type"].as_str(),wei(&edge,"maximumTotal")),(Some("quote"),bal),"{edge}");
+        let over=wallet.handle(&mut node,&serde_json::json!({"method":"quote_top_up","amount":pocold::wallet::coins(bal-cost+U256::from(1))}).to_string());
+        assert_eq!(over["message"],"Insufficient available balance for the amount and maximum fee","{over}");
+        // Covered only by an unconfirmed incoming transfer: refused at Review, and the pool refuses the same signed
+        // top-up at Confirm too (the overdraft rule), so the stricter Review loses nothing that could be submitted.
+        let gift=priced_tx(&alice,alice_nonce,me,U256::from(10u128.pow(17)),21_000,next_base(&node)*U256::from(2)+U256::from(7));node.submit_tx(gift,false).unwrap();
+        let more=bal-cost+U256::from(10u128.pow(16));
+        let r=wallet.handle(&mut node,&serde_json::json!({"method":"quote_top_up","amount":pocold::wallet::coins(more)}).to_string());
+        assert_eq!(r["message"],"Insufficient available balance for the amount and maximum fee","{r}");
+        let fee=cost/U256::from(1_000_000u64);
+        let nonce=node.pool_view().account(&me).map(|a|a.info.nonce).unwrap();
+        let signed=Tx{chain_id:777938,nonce,max_priority:U256::from(1_000_000_000u64),max_fee:fee,gas:1_000_000,to:Some(apply::program_address(0)),value:more,
+            data:Bytes::from(revm::primitives::keccak256("topUp()")[..4].to_vec())}.sign_1559(&key);
+        assert_eq!(node.submit_tx(signed,false).unwrap_err(),pocold::node::POOL_OVERDRAFT,"the pool refuses what Review now refuses");
     }
 
     /// V3-08 in the wallet engine (G3b' review): the registry takes one maintenance operation per identity per block, so

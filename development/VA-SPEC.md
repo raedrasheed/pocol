@@ -2305,3 +2305,127 @@ reports a presence client (`presence.available`), which no current build runs.
       LTE, screen-off, Doze, Battery Saver, Data Saver, batterystats and TrafficStats) remain required before G3;
       emulator and host figures are not device measurements.
     - The disclosure points recorded for D5 and the legal review stay open.
+
+## 9. Wallet amounts and the MAX transfer (Wallet UX; node-local, no consensus change)
+
+Owner authorization of 2026-12-08 (`development/decisions/OWNER-DECISIONS-2026-12-08-WALLET-UX.md`), a separate pull
+request after C2, refreshed on main as PR #144 with the owner decisions of 2027-01 (5.1, one number format; 5.2, the
+revalidation test hook out of the library), which replace the earlier input rule of item 2 and MAX fill of item 5; the
+record keeps the historical requirements apart from these decisions. Nothing here changes consensus, fee policy,
+transaction execution, stored balances, the engine's machine fields or any consensus-pinned file.
+
+1. **Amounts a person reads (UX-01).** The engine keeps sending canonical decimal strings (`coins`: ASCII digits, an
+   optional point and at most 18 digits, no separators); the apps keep them as they are for every command and only
+   display them grouped: the whole part in groups of three digits separated by commas, the fraction untouched
+   (`1,000,000.123456789012345678`, `0.000000000000000001`). Grouping is string work on the canonical form only (no
+   float, rounding, truncation or exponent; anything else such as "—" is shown as it is), in the Android
+   `WalletText.grouped` and the Windows `Wallet.Group`, at the balance, activity rows, mining card (bond, bond held, to
+   earn), review rows (amount, bond, top-up, bond held and target, maximum fee and total) and the MAX note. Engine texts
+   a person reads that name an amount (bond notes and limits, insufficient-balance messages) use the same grouping
+   (`wallet::grouped`); machine fields never do. Addresses, hashes and identifiers are never grouped. Narrow screens: the
+   Android balance stays on one auto-sized line; the Windows balance shrinks to fit (Viewbox, down only).
+2. **Typed or pasted amounts (owner decision 5.1, 2027-01).** One format on both apps and in every language, whatever
+   the device locale or Windows culture (neither is read for an amount):
+
+   | place | rule |
+   |---|---|
+   | digits | `0123456789` in every language (no locale digits; WPF windows render digits as European) |
+   | the amount field and MAX | digits without thousands separators and `.` as the decimal point when needed: `1234567.5` |
+   | balance, activity, review, confirmation | `,` between thousands and `.` as the decimal point: `1,234,567.5 PCOL` (item 1) |
+   | precision | up to 18 decimals, exact: string work (and Java `BigInteger`) only, no floating point, no rounding |
+
+   The field's text is the exact value the engine receives (`WalletText.typedAmount` / `Wallet.Typed`): only ASCII space,
+   tab, CR and LF around it are dropped, identically on both apps. Anything else is refused with a correction in the UI
+   language (English or Arabic, the languages the apps have; `WalletText.amountProblem`/`amountMessage`,
+   `Wallet.AmountProblem`/`AmountMessage`), never converted: any comma (`1,500` could mean 1500 or 1.5; a grouped
+   `1,000.5` is refused too), digits other than 0-9 (Arabic-Indic, Persian, full-width), more than 18 decimals, zero,
+   more than the largest U256 in wei, more than 80 characters (the engine's `wallet::amount` limit; only zeros at the
+   start make an amount that long), and any other form (`1٫5`, `1 000`, `1'000`, signs, exponents, a bare point,
+   U+00A0 and other whitespace). The same rule applies while typing and to a paste (the correction under the field, the
+   text unchanged; a number still waiting for its decimals, such as `12.`, or a zero being typed shows none until
+   Review), and at Review, which sends nothing then. The dialog states the rule under the field in the UI language, the
+   field reads left to right in every layout direction, and the Android field shows the numeric keyboard without its
+   key filter, so a pasted value reaches this check unchanged. On Windows, whose single-line box would keep only the
+   first line of a paste, a paste with a line break is checked whole (`Wallet.Pasted`): refused with the correction and
+   the box unchanged when a line break stays inside the amount. The rule text and the direction of the rule and the
+   correction follow the current UI language each time the correction is updated.
+   This replaces the UX-01 rule of 2026-12-08 (the strict comma-grouped form was also accepted and normalised) and the
+   2027-01 review's comma-decimal locale rule (`WalletText.commaDecimal`/`maxField`, `Wallet.CommaDecimal`/`MaxField`,
+   removed): a device's language no longer decides whether a comma means thousands or decimals.
+3. **`max_send` (UX-02, approved API).** `{"method":"max_send","to":"0x…"}` (no other field) answers
+   `{"type":"max_send","to","amount","amountWei","maximumFee","balance","basisHeight"}` (`to` added so an app can check
+   the answer is for its recipient) or an error. It applies the send screen's recipient rule (shared with `quote_send`:
+   a full 0x address, not zero, a precompile or a reserved system address, not an account with code) and the wallet's
+   own checks (connected, not behind) and fee rule (21,000 gas, maximum fee = next base fee × 2 + 1 gwei). The basis is
+   conservative: the smaller of the pending-state balance and the node's head-state balance less every pooled and parked
+   transaction of this account at gas limit × maximum fee + value (`Node::spendable`, the pool's overdraft rule), so
+   pending outgoing transfers are reserved at their worst case and pending incoming funds never count; bonds are held by
+   the registry and are never in the balance. `amount = basis − 21,000 × maximum fee`, exact in U256 wei; when that is
+   zero or less (the fee uses all of it, including a balance equal to the maximum fee) the answer is the error "Not
+   enough PCOL to send: …"; an overflowing fee is "Fee overflow". It is read only: the quote slot is neither created,
+   replaced nor cleared, nothing is signed, queued or broadcast. While the node is still revalidating its pending
+   transactions after a new head (`Node::pool_pending`: this account's own unmined transactions may then be in neither
+   the pool nor the pending state), MAX and Review answer "The node is still checking pending transactions after a new
+   block. Try again in a moment." instead of an amount that ignores them.
+4. **Review revalidates.** `quote_send` (and every quote through `Wallet::quote`) now checks the amount plus the maximum
+   fee against the same conservative basis, so an amount resting on unconfirmed incoming funds, or a MAX made stale by a
+   later transfer or fee change, is refused at Review with the reason instead of by the pool after signing; the amount is
+   never reduced or increased. The explicit Confirm & sign is unchanged.
+5. **MAX in the apps (UX-02).** A MAX button sits directly beside the amount field (at least 48 dp / the field's
+   height), disabled unless the engine is connected and the recipient is a full 0x address; a note explains that the
+   maximum network fee stays reserved and the amount stays editable. A MAX answer fills the field with the engine's
+   canonical `amount` unchanged (owner decision 5.1: no grouping, in every language; `WalletText.fieldAmount` /
+   `Wallet.FieldAmount`), only when its exact wei is the answer's `amountWei` (otherwise nothing is filled and the dialog
+   says so), so the same dialog's Review sends exactly it in every language, also after a language change between the
+   press and the answer; it shows the reserved fee; an error (insufficient funds, invalid recipient, offline) is shown in
+   the dialog. The review shows the amount, the maximum fee and the maximum total by item 1's rule, with a short
+   explanation in the UI language of what `,` and `.` mean (`WalletText.formatNote` / `Wallet.FormatNote`; Arabic right
+   to left, the amounts left to right). Stale answers never
+   fill it: Android sends MAX with its own kind over the C2 request ids (`SendMax` maps each accepted id to the press;
+   only the open dialog's latest press counts, and only while its recipient, amount text and account are those of the
+   press; an engine run change answers it as restarted). Windows has no request ids on stdio, so it relies on the
+   engine's in-order answers and one request at a time: the answer while a MAX is in flight is that MAX's, and it fills
+   only the same window's latest press with the same recipient, amount text, account and engine process; a second MAX
+   is not sent while one is in flight, and output lines from an engine that has since been replaced are dropped.
+   Closing the dialog, editing a field, another press, an engine restart or another account make an answer stale.
+6. **Bottom navigation (UX-03, Android).** Items of equal width fill the bar's height (the tallest decides); icon and
+   label each span the item's width with centred text and the pair is centred vertically; their line heights follow the
+   system font scale and the label shrinks to fit (auto-size 7–11 sp) instead of clipping. Order, tabs per role, selected
+   styling, content descriptions and focus are unchanged.
+7. **Tests.** Owner decision 5.1 (2027-01): host (`test_android_jni.py` 'amounts') and Windows (`WalletUxTests.Amounts`,
+   also run under Mono from the real sources) share one vector set, checked under en-US, de-DE, fr-FR, ar, ar-EG, fa-IR
+   and hi-IN: accepted amounts with their exact wei (1 wei, 18 decimals, the largest U256), every refusal with its
+   reason (commas, other digits, wrong separators, spaces, signs, zero, 19 decimals, one wei above U256, 10,000
+   digits), MAX fill = Review = wei, and the corrections and explanation in English and Arabic. On the platforms
+   (Android emulator API 26 and 35, phone and wide, font scales 1.3 and 2.0; Windows WPF, two widths and 144 dpi): for
+   English, Arabic, German and French, a pasted and a typed comma refused with the correction in the UI language and
+   nothing sent, MAX filling the canonical amount with the answer's wei, Review sending it unchanged, the review's
+   grouped amount, fee and total and its explanation, right to left forced on the dialog (the amount still left to
+   right), a language change between the MAX press and its answer, and an answer whose amountWei disagrees filling
+   nothing. Engine (`the_wallet_max_send_wei_is_the_field_the_review_and_the_signed_value`): amountWei = amount = the
+   Review quote = the signed, pooled and included value the recipient receives; MAX follows each head's fee, a
+   recipient change, another account's own basis, and this account's pooled and parked (deferred) transactions each
+   deducted exactly once while pending incoming funds count for nothing. Screenshots: `max-field-<lang>` and
+   `review-<lang>` (Android, with `-rtl`, `-font13`/`-font20` and `-wide`; each says whether it was captured or rendered
+   from the windows), `wallet-ux-max-field-<lang>`/`wallet-ux-review-<lang>` with `-narrow` and `-150` (Windows, rendered
+   from the WPF visual tree), all with synthetic fixture values only; before: `before-send-amount-<lang>` (the base, no
+   MAX) and, on this pull request only, `previous-max-field-<lang>`/`previous-review-<lang>` from its build before the
+   decision (`a2975447`).
+   Owner decision 5.2 (2027-01): `Node::requeue_unsettled`, the hook that queues a transaction for revalidation without
+   settling it, exists only under `cfg(test)` in `node::wallet_revalidation_tests` (its waits and its POOL_MAX_BYTES
+   cap, one byte over and exactly at it); the integration tests reach the same waits through the public path (a new head
+   with more than one revalidation slice to do, `Limits::pool_slice` zero), and a `compile_fail` example on
+   `Node::pool_pending` (run by `cargo test --doc pool_pending`) proves a consumer of the library cannot call it.
+   Earlier tests: engine `grouped_amounts_keep_every_digit`, `max_transfer_reserves_exactly_the_maximum_fee`,
+   `command_surface_is_closed` (max_send takes `to` only), and on a v3 node
+   `the_wallet_max_send_reserves_the_maximum_fee_and_changes_nothing` (exact fields, a reviewed quote survives MAX and
+   confirms, nothing pooled, pending outgoing reserved, pending incoming ignored, Review accepts the MAX amount unchanged
+   and refuses a stale one, the balance equal to the maximum fee, empty account, invalid, reserved and contract
+   recipients, offline) and `the_wallet_max_send_never_counts_a_locked_bond`. Host (`test_android_jni.py`): grouping and
+   strict input vectors (up to the largest U256) and `SendMax` ordering. Android emulator (API 26 and 35, phone and wide):
+   the grouped balance and activity, MAX beside the amount, its command and correlation cases (fill, edit after, changed
+   recipient, edited amount, newer over older, insufficient funds, other account, engine restart, no engine, closed and
+   reopened dialog), strict input, the canonical Review and explicit confirmation, and the navigation checks in both roles
+   and at font scales 1.3 and 2.0. Windows WPF (`WalletUxTests`): the same on the real window. Screenshots: after, and
+   before from the pull request's base build (evidence only, labelled `before-…`; Android 8 wide images are rendered from
+   the windows and say so).

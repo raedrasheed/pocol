@@ -157,6 +157,109 @@ public final class JniBoundaryTest {
                 break;
             case "nul":rejected("home\0other");break;
             case "surrogate":rejected("home\uD800");break;
+            case "amounts":
+                // Wallet UX-01: grouping for display keeps every digit (no float, rounding, truncation or exponent).
+                String[][] grouped={{"0","0"},{"999","999"},{"1000","1,000"},{"12500.6987765896","12,500.6987765896"},
+                    {"1000000.123456789012345678","1,000,000.123456789012345678"},{"0.000000000000000001","0.000000000000000001"},
+                    {"1000000000","1,000,000,000"},{"100.100000000000000000","100.100000000000000000"},
+                    {"115792089237316195423570985008687907853269984665640564039457.584007913129639935","115,792,089,237,316,195,423,570,985,008,687,907,853,269,984,665,640,564,039,457.584007913129639935"}};
+                for(String[] g:grouped)equal(WalletText.grouped(g[0]),g[1]);
+                for(String other:new String[]{"—","","1e5","-1","1.0000000000000000001","١٢٣"})equal(WalletText.grouped(other),other);
+                equal(WalletText.grouped(null),"");
+                // Owner decision 5.1 (2027-01): the field takes only digits with '.' for decimals, in every language; this
+                // replaces the earlier rule that also took the strict comma-grouped form ("1,000.5" read as 1000.5) outside
+                // comma-decimal locales, since "1,500" can mean 1500 or 1.5. A grouped value is refused, never converted.
+                for(String[] g:grouped){if(g[0].equals("0")?WalletText.typedAmount(g[0])!=null:!g[0].equals(WalletText.typedAmount(g[0])))throw new AssertionError("canonical "+g[0]);if(g[1].contains(",")&&WalletText.typedAmount(g[1])!=null)throw new AssertionError("a grouped amount was converted: "+g[1]);}
+                String big="115792089237316195423570985008687907853269984665640564039457.584007913129639935";
+                // {typed or pasted, the problem (null: accepted), the exact wei when accepted}
+                String[][] rule={
+                    {"1234567.5",null,"1234567500000000000000000"},{"0.000000000000000001",null,"1"},{"1",null,"1000000000000000000"},
+                    {"0.123456789012345678",null,"123456789012345678"},{"007",null,"7000000000000000000"},{" 1000.5\t",null,"1000500000000000000000"},
+                    {"\r\n1000\n",null,"1000000000000000000000"},{big,null,WalletText.U256_MAX.toString()},
+                    {"1,500","comma",null},{"1,000.5","comma",null},{"1.000,5","comma",null},{"0,001","comma",null},{"1,00","comma",null},{",100","comma",null},{"100,","comma",null},{"1,234,567.5","comma",null},
+                    {"١٢٣","digits",null},{"١٢٣٫٥","digits",null},{"۱۲۳","digits",null},{"１２３","digits",null},
+                    {"1٫5","format",null},{"1 000","format",null},{"1'000","format",null},{"+1","format",null},{"-1","format",null},{".5","format",null},{"1.","format",null},
+                    {"1e3","format",null},{"0x10","format",null},{"1.2.3","format",null},{"\u00a01000.5","format",null},{"1000.5\u00a0","format",null},{"\u20071000","format",null},
+                    {"\u000b1000","format",null},{"1000\f","format",null},{"\u00001000","format",null},{"\u30001000","format",null},{"1000\n5","format",null},{"NaN","format",null},
+                    {"1.1234567890123456789","decimals",null},{"0.0000000000000000001","decimals",null},
+                    {"0","zero",null},{"0.0","zero",null},{"000","zero",null},{"0.000000000000000000","zero",null},
+                    {"","empty",null},{"   ","empty",null},
+                    {"115792089237316195423570985008687907853269984665640564039457.584007913129639936","large",null},{"1"+"0".repeat(60),"large",null},{"9".repeat(10000),"large",null},
+                    // The engine's wallet::amount refuses text longer than 80 characters (wallet.rs), and only zeros at the
+                    // start make an amount that long (60 whole digits, the point and 18 decimals are 79): refused here too,
+                    // with its own correction, before anything is sent. 80 characters are accepted by both.
+                    {"0".repeat(79)+"1",null,"1000000000000000000"},{"0"+big,null,WalletText.U256_MAX.toString()},
+                    {"0".repeat(80)+"1","length",null},{"00"+big,"length",null},{"0".repeat(81),"zero",null}};
+                for(java.util.Locale l:new java.util.Locale[]{java.util.Locale.US,java.util.Locale.GERMANY,java.util.Locale.FRANCE,new java.util.Locale("ar"),new java.util.Locale("ar","EG"),new java.util.Locale("fa","IR"),new java.util.Locale("hi","IN")}){
+                    java.util.Locale.setDefault(l);
+                    for(String[] r:rule){
+                        String why=WalletText.amountProblem(r[0]);
+                        if(r[1]==null?why!=null:!r[1].equals(why))throw new AssertionError(l+": "+r[0]+" -> "+why+", not "+r[1]);
+                        String canonical=WalletText.typedAmount(r[0]),w=WalletText.wei(r[0]);
+                        if(r[1]==null){equal(canonical,WalletText.trimmed(r[0]));equal(w,r[2]);}
+                        else if(canonical!=null||w!=null)throw new AssertionError("refused but read: "+r[0]);
+                    }
+                }
+                if(WalletText.amountProblem(null)!=null&&!"empty".equals(WalletText.amountProblem(null)))throw new AssertionError("null");
+                if(WalletText.typedAmount(null)!=null||WalletText.wei(null)!=null)throw new AssertionError("null accepted");
+                // MAX: the engine's canonical amount goes into the field unchanged, whatever the language, and that is what
+                // Review reads: field = typedAmount(field), and its wei is the answer's amountWei.
+                String[][] max={{"999","999000000000000000000"},{"1000","1000000000000000000000"},{"12500.5","12500500000000000000000"},
+                    {"1234566.123456789012345678","1234566123456789012345678"},{"0.000000000000000001","1"},{big,WalletText.U256_MAX.toString()}};
+                for(java.util.Locale l:new java.util.Locale[]{java.util.Locale.US,java.util.Locale.GERMANY,java.util.Locale.FRANCE,new java.util.Locale("ar")}){
+                    java.util.Locale.setDefault(l);
+                    for(String[] x:max){String field=WalletText.fieldAmount(x[0]);equal(field,x[0]);equal(WalletText.typedAmount(field),x[0]);equal(WalletText.wei(field),x[1]);}
+                }
+                java.util.Locale.setDefault(java.util.Locale.US);
+                for(String bad:new String[]{"1,000"," 1","1.","0","1e3",null})if(WalletText.fieldAmount(bad)!=null)throw new AssertionError("MAX would fill "+bad);
+                // While typing: no correction yet for what can still become an amount.
+                for(String wait:new String[]{"","0","0.","0.0","12.","12"})if(WalletText.typingProblem(wait)!=null)throw new AssertionError("typing "+wait+": "+WalletText.typingProblem(wait));
+                equal(WalletText.typingProblem("1,"),"comma");equal(WalletText.typingProblem("1a"),"format");equal(WalletText.typingProblem("٥"),"digits");equal(WalletText.typingProblem("1.0000000000000000001"),"decimals");
+                // The corrections and the review's explanation, in English and Arabic.
+                java.util.Set<String> seen=new java.util.HashSet<>();
+                for(String p:new String[]{"empty","comma","digits","decimals","zero","large","length","format"})for(boolean ar:new boolean[]{false,true}){
+                    String m=WalletText.amountMessage(p,ar);if(!seen.add(m))throw new AssertionError("repeated message "+m);
+                    if(ar!=m.codePoints().anyMatch(c->c>=0x0600&&c<=0x06ff))throw new AssertionError("not in the UI language: "+m);
+                }
+                for(boolean ar:new boolean[]{false,true}){
+                    if(!WalletText.amountMessage("comma",ar).contains("1,500")||!WalletText.amountMessage("comma",ar).contains("1234567.5"))throw new AssertionError("comma correction");
+                    if(!WalletText.formatNote(ar).contains("1,234,567.5 PCOL")||!WalletText.formatNote(ar).contains("1234567.5 PCOL")||!WalletText.formatNote(ar).contains("','")||!WalletText.formatNote(ar).contains("'.'"))throw new AssertionError("format note");
+                    if(!WalletText.inputRule(ar).contains("1234567.5")||WalletText.inputRule(ar).contains("1,"))throw new AssertionError("input rule");
+                    if(!WalletText.amountMessage("length",ar).contains("80")||!WalletText.amountMessage("length",ar).contains("0001.5"))throw new AssertionError("length correction");
+                }
+                equal(WalletText.typingProblem("0".repeat(80)+"1"),"length");
+                if(WalletText.MAX_AMOUNT_CHARS!=80)throw new AssertionError("the engine's limit");
+                equal(WalletText.maxFilled("0.0000577775625"),"Maximum fee reserved: 0.0000577775625 PCOL. Review checks the amount and fee again before signing.");
+                equal(WalletText.maxFilled("1234.5"),"Maximum fee reserved: 1,234.5 PCOL. Review checks the amount and fee again before signing.");
+                if(!WalletText.fullAddress("0x"+"aB".repeat(20))||WalletText.fullAddress("0x"+"a".repeat(39))||WalletText.fullAddress("0x"+"g".repeat(40))||WalletText.fullAddress(null))throw new AssertionError("address");
+                break;
+            case "send-max":
+                // Wallet UX-02: which MAX answer may fill the Send dialog.
+                SendMax m=new SendMax();String to="0x"+"ab".repeat(20);
+                m.request(to,"",to);m.accepted(7,"A");
+                if(!m.answers(7)||!m.unchanged(to,"",to,to.toUpperCase().replace("0X","0x")))throw new AssertionError("the current answer");
+                if(m.answers(7))throw new AssertionError("an answer is used once");
+                // A newer press: the older answer (whenever it arrives) is stale.
+                m.request(to,"",to);m.request(to,"",to);m.accepted(8,"A");m.accepted(9,"A");
+                if(m.answers(8))throw new AssertionError("an older MAX answer filled the dialog");
+                if(!m.answers(9))throw new AssertionError("the newest MAX answer");
+                // Edited fields, another account, another recipient in the answer.
+                m.request(to,"5",to);m.accepted(10,"A");
+                if(m.unchanged(to,"6",to,to)||m.unchanged("0x"+"cd".repeat(20),"5",to,to)||m.unchanged(to,"5","0x"+"ef".repeat(20),to)||m.unchanged(to,"5",to,"0x"+"cd".repeat(20))||m.unchanged(to,"5",to,null))throw new AssertionError("a changed dialog");
+                // Closed or reopened dialog, an engine refusal, a press never sent.
+                m.request(to,"",to);m.accepted(11,"A");m.invalidate();if(m.answers(11)||m.waiting())throw new AssertionError("a closed dialog");
+                m.request(to,"",to);if(!m.refused()||m.waiting())throw new AssertionError("a refused MAX");
+                m.request(to,"",to);m.notSent();if(m.waiting())throw new AssertionError("a MAX never sent");
+                m.request(to,"",to);m.accepted(12,"A");if(!m.answers(12))throw new AssertionError("ids still map after a refusal");
+                if(m.answers(99))throw new AssertionError("an unknown id");
+                // Bounded.
+                for(int i=0;i<1000;i++){m.request(to,"",to);m.accepted(100+i,"A");}if(!m.answers(1099))throw new AssertionError("bounded but current");
+                // A press the service never accepted (it went away): reset, and the next press maps to its own id.
+                m.request(to,"",to);m.reset();m.request(to,"",to);m.accepted(2000,"A");if(!m.answers(2000))throw new AssertionError("after a reset");
+                // Ids of an earlier engine run are forgotten when the run changes (they can repeat).
+                m.request(to,"",to);m.accepted(3000,"A");m.request(to,"",to);m.accepted(3000,"B");if(!m.answers(3000))throw new AssertionError("the new run's id");
+                m.request(to,"",to);m.accepted(3001,"B");m.invalidate();m.request(to,"",to);m.accepted(1,"C");if(m.answers(3001))throw new AssertionError("an old run's id");
+                break;
             case "null":rejected(null);break;
             case "size-bound":
                 String limit="a".repeat(1024*1024);
@@ -192,7 +295,7 @@ class AndroidJniStrings(unittest.TestCase):
             str(source/'cpp/bridge.c'), str(cls.work/'stub.c'), '-o', str(cls.work/'libpocol_bridge.so')], check=True)
         subprocess.run([str(javac), '-encoding', 'UTF-8', '-d', str(cls.work),
             str(source/'java/org/pocol/node/Native.java'), str(source/'java/org/pocol/node/WalletText.java'),
-            str(source/'java/org/pocol/node/KeyBackup.java'),
+            str(source/'java/org/pocol/node/KeyBackup.java'), str(source/'java/org/pocol/node/SendMax.java'),
             str(cls.work/'JniBoundaryTest.java')], check=True)
 
     def check(self, name):
@@ -214,6 +317,8 @@ class AndroidJniStrings(unittest.TestCase):
     def test_native_arguments_are_bounded_by_utf8_bytes(self): self.check('size-bound')
     def test_peer_diagnostics_and_upgrade_texts_follow_the_status_and_the_dry_run(self): self.check('wallet-text')
     def test_key_backup_bytes_cross_exactly_and_are_bounded(self): self.check('key-backup')
+    def test_amounts_are_grouped_and_parsed_exactly(self): self.check('amounts')
+    def test_only_the_open_dialogs_latest_max_answer_fills_it(self): self.check('send-max')
 
 
 class AndroidBackupRules(unittest.TestCase):
@@ -258,6 +363,23 @@ class AndroidRoleWiring(unittest.TestCase):
         self.assertIn('private String appMode="";', self.src)
         self.assertIn('private boolean miner(){return WalletText.minerMode(appMode);}', self.src)
 
+    def test_max_fills_the_canonical_amount_review_sends(self):
+        # Owner decision 5.1 (2027-01), replacing the comma-decimal locale rule of the 2027-01 review (MAX filled the
+        # grouped form, or the digits where the locale writes decimals with a comma): MAX fills the engine's canonical
+        # amount unchanged in every language, only when it is the answer's exact wei, and Review sends what the field
+        # holds by the one rule (WalletText.fieldAmount/wei/amountProblem, tested in 'amounts'). No locale is read.
+        answer = self.src[self.src.index('private void maxAnswer('):]
+        answer = answer[:answer.index('\n    private ')]
+        self.assertIn('String field=WalletText.fieldAmount(Json.str(a.response,"amount"));', answer)
+        self.assertIn('WalletText.wei(field).equals(Json.str(a.response,"amountWei"))', answer)
+        self.assertIn('sendAmount.setText(field);', answer)
+        self.assertNotIn('grouped(', answer)
+        send = self.src[self.src.index('    private void send(){'):self.src.index('    private void maxAnswer(')]
+        self.assertIn('String typed=amount.getText().toString(),problem=WalletText.amountProblem(typed);', send)
+        self.assertIn('"amount",WalletText.typedAmount(typed)),"general"', send)
+        for locale in ('Locale.getDefault', 'DecimalFormatSymbols', 'commaDecimal', 'maxField', 'NumberFormat'):
+            self.assertNotIn(locale, self.src, 'no locale-dependent amount rule')
+
     def test_the_tabs_follow_the_role(self):
         render = self.method('render')
         self.assertIn('tab=WalletText.visibleTab(tab,miner());', render)
@@ -288,6 +410,17 @@ class AndroidRoleWiring(unittest.TestCase):
         self.assertLess(show.index('roleWarning'), show.index('if(service==null){headerStatus'), 'set before the offline return')
         self.assertIn('walletWarning=null;modeWarning=null;', self.method('render'))
 
+    def test_the_send_rule_and_correction_follow_the_current_language(self):
+        # Owner decision 5.1, the language changed while Send is open (the presence prompt has a language button): each
+        # correction also sets the input rule and the direction of both views from the current UI language, so the
+        # dialog never mixes an Arabic correction with an English rule or a left-to-right layout (emulator numberFormat).
+        show = self.method('showAmountProblem')
+        self.assertIn('boolean arabic=PresenceText.arabic();', show)
+        self.assertIn('rule.setText(WalletText.inputRule(arabic));rule.setLayoutDirection(dir);error.setLayoutDirection(dir);', show)
+        self.assertIn('WalletText.amountMessage(problem,arabic)', show)
+        send = self.src[self.src.index('    private void send(){'):self.src.index('    private void maxAnswer(')]
+        self.assertEqual(send.count('showAmountProblem(rule,error,'), 2, 'while typing and at Review')
+
 
 class WalletTexts(unittest.TestCase):
     def test_the_windows_wallet_shows_the_android_texts(self):
@@ -298,6 +431,20 @@ class WalletTexts(unittest.TestCase):
         self.assertGreaterEqual(len(texts), 7)
         for text in texts:
             self.assertIn(text, windows)
+
+    def test_the_windows_send_window_checks_pastes_whole_and_follows_the_language(self):
+        # WPF keeps only the first line of a paste into a single-line box; the amount box's paste handler checks the
+        # whole pasted text instead (Wallet.Pasted, tested in WalletUxTests.Amounts and NumberFormat).
+        windows = (ROOT / 'prototypes/pocol-windows/Wallet.cs').read_text(encoding='utf-8')
+        send = windows[windows.index(' internal Window SendWindow(){'):windows.index(' void MaxAnswer(')]
+        self.assertIn('DataObject.AddPastingHandler(amount,', send)
+        self.assertIn('Pasted(amount.Text,amount.SelectionStart,amount.SelectionLength,', send)
+        self.assertIn('e.CancelCommand();', send)
+        show = windows[windows.index(' static void ShowAmountProblem('):]
+        show = show[:show.index('\n }\n')]
+        self.assertIn('bool arabic=PresenceText.Arabic;', show)
+        self.assertIn('rule.Text=InputRule(arabic);rule.FlowDirection=dir;error.FlowDirection=dir;', show)
+        self.assertEqual(send.count('ShowAmountProblem(rule,error,'), 3, 'while typing, at Review and for a refused paste')
 
 
 if __name__ == '__main__': unittest.main()

@@ -32,7 +32,7 @@ jobs:
         api: [26, 35]
     name: Android ${{ matrix.api }} emulator
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 135
     env:
       CARGO_BUILD_JOBS: '2'
       EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -78,6 +78,49 @@ jobs:
           unzip -l "$apk" | grep -q 'lib/x86_64/libpocold.so'
           ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/'
           test ! -e prototypes/pocol-android/app/src/main/res/raw/pocol_test_ca.pem
+      # Wallet UX before/after evidence (not a test): the pull request's base Java app, built with this run's x86_64 engine
+      # and test CA (one debug key signs both builds); the run step screenshots it first, then installs this commit's
+      # app for every test. A failure here only leaves the before screenshots out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Build the base commit's app for the before screenshots (evidence only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+          cp -r prototypes/pocol-android/app/src/emulatorTest baseline/prototypes/pocol-android/app/src/
+          gradle --no-daemon -p baseline/prototypes/pocol-android -Ppocol.emulatorTest assembleDebug
+          cp baseline/prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/baseline-app-debug.apk"
+      # Owner decision 5.1 evidence (not a test), on this pull request's own branch only: its build from before the
+      # decision (a2975447, the grouped MAX fill and the comma-decimal locale rule), built as the base one is; the run step
+      # screenshots its MAX field and Review in Arabic, German and English ("previous-") before the tests. A failure here
+      # only leaves those screenshots out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request' && github.head_ref == 'claude/wallet-138-refresh'
+        continue-on-error: true
+        with:
+          ref: a2975447718be1b4159a95509c443b9b49175999
+          path: previous
+          persist-credentials: false
+      - name: Build this pull request's app from before owner decision 5.1 (evidence only)
+        if: github.event_name == 'pull_request' && github.head_ref == 'claude/wallet-138-refresh'
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"; export PATH="$JAVA_HOME/bin:$PATH"
+          cp -r prototypes/pocol-android/app/src/emulatorTest previous/prototypes/pocol-android/app/src/
+          gradle --no-daemon -p previous/prototypes/pocol-android -Ppocol.emulatorTest assembleDebug
+          cp previous/prototypes/pocol-android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/previous-app-debug.apk"
       # Every device wait is bounded inside the script (adb registration, boot, package manager, installs, each
       # instrumentation run, the engine tests); the step timeouts are a second bound. The emulator's own output is
       # streamed into the log while it starts, and a start that exits fails at once with that output.
@@ -86,7 +129,7 @@ jobs:
         shell: bash
         run: bash deploy/standalone/android-emulator-ci.sh start ${{ matrix.api }}
       - name: Run the emulator tests
-        timeout-minutes: 50
+        timeout-minutes: 70
         shell: bash
         run: bash deploy/standalone/android-emulator-ci.sh run
       - name: Collect emulator evidence

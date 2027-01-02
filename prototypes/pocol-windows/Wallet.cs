@@ -5,9 +5,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -29,6 +31,8 @@ internal sealed partial class Wallet {
  void Message(string text){lastSubmitted="";Get<TextBlock>("Message").Text=text;}
  void Hook(string name,Action action){Get<Button>(name).Click+=(s,e)=>action();}
  Wallet(){using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Wallet.xaml"))window=(Window)XamlReader.Load(stream);
+  // Owner decision 5.1 (2027-01): digits 0-9 in every language (no digit shapes from the culture), in every window.
+  NumberSubstitution.SetSubstitution(window,NumberSubstitutionMethod.European);
   window.Width=Math.Min(window.Width,Math.Max(window.MinWidth,SystemParameters.WorkArea.Width-32));window.Height=Math.Min(window.Height,Math.Max(window.MinHeight,SystemParameters.WorkArea.Height-32));
   var logo=ImageResource("pocol-logo.png");var icon=ImageResource("pocol-icon.png");
   Get<Image>("BrandLogo").Source=logo;Get<Image>("AssetIcon").Source=icon;Get<Image>("BalanceMark").Source=icon;window.Icon=icon;
@@ -53,16 +57,22 @@ internal sealed partial class Wallet {
  string HomeArgs(){return " --home \""+home+"\"";}
  async void Initialize(){try{string raw=await Run("identity"+HomeArgs());var d=json.Deserialize<Dictionary<string,object>>(raw);address=Text(d,"address");Get<TextBox>("Address").Text=address;Get<TextBlock>("ShortAddress").Text=address.Length==42?address.Substring(0,8)+"…"+address.Substring(36):address;if(File.Exists(Path.Combine(home,"network.pocol.json"))||File.Exists(Path.Combine(folder,"network.pocol.json")))Start();else Message("Import the shared network file in Settings to connect.");}catch(Exception e){Message(e.Message);}}
  async void Start(){if(networkActionPending){Message("Finish the network upgrade before connecting.");return;}if(engine!=null&&!engine.HasExited)return;pending=false;lastError="";Get<Button>("Connect").IsEnabled=false;Get<TextBlock>("Connection").Text="Preparing local validation…";
-  try{engine=new Process {StartInfo=Info("wallet"+HomeArgs()),EnableRaisingEvents=true};Process current=engine;presenceDl.Reopen();presenceQueue.Clear();presenceAfterMode=null;
-   current.OutputDataReceived+=(s,e)=>{if(e.Data!=null)window.Dispatcher.BeginInvoke(new Action(()=>Response(e.Data)));};
+  try{engine=new Process {StartInfo=Info("wallet"+HomeArgs()),EnableRaisingEvents=true};Process current=engine;presenceDl.Reopen();presenceQueue.Clear();presenceAfterMode=null;maxInFlight=0;maxCurrent=0;
+   // Wallet UX-02: a line from an engine that has since been replaced is dropped (its answers belong to that session).
+   current.OutputDataReceived+=(s,e)=>{if(e.Data!=null)window.Dispatcher.BeginInvoke(new Action(()=>{if(engine==current)Response(e.Data);}));};
    current.ErrorDataReceived+=(s,e)=>{if(e.Data!=null)lastError=e.Data.Length>1000?e.Data.Substring(0,1000):e.Data;};
-   current.Exited+=(s,e)=>{presenceDl.Close("engine-exited");window.Dispatcher.BeginInvoke(new Action(()=>{if(engine!=current)return;Get<Button>("Connect").IsEnabled=true;Get<TextBlock>("Connection").Text="Wallet offline · balances unavailable";Get<TextBlock>("Balance").Text="—";Get<CheckBox>("MiningToggle").IsEnabled=false;Get<RadioButton>("ModeWallet").IsEnabled=false;Get<RadioButton>("ModeMiner").IsEnabled=false;Get<TextBlock>("ModeOffline").Visibility=Visibility.Visible;Get<TextBlock>("RoleWarning").Visibility=Visibility.Collapsed;Get<TextBlock>("ModeWarning").Visibility=Visibility.Collapsed;pending=false;Message(lastError);PresenceRender(new Dictionary<string,object>());}));};
-   current.Start();current.BeginOutputReadLine();current.BeginErrorReadLine();await Task.Yield();
+   current.Exited+=(s,e)=>{presenceDl.Close("engine-exited");window.Dispatcher.BeginInvoke(new Action(()=>{if(engine!=current)return;Get<Button>("Connect").IsEnabled=true;Get<TextBlock>("Connection").Text="Wallet offline · balances unavailable";Get<TextBlock>("Balance").Text="—";Get<CheckBox>("MiningToggle").IsEnabled=false;Get<RadioButton>("ModeWallet").IsEnabled=false;Get<RadioButton>("ModeMiner").IsEnabled=false;Get<TextBlock>("ModeOffline").Visibility=Visibility.Visible;Get<TextBlock>("RoleWarning").Visibility=Visibility.Collapsed;Get<TextBlock>("ModeWarning").Visibility=Visibility.Collapsed;pending=false;maxInFlight=0;maxCurrent=0;if(sendRefresh!=null)sendRefresh();Message(lastError);PresenceRender(new Dictionary<string,object>());}));};
+   current.Start();current.BeginOutputReadLine();current.BeginErrorReadLine();if(sendRefresh!=null)sendRefresh();await Task.Yield();
   }catch(Exception e){Get<Button>("Connect").IsEnabled=true;Message(e.Message);}}
  async Task Stop(){if(engine==null||engine.HasExited)return;Process current=engine;try{current.StandardInput.WriteLine("{\"method\":\"stop\"}");current.StandardInput.Flush();if(await Task.WhenAny(Task.Run(()=>current.WaitForExit()),Task.Delay(10000))!=null&&!current.HasExited)current.Kill();}catch(Exception e){Message(e.Message);}}
  void Command(Dictionary<string,object> command){if(commandSink!=null){if(pending){Message("Please wait for the previous request.");return;}commandSink(json.Serialize(command));pending=true;return;}if(engine==null||engine.HasExited){Message("Connect your wallet first.");return;}if(pending){Message("Please wait for the previous request.");return;}try{engine.StandardInput.WriteLine(json.Serialize(command));engine.StandardInput.Flush();pending=true;}catch(Exception e){pending=false;Message(e.Message);}}
- void Response(string raw){try{var d=json.Deserialize<Dictionary<string,object>>(raw);string type=Text(d,"type");if(type=="status"||type=="mining"||type=="mode"||type=="presence"){if(type!="status"&&type!="presence")pending=false;state=d;Update();if(type=="presence")PresenceAnswerFrom(d);PresenceOnStatus(d,type);return;}if(type=="")return;if(type=="error"&&PresenceAnswerFrom(d))return;if(type=="error")presenceAfterMode=null;pending=false;if(type=="error")Message(Text(d,"message"));else if(type=="quote")Review(d);else if(type=="rejoin")Message(Text(d,"message"));else if(type=="submitted"){Message("Transaction submitted. Waiting for inclusion: "+Text(d,"hash"));lastSubmitted=Text(d,"hash");if(!Flag(d,"historySaved"))MessageBox.Show(window,"The transaction was relayed, but its local history could not be saved. Keep this hash: "+Text(d,"hash"),"History not saved");}else Message(type);}catch(Exception){Message("Could not read a wallet response.");}}
- void Update(){address=Text(state,"address");Get<TextBox>("Address").Text=address;Get<TextBlock>("Balance").Text=Text(state,"balance");Get<TextBlock>("Connection").Text=Text(state,"peers")+" direct peers · Block "+Text(state,"height")+" · Network "+Text(state,"chainId");bool miner=MinerMode(state);Get<TextBlock>("WalletNote").Text=Text(state,"peers")=="0"?PeerNote(state):WalletNote(miner,Flag(state,"miningEnabled"));Get<TextBlock>("MiningState").Text=Text(state,"miningState");Get<TextBlock>("Mined").Text=MinedText(state);updating=true;Get<CheckBox>("MiningToggle").IsChecked=Flag(state,"miningEnabled");Get<CheckBox>("MiningToggle").IsEnabled=Flag(state,"miningEligible")||Flag(state,"miningEnabled");updating=false;Get<Button>("Rejoin").Visibility=Flag(state,"rejoinAvailable")?Visibility.Visible:Visibility.Collapsed;Get<Button>("TopUp").Visibility=Flag(state,"topUpAvailable")?Visibility.Visible:Visibility.Collapsed;
+ void Response(string raw){try{var d=json.Deserialize<Dictionary<string,object>>(raw);string type=Text(d,"type");if(type=="status"||type=="mining"||type=="mode"||type=="presence"){if(type!="status"&&type!="presence")pending=false;state=d;Update();if(type=="presence")PresenceAnswerFrom(d);PresenceOnStatus(d,type);return;}if(type=="")return;if(type=="error"&&PresenceAnswerFrom(d))return;
+   // Wallet UX-02: the engine answers commands in order and this window sends one at a time, so the answer while a MAX
+   // is in flight is that MAX's (a max_send or its error); a max_send no MAX waits for fills nothing.
+   if((type=="max_send"||type=="error")&&maxInFlight!=0){int seq=maxInFlight;maxInFlight=0;pending=false;MaxAnswer(seq,d,type);return;}
+   if(type=="max_send"){pending=false;return;}
+   if(type=="error")presenceAfterMode=null;pending=false;if(type=="error")Message(Text(d,"message"));else if(type=="quote")Review(d);else if(type=="rejoin")Message(Text(d,"message"));else if(type=="submitted"){Message("Transaction submitted. Waiting for inclusion: "+Text(d,"hash"));lastSubmitted=Text(d,"hash");if(!Flag(d,"historySaved"))MessageBox.Show(window,"The transaction was relayed, but its local history could not be saved. Keep this hash: "+Text(d,"hash"),"History not saved");}else Message(type);}catch(Exception){Message("Could not read a wallet response.");}}
+ void Update(){address=Text(state,"address");Get<TextBox>("Address").Text=address;Get<TextBlock>("Balance").Text=Group(Text(state,"balance"));Get<TextBlock>("Connection").Text=Text(state,"peers")+" direct peers · Block "+Text(state,"height")+" · Network "+Text(state,"chainId");bool miner=MinerMode(state);Get<TextBlock>("WalletNote").Text=Text(state,"peers")=="0"?PeerNote(state):WalletNote(miner,Flag(state,"miningEnabled"));Get<TextBlock>("MiningState").Text=Text(state,"miningState");Get<TextBlock>("Mined").Text=MinedText(state);updating=true;Get<CheckBox>("MiningToggle").IsChecked=Flag(state,"miningEnabled");Get<CheckBox>("MiningToggle").IsEnabled=Flag(state,"miningEligible")||Flag(state,"miningEnabled");updating=false;Get<Button>("Rejoin").Visibility=Flag(state,"rejoinAvailable")?Visibility.Visible:Visibility.Collapsed;Get<Button>("TopUp").Visibility=Flag(state,"topUpAvailable")?Visibility.Visible:Visibility.Collapsed;
   // Wallet only (the default, also for a missing appMode) has no Mining tab and leaves the Mining page.
   Get<Button>("NavMining").Visibility=miner?Visibility.Visible:Visibility.Collapsed;Get<Button>("ManageMining").Visibility=miner?Visibility.Visible:Visibility.Collapsed;
   if(!miner&&Get<StackPanel>("MiningPage").Visibility==Visibility.Visible)Page("Wallet");
@@ -77,7 +87,7 @@ internal sealed partial class Wallet {
    string detail=status+(a.ContainsKey("confirmations")?" · "+Text(a,"confirmations")+" confirmations":"");
    var panel=new StackPanel();
    string kind=Text(a,"kind");panel.Children.Add(Label(KindLabel(kind),18));
-   panel.Children.Add(Label(Text(a,"amount")+" PCOL",24));
+   panel.Children.Add(Label(Group(Text(a,"amount"))+" PCOL",24));
    panel.Children.Add(Label(detail,14));
    panel.Children.Add(new TextBox{Text=hash,IsReadOnly=true,FontSize=11,BorderThickness=new Thickness(0),Margin=new Thickness(0,8,0,0)});
    list.Children.Add(new Border{Style=(Style)window.FindResource("Card"),Child=panel});
@@ -128,9 +138,180 @@ internal sealed partial class Wallet {
  }
 
  TextBlock Label(string text,double size){return new TextBlock{Text=text,FontSize=size,FontWeight=size>=18?FontWeights.SemiBold:FontWeights.Normal,TextWrapping=TextWrapping.Wrap,LineHeight=size*1.5,Margin=new Thickness(0,4,0,8),Foreground=Brush(size<17?"#A1B1C3":"#F4F8FB")};}
- Window Dialog(string title,StackPanel body){return new Window{Title=title,Owner=window,Icon=window.Icon,WindowStartupLocation=WindowStartupLocation.CenterOwner,Width=520,MaxHeight=Math.Max(400,SystemParameters.WorkArea.Height-80),SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,Background=Brush("#0B1623"),Foreground=Brush("#F4F8FB"),FontFamily=new FontFamily("Segoe UI"),FontSize=14,Resources=window.Resources,UseLayoutRounding=true,Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=new Border{Padding=new Thickness(28),Child=body}}};}
+ Window Dialog(string title,StackPanel body){var w=NewDialog(title,body);NumberSubstitution.SetSubstitution(w,NumberSubstitutionMethod.European);return w;}
+ Window NewDialog(string title,StackPanel body){return new Window{Title=title,Owner=window,Icon=window.Icon,WindowStartupLocation=WindowStartupLocation.CenterOwner,Width=520,MaxHeight=Math.Max(400,SystemParameters.WorkArea.Height-80),SizeToContent=SizeToContent.Height,ResizeMode=ResizeMode.NoResize,Background=Brush("#0B1623"),Foreground=Brush("#F4F8FB"),FontFamily=new FontFamily("Segoe UI"),FontSize=14,Resources=window.Resources,UseLayoutRounding=true,Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=new Border{Padding=new Thickness(28),Child=body}}};}
  Button Btn(string title){return new Button{Content=title,Style=(Style)window.FindResource(typeof(Button)),Margin=new Thickness(0,12,0,0)};}
- void Send(){var body=new StackPanel();body.Children.Add(Label("Send PCOL",27));body.Children.Add(Label("Recipient address",13));var to=new TextBox();body.Children.Add(to);body.Children.Add(Label("Amount in PCOL",13));var amount=new TextBox();body.Children.Add(amount);body.Children.Add(Label("Review the recipient, amount and maximum fee before signing.",13));var review=Btn("Review transfer");body.Children.Add(review);var dialog=Dialog("Send PCOL",body);review.Click+=(s,e)=>{Command(Cmd("method","quote_send","to",to.Text.Trim(),"amount",amount.Text.Trim()));dialog.Close();};dialog.ShowDialog();}
+ void Send(){SendWindow().ShowDialog();}
+ // Wallet UX-01: amounts a person reads are grouped by thousands with commas, every digit kept (the Android WalletText
+ // helpers, the same rules and texts). Only the engine's canonical form is grouped; anything else is shown as it is.
+ internal static string Group(string amount){
+  if(amount==null)return "";
+  if(!Regex.IsMatch(amount,"^(?:"+"[0-9]+(\\.[0-9]{1,18})?"+")\\z",RegexOptions.CultureInvariant))return amount;
+  int dot=amount.IndexOf('.');string whole=dot<0?amount:amount.Substring(0,dot),rest=dot<0?"":amount.Substring(dot);
+  var o=new StringBuilder(amount.Length+whole.Length/3);
+  for(int i=0;i<whole.Length;i++){if(i>0&&(whole.Length-i)%3==0)o.Append(',');o.Append(whole[i]);}
+  return o.Append(rest).ToString();
+ }
+ // Owner decision 5.1 (2027-01), one number format on Windows and Android (WalletText), whatever the culture: digits
+ // 0-9 only; the amount box and MAX take digits without thousands separators and '.' for decimals (1234567.5); balances,
+ // activity, reviews and confirmations show ',' between thousands and '.' for decimals (1,234,567.5 PCOL, Group); up to
+ // 18 decimals, exact (string work only, no floating point). The box's text is the exact value the engine receives;
+ // nothing typed or pasted is converted.
+ internal const string U256MaxWei="115792089237316195423570985008687907853269984665640564039457584007913129639935";
+ // The engine's wallet::amount refuses a longer amount text (wallet.rs), so the box refuses it first, with its own
+ // correction. An amount without zeros at the start has at most 79 (60 whole digits, the point, 18 decimals).
+ internal const int MaxAmountChars=80;
+ // The canonical amount the engine receives for what was typed or pasted, or null when AmountProblem names a problem.
+ internal static string Typed(string typed){return AmountProblem(typed)==null?Trimmed(typed):null;}
+ // Only space, tab, CR and LF around it are dropped, as on Android (Trim() would also drop U+00A0 and other spaces).
+ internal static string Trimmed(string s){return s.Trim(' ','\t','\r','\n');}
+ // Why a typed or pasted amount is refused, or null: "empty", "comma" (any comma: "1,500" could mean 1500 or 1.5, so it
+ // is never read as either), "digits" (digits other than 0-9), "decimals" (more than 18), "zero", "large" (more than the
+ // largest U256 in wei), "length" (more than MaxAmountChars characters: only zeros at the start make an amount that long)
+ // or "format" (other separators, spaces inside, signs, exponents, a bare point).
+ internal static string AmountProblem(string typed){
+  string t=typed==null?"":Trimmed(typed);
+  if(t.Length==0)return "empty";
+  if(t.IndexOf(',')>=0)return "comma";
+  foreach(char c in t)if(char.IsDigit(c)&&(c<'0'||c>'9'))return "digits";
+  if(!Regex.IsMatch(t,"^(?:"+"[0-9]+(\\.[0-9]+)?"+")\\z",RegexOptions.CultureInvariant))return "format";
+  int dot=t.IndexOf('.');if(dot>=0&&t.Length-dot-1>18)return "decimals";
+  string w=WeiDigits(t).TrimStart('0');
+  if(w.Length==0)return "zero";
+  if(w.Length>U256MaxWei.Length||(w.Length==U256MaxWei.Length&&string.CompareOrdinal(w,U256MaxWei)>0))return "large";
+  return t.Length>MaxAmountChars?"length":null;
+ }
+ // While typing: the same problems, except none yet for an empty box, a zero (0, 0., 0.0: digits may follow) or a number
+ // still waiting for its decimals (12.); Review reports those.
+ internal static string TypingProblem(string typed){
+  string p=AmountProblem(typed);
+  if(p==null||p=="empty"||p=="zero")return null;
+  return p=="format"&&Regex.IsMatch(Trimmed(typed),"^[0-9]+\\.\\z",RegexOptions.CultureInvariant)?null:p;
+ }
+ // The exact value in wei of an accepted amount, as decimal digits (null when refused).
+ internal static string Wei(string amount){if(Typed(amount)==null)return null;string w=WeiDigits(Trimmed(amount)).TrimStart('0');return w.Length==0?"0":w;}
+ static string WeiDigits(string t){int dot=t.IndexOf('.');string whole=dot<0?t:t.Substring(0,dot),frac=dot<0?"":t.Substring(dot+1);return whole+frac+new string('0',Math.Max(0,18-frac.Length));}
+ // What MAX puts in the amount box for the engine's canonical amount: that amount unchanged (no grouping, in every
+ // culture), so the same window's Review receives exactly it; null when it is not one the box accepts.
+ internal static string FieldAmount(string amount){return amount!=null&&amount==Typed(amount)?amount:null;}
+ // WPF keeps only the text before the first line break of a paste into a single-line box (its paste filter stops at CR,
+ // LF, VT, FF, NEL, LS or PS), which would turn two pasted lines "1000" and "5" into 1000 silently. So a paste with a
+ // line break is checked whole, as Android keeps it: the box's text with `pasted` in place of the selection. When line
+ // breaks remain inside it, the paste is refused with `problem` and the box keeps its text (null). Otherwise the box gets
+ // that text without what surrounds the amount (the same amount; the rule then checks it). A drop has no known position,
+ // so a dropped text with a line break is refused. Without a line break: null and no problem, WPF pastes it unchanged.
+ internal static readonly char[] LineBreaks={'\r','\n','\v','\f','\u0085','\u2028','\u2029'};
+ internal static string Pasted(string box,int start,int length,string pasted,bool drop,out string problem){
+  problem=null;
+  if(pasted==null||pasted.IndexOfAny(LineBreaks)<0)return null;
+  if(drop){problem=AmountProblem(pasted)??"format";return null;}
+  string whole=box.Substring(0,start)+pasted+box.Substring(start+length),kept=Trimmed(whole);
+  if(kept.IndexOfAny(LineBreaks)<0)return kept;
+  problem=AmountProblem(whole)??"format";return null;
+ }
+ // The correction shown for a problem (AmountProblem), in the UI language: English or Arabic (the Android texts).
+ internal static string AmountMessage(string problem,bool arabic){
+  string[] m;
+  switch(problem??""){
+   case "empty":m=new[]{"Enter an amount.","أدخل المبلغ."};break;
+   case "comma":m=new[]{"Commas are not accepted in the amount: 1,500 could mean 1500 or 1.5. Type digits only, with a point for decimals, for example 1234567.5.","لا تُقبل الفواصل في المبلغ: قد تعني 1,500 إما 1500 أو 1.5. اكتب الأرقام فقط، مع نقطة للكسور العشرية، مثل 1234567.5."};break;
+   case "digits":m=new[]{"Use the digits 0123456789 only, with a point for decimals, for example 1234567.5.","استخدم الأرقام 0123456789 فقط، مع نقطة للكسور العشرية، مثل 1234567.5."};break;
+   case "decimals":m=new[]{"Use at most 18 decimal places.","استخدم 18 منزلة عشرية على الأكثر."};break;
+   case "zero":m=new[]{"Enter an amount greater than zero.","أدخل مبلغًا أكبر من الصفر."};break;
+   case "large":m=new[]{"This amount is too large.","هذا المبلغ كبير جدًا."};break;
+   case "length":m=new[]{"This amount has more than 80 characters. Remove the zeros at the start, for example 0001.5 is 1.5.","يزيد هذا المبلغ على 80 حرفًا. احذف الأصفار في بدايته، فمثلًا 0001.5 هو 1.5."};break;
+   default:m=new[]{"Enter the amount in digits with a point for decimals and no thousands separators, signs or spaces, for example 1234567.5.","أدخل المبلغ بالأرقام مع نقطة للكسور العشرية ودون فواصل للآلاف أو إشارات أو مسافات، مثل 1234567.5."};break;
+  }
+  return m[arabic?1:0];
+ }
+ // The Send window's input rule under the amount, and the review's explanation of the displayed form, in the UI language.
+ internal static string InputRule(bool arabic){return arabic?"اكتب الأرقام فقط، مع نقطة للكسور العشرية ودون فواصل للآلاف، مثل 1234567.5.":"Type digits only, with a point for decimals and no thousands separators, for example 1234567.5.";}
+ internal static string FormatNote(bool arabic){return arabic?"في المبالغ المعروضة تفصل الفاصلة ',' بين الآلاف وتدل النقطة '.' على الكسور العشرية: 1,234,567.5 PCOL تعني 1234567.5 PCOL.":"In the amounts shown, ',' separates thousands and '.' marks decimals: 1,234,567.5 PCOL means 1234567.5 PCOL.";}
+ // A MAX answer whose amount and amountWei disagree fills nothing.
+ internal static string MaxInconsistent(bool arabic){return arabic?"أعطى MAX إجابة غير متسقة، لذا لم يُملأ أي شيء. أدخل المبلغ بنفسك.":"MAX gave an inconsistent answer, so nothing was filled in. Enter the amount yourself.";}
+ internal static bool FullAddress(string to){return to!=null&&Regex.IsMatch(to.Trim(),"^(?:"+"0x[0-9a-fA-F]{40}"+")\\z",RegexOptions.CultureInvariant);}
+ internal const string MaxLabel="MAX";
+ internal const string MaxNote="MAX fills in your spendable balance less the maximum network fee, which stays reserved. You can still edit the amount; Review checks it again.";
+ internal const string MaxUnavailable="Connect your wallet and enter a full 0x recipient address to use MAX.";
+ internal static string MaxFilled(string fee){return "Maximum fee reserved: "+Group(fee)+" PCOL. Review checks the amount and fee again before signing.";}
+ // Wallet UX-02: the open Send window, and which MAX answer may still fill it. A MAX press records the recipient, the
+ // amount text, the account and the engine process; the answer fills the amount only for the latest press of the window
+ // still open, when none of them changed. Closing the window, editing a field, another press, an engine restart or
+ // another account make it stale.
+ Window sendWindow;TextBox sendTo,sendAmount;TextBlock sendNote,sendError;Button sendMaxButton;Action sendRefresh;
+ int maxSeq,maxCurrent,maxInFlight;string maxTo="",maxAmount="",maxAccount="";Process maxEngine;bool filling;
+ bool EngineRunning(){return commandSink!=null||(engine!=null&&!engine.HasExited);}
+ internal Window SendWindow(){
+  if(sendWindow!=null){var old=sendWindow;sendWindow=null;old.Close();}
+  maxCurrent=0;
+  var body=new StackPanel();body.Children.Add(Label("Send PCOL",27));body.Children.Add(Label("Recipient address",13));
+  var to=new TextBox{Tag="send-to"};AutomationProperties.SetName(to,"Recipient address");body.Children.Add(to);
+  body.Children.Add(Label("Amount in PCOL",13));
+  var row=new Grid{Margin=new Thickness(0,8,0,18)};row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+  // Left to right in every flow direction: the digits and '.' as typed.
+  var amount=new TextBox{Tag="send-amount",Margin=new Thickness(0),FlowDirection=FlowDirection.LeftToRight};AutomationProperties.SetName(amount,"Amount in PCOL");row.Children.Add(amount);
+  var max=new Button{Content=MaxLabel,Tag="send-max",Style=(Style)window.FindResource("Secondary"),Margin=new Thickness(10,0,0,0),MinWidth=76,Padding=new Thickness(16,0,16,0),VerticalAlignment=VerticalAlignment.Stretch};
+  AutomationProperties.SetName(max,"MAX: fill in the largest amount you can send");Grid.SetColumn(max,1);row.Children.Add(max);body.Children.Add(row);
+  // The input rule and, for what is in the box now, its correction, in the UI language (Arabic right to left).
+  bool arabic=PresenceText.Arabic;var dir=arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
+  var rule=Label(InputRule(arabic),13);rule.Tag="send-rule";rule.FlowDirection=dir;body.Children.Add(rule);
+  var error=Label("",14);error.Tag="send-error";error.FlowDirection=dir;error.FontWeight=FontWeights.SemiBold;error.Foreground=Brush("#F4F8FB");error.Visibility=Visibility.Collapsed;body.Children.Add(error);
+  var note=Label(MaxNote,13);note.Tag="send-note";body.Children.Add(note);
+  body.Children.Add(Label("Review the recipient, amount and maximum fee before signing.",13));
+  var review=Btn("Review transfer");review.Tag="send-review";body.Children.Add(review);var dialog=Dialog("Send PCOL",body);
+  Action enable=()=>{max.IsEnabled=EngineRunning()&&FullAddress(to.Text);};
+  // The same rule while typing and after a paste (both change the text): the correction, never a change to the text.
+  to.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;enable();};amount.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;ShowAmountProblem(rule,error,TypingProblem(amount.Text));};
+  // A paste (or a drop) with a line break, which WPF would cut to its first line: checked whole instead (Pasted).
+  DataObject.AddPastingHandler(amount,(s,e)=>{
+   var data=e.SourceDataObject;string pasted=data!=null&&data.GetDataPresent(DataFormats.UnicodeText,true)?data.GetData(DataFormats.UnicodeText,true) as string:null;
+   string problem,kept=Pasted(amount.Text,amount.SelectionStart,amount.SelectionLength,pasted,e.IsDragDrop,out problem);
+   if(kept==null&&problem==null)return;
+   e.CancelCommand();
+   if(problem!=null){ShowAmountProblem(rule,error,problem);return;}
+   amount.Text=kept;amount.CaretIndex=kept.Length;
+  });
+  max.Click+=(s,e)=>{
+   string recipient=to.Text.Trim();
+   if(!EngineRunning()||!FullAddress(recipient)){note.Text=MaxUnavailable;return;}
+   if(pending){note.Text="Please wait for the previous request.";return;}
+   maxSeq++;int seq=maxSeq;maxTo=recipient;maxAmount=amount.Text;maxAccount=address;maxEngine=engine;
+   Command(Cmd("method","max_send","to",recipient));
+   if(pending){maxCurrent=seq;maxInFlight=seq;}
+  };
+  review.Click+=(s,e)=>{
+   // One rule in every culture (owner decision 5.1): the box's text is sent as it is, or refused with the reason.
+   string problem=AmountProblem(amount.Text);if(problem!=null){ShowAmountProblem(rule,error,problem);return;}
+   bool before=pending;Command(Cmd("method","quote_send","to",to.Text.Trim(),"amount",Typed(amount.Text)));
+   // Not sent (no engine, or a request still pending): the reason in the window too, which stays open.
+   if(pending&&!before)dialog.Close();else note.Text=Get<TextBlock>("Message").Text;};
+  dialog.Closed+=(s,e)=>{if(sendWindow==dialog){sendWindow=null;sendTo=null;sendAmount=null;sendNote=null;sendError=null;sendMaxButton=null;sendRefresh=null;maxCurrent=0;}};
+  sendWindow=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendError=error;sendMaxButton=max;sendRefresh=enable;enable();
+  return dialog;
+ }
+ void MaxAnswer(int seq,Dictionary<string,object> d,string type){
+  if(seq!=maxCurrent||sendWindow==null||!sendWindow.IsVisible)return;
+  maxCurrent=0;
+  if(type=="error"){sendNote.Text=Text(d,"message");return;}
+  if(sendTo.Text.Trim()!=maxTo||sendAmount.Text!=maxAmount||address!=maxAccount||engine!=maxEngine||!string.Equals(Text(d,"to"),maxTo,StringComparison.OrdinalIgnoreCase))return;
+  // Owner decision 5.1: the engine's canonical amount, unchanged in every culture (no grouping), and only when it is the
+  // answer's exact wei: what the box shows is what Review sends.
+  string field=FieldAmount(Text(d,"amount"));
+  if(field==null||Wei(field)!=Text(d,"amountWei")){sendNote.Text=MaxInconsistent(PresenceText.Arabic);return;}
+  filling=true;try{sendAmount.Text=field;sendAmount.CaretIndex=sendAmount.Text.Length;}finally{filling=false;}
+  sendNote.Text=MaxFilled(Text(d,"maximumFee"));
+ }
+ // The correction for a problem under the amount (collapsed when there is none), in the UI language. The language can
+ // change while Send is open (the presence prompt's language button), so the input rule and the direction of both
+ // follow the current language each time too: the window never mixes two languages or directions.
+ static void ShowAmountProblem(TextBlock rule,TextBlock error,string problem){
+  bool arabic=PresenceText.Arabic;var dir=arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
+  rule.Text=InputRule(arabic);rule.FlowDirection=dir;error.FlowDirection=dir;
+  if(problem==null){error.Text="";error.Visibility=Visibility.Collapsed;return;}
+  error.Text=AmountMessage(problem,arabic);error.Visibility=Visibility.Visible;
+ }
+ // Owner decision 5.1: the review's explanation of ',' and '.', in the UI language (Arabic right to left).
+ TextBlock FormatLabel(){var t=Label(FormatNote(PresenceText.Arabic),13);t.Tag="review-format";t.FlowDirection=PresenceText.Arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;return t;}
  // Activity rows: the engine's transaction kinds (a registration by replacement is a "registration").
  static string KindLabel(string kind){return kind=="registration"?"Mining registration":kind=="rejoin"?"Mining rejoin · exit":kind=="reactivation"?"Mining reactivation":kind=="topup"?"Bond top-up":"Sent PCOL";}
  static IEnumerable<string> Strings(Dictionary<string,object> d,string key){object v;if(!d.TryGetValue(key,out v)||!(v is IEnumerable)||v is string)yield break;foreach(object item in (IEnumerable)v)if(item is string)yield return (string)item;}
@@ -138,8 +319,8 @@ internal sealed partial class Wallet {
  // The mining card's lines (Android WalletText.minedText and seatText): blocks and bond; on the v3 network the bond an
  // accruing record still earns from its mining rewards (no deadline), the reactivation clock (V3-09), and the full set.
  static string MinedText(Dictionary<string,object> s){
-  string text="Accepted blocks this session: "+Text(s,"blocksMined")+"\nRegistration bond: "+Text(s,"bond")+" PCOL";
-  if(Text(s,"bondRemaining").Length>0)text+="\nBond held: "+Text(s,"bondHeld")+" PCOL · still to earn from mining: "+Text(s,"bondRemaining")+" PCOL";
+  string text="Accepted blocks this session: "+Text(s,"blocksMined")+"\nRegistration bond: "+Group(Text(s,"bond"))+" PCOL";
+  if(Text(s,"bondRemaining").Length>0)text+="\nBond held: "+Group(Text(s,"bondHeld"))+" PCOL · still to earn from mining: "+Group(Text(s,"bondRemaining"))+" PCOL";
   var react=Child(s,"reactivation");
   // The next allowed height only while it is still ahead: the engine leaves allowedFrom out once it has passed.
   if(react!=null&&Text(react,"lastAt").Length>0)text+="\nLast reactivation: block "+Text(react,"lastAt")+(Text(react,"allowedFrom").Length>0?" · next one allowed from block "+Text(react,"allowedFrom"):"");
@@ -165,14 +346,17 @@ internal sealed partial class Wallet {
   if(Text(q,"note").Length>0)lines.Add(Text(q,"note"));
   return lines;
  }
- void Review(Dictionary<string,object> q){string kind=Text(q,"kind");if(kind=="rejoin"||kind=="reactivation"){ReviewRejoin(q);return;}var body=new StackPanel();bool reg=kind=="registration",top=kind=="topup";var replace=reg?ReplaceLines(q):new List<string>();body.Children.Add(Label(reg?(replace.Count>0?"Review registration by replacement":"Review registration"):top?"Review bond top-up":"Review transfer",26));
-  foreach(string line in replace)body.Children.Add(Label(line,14));body.Children.Add(Label("Network "+Text(q,"chainId"),13));body.Children.Add(Label("To",13));body.Children.Add(new TextBox{Text=Text(q,"to"),IsReadOnly=true,FontSize=13});body.Children.Add(Label((reg?"Bond now: ":top?"Top-up: ":"Amount: ")+Text(q,"amount")+" PCOL",19));
-  if(reg&&Flag(q,"probation"))body.Children.Add(Label("The rest of the "+Text(q,"bondTarget")+" PCOL bond is earned from your mining rewards. You can top it up any time.",13));
-  if(top)body.Children.Add(Label("Bond held now: "+Text(q,"bondHeld")+" of "+Text(q,"bondTarget")+" PCOL. If rewards fill part of it first, the extra top-up returns to you.",13));
-  if(top&&Text(q,"note").Length>0)body.Children.Add(Label(Text(q,"note"),13));body.Children.Add(Label("Maximum fee: "+Text(q,"maximumFee")+" PCOL",14));body.Children.Add(Label("Maximum total: "+Text(q,"maximumTotal")+" PCOL",17));body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));var button=Btn("Confirm & sign");body.Children.Add(button);var dialog=Dialog("Review transaction",body);bool confirmed=false;button.Click+=(s,e)=>{confirmed=true;Command(Cmd("method","confirm","quote_id",Text(q,"quoteId")));dialog.Close();};dialog.ShowDialog();if(!confirmed)Command(Cmd("method","cancel"));}
+ void Review(Dictionary<string,object> q){string kind=Text(q,"kind");if(kind=="rejoin"||kind=="reactivation"){ReviewRejoin(q);return;}bool confirmed=false;ReviewWindow(q,()=>confirmed=true).ShowDialog();if(!confirmed)Command(Cmd("method","cancel"));}
+ // The transfer, registration and top-up review (built apart from Review so the UI tests can open it without a modal
+ // loop): every amount grouped (Wallet UX-01); only the explicit Confirm & sign sends confirm.
+ internal Window ReviewWindow(Dictionary<string,object> q,Action confirmed){string kind=Text(q,"kind");var body=new StackPanel();bool reg=kind=="registration",top=kind=="topup";var replace=reg?ReplaceLines(q):new List<string>();body.Children.Add(Label(reg?(replace.Count>0?"Review registration by replacement":"Review registration"):top?"Review bond top-up":"Review transfer",26));
+  foreach(string line in replace)body.Children.Add(Label(line,14));body.Children.Add(Label("Network "+Text(q,"chainId"),13));body.Children.Add(Label("To",13));body.Children.Add(new TextBox{Text=Text(q,"to"),IsReadOnly=true,FontSize=13});body.Children.Add(Label((reg?"Bond now: ":top?"Top-up: ":"Amount: ")+Group(Text(q,"amount"))+" PCOL",19));
+  if(reg&&Flag(q,"probation"))body.Children.Add(Label("The rest of the "+Group(Text(q,"bondTarget"))+" PCOL bond is earned from your mining rewards. You can top it up any time.",13));
+  if(top)body.Children.Add(Label("Bond held now: "+Group(Text(q,"bondHeld"))+" of "+Group(Text(q,"bondTarget"))+" PCOL. If rewards fill part of it first, the extra top-up returns to you.",13));
+  if(top&&Text(q,"note").Length>0)body.Children.Add(Label(Text(q,"note"),13));body.Children.Add(Label("Maximum fee: "+Group(Text(q,"maximumFee"))+" PCOL",14));body.Children.Add(Label("Maximum total: "+Group(Text(q,"maximumTotal"))+" PCOL",17));body.Children.Add(FormatLabel());body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));var button=Btn("Confirm & sign");button.Tag="review-confirm";body.Children.Add(button);var dialog=Dialog("Review transaction",body);button.Click+=(s,e)=>{confirmed();Command(Cmd("method","confirm","quote_id",Text(q,"quoteId")));dialog.Close();};return dialog;}
  void ReviewRejoin(Dictionary<string,object> q){var body=new StackPanel();body.Children.Add(Label(Text(q,"kind")=="rejoin"?"Review mining rejoin":"Review mining reactivation",26));body.Children.Add(Label("Network "+Text(q,"chainId"),13));body.Children.Add(Label("Registry",13));body.Children.Add(new TextBox{Text=Text(q,"to"),IsReadOnly=true,FontSize=13});
   object steps;if(q.TryGetValue("steps",out steps)&&steps is IEnumerable&&!(steps is string)){int i=1;foreach(object step in (IEnumerable)steps){if(step is string){body.Children.Add(Label(i+". "+(string)step,14));i++;}}}
-  body.Children.Add(Label("Transactions signed by this wallet: up to "+Text(q,"transactions"),14));body.Children.Add(Label("Amount: 0 PCOL · the bond stays locked",17));body.Children.Add(Label("Maximum fees: "+Text(q,"maximumFee")+" PCOL",17));body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));
+  body.Children.Add(Label("Transactions signed by this wallet: up to "+Text(q,"transactions"),14));body.Children.Add(Label("Amount: 0 PCOL · the bond stays locked",17));body.Children.Add(Label("Maximum fees: "+Group(Text(q,"maximumFee"))+" PCOL",17));body.Children.Add(FormatLabel());body.Children.Add(Label("Review expires in 60 seconds. Actual fees can be lower.",13));
   var button=Btn("Confirm & start rejoin");body.Children.Add(button);var dialog=Dialog("Review mining rejoin",body);bool confirmed=false;button.Click+=(s,e)=>{confirmed=true;Command(Cmd("method","confirm","quote_id",Text(q,"quoteId")));dialog.Close();};dialog.ShowDialog();if(!confirmed)Command(Cmd("method","cancel"));}
  void Receive(){var body=new StackPanel();body.Children.Add(Label("Receive PCOL",27));body.Children.Add(Label("Use this address on the same PoCol network only.",14));body.Children.Add(new TextBox{Text=address,IsReadOnly=true,FontSize=14,TextWrapping=TextWrapping.Wrap});var copy=Btn("Copy public address");copy.Click+=(s,e)=>Copy();body.Children.Add(copy);Dialog("Receive PCOL",body).ShowDialog();}
  void Copy(){try{Clipboard.SetText(address);Message("Public address copied.");}catch(Exception e){Message(e.Message);}}

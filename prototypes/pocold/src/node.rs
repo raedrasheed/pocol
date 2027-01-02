@@ -1793,7 +1793,28 @@ impl Node{
         if self.pool.bytes+self.pool.backlog_bytes+self.pool.parked_bytes+raw.len()>POOL_MAX_BYTES{return}
         self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Fresh(raw));
     }
+    /// Tests only (Wallet UX-02): `raw` queued for revalidation as a new head leaves it, without settling the backlog,
+    /// so a test can see the wallet while revalidation is still to do. Held within POOL_MAX_BYTES, as relay_tx is:
+    /// anything that would pass the cap is not queued. Owner decision 5.2 (2027-01): compiled only for this library's
+    /// own unit tests (`wallet_revalidation_tests`), so no consumer of the library (integration tests, the binaries,
+    /// the mobile library) can call it; the integration tests reach the same state through a new head.
+    #[cfg(test)]
+    fn requeue_unsettled(&mut self,raw:Vec<u8>){
+        if self.pool.bytes+self.pool.backlog_bytes+self.pool.parked_bytes+raw.len()>POOL_MAX_BYTES{return}
+        self.pool.backlog_bytes+=raw.len();self.pool.backlog.push_back(PoolItem::Tx(raw,Relay::No));
+    }
     /// Whether a new head left pool revalidation to do (D-7).
+    ///
+    /// Wallet UX owner decision 5.2 (2027-01): the test hook that queues a transaction without settling it exists only
+    /// in this library's own unit tests (`wallet_revalidation_tests`), never in the library a consumer links, so this
+    /// does not build:
+    /// ```compile_fail
+    /// fn hook(n:&mut pocold::node::Node){n.requeue_unsettled(Vec::new());}
+    /// ```
+    /// while the public calls around it do:
+    /// ```no_run
+    /// fn settle(n:&mut pocold::node::Node){if n.pool_pending(){n.pool_settle();}}
+    /// ```
     pub fn pool_pending(&self)->bool{!self.pool.backlog.is_empty()}
     /// D-6: a dropped checkpoint's nodes are still owed (store mode).
     pub fn release_pending(&self)->bool{self.state_store.as_ref().map_or(false,|s|s.release_pending())}
@@ -2085,6 +2106,10 @@ impl Node{
     /// N4 review, the overdraft rule: whether `sender`'s balance at the head covers `cost` with its pooled and parked
     /// transactions (`committed`, without `skip`).
     fn covers(&self,sender:Address,cost:U256,skip:Option<Slot>)->bool{self.headroom(sender,skip).is_some_and(|h|h>=cost)}
+    /// Wallet UX-02 (`max_send`): what the overdraft rule leaves `sender` for one more transaction, i.e. its head-state
+    /// balance less every pooled and parked transaction of it at gas limit x max fee + value (no pending incoming
+    /// funds); None when those already exceed the balance. Read only.
+    pub fn spendable(&self,sender:Address)->Option<U256>{self.headroom(sender,None)}
     /// What the overdraft rule leaves `sender` for one more transaction: its head-state balance less `committed`.
     fn headroom(&self,sender:Address,skip:Option<Slot>)->Option<U256>{
         use pocol_lp4_execution::view::View;
@@ -4126,5 +4151,46 @@ mod late_cache_tests{
         hd.h=1;assert!(n.try_lock_signed(hd,Body::default(),1),"the true height locks");
         if let Some(p)=n.prod.as_mut(){if let Some(m)=p.miner.take(){m.stop();}}
         drop(n);let _=std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wallet_revalidation_tests{
+    //! Wallet UX owner decision 5.2 (2027-01): the hook that queues a transaction for revalidation without settling it
+    //! (`Node::requeue_unsettled`) needs the pool's internals, so it lives here, in the library's own unit tests: the
+    //! library a consumer links (integration tests, the binaries, the mobile library) does not have it (see the
+    //! `compile_fail` example on `Node::pool_pending`). tests/v3_execution.rs covers the same waits through the public
+    //! path (a new head with more than one revalidation slice to do).
+    use super::*;
+    use pocol_lp4_execution::{devnet::{self,DevnetConfig},txsign::Tx};
+    const WAIT:&str="The node is still checking pending transactions after a new block. Try again in a moment.";
+    /// While a queued transaction still waits for revalidation, MAX and Review (max_send, quote_send) answer "try again"
+    /// instead of an amount that ignores it; once settled they answer again. The hook keeps the pool's byte cap, as
+    /// relay_tx does: what would pass POOL_MAX_BYTES is not queued, exactly what fits is.
+    #[test] fn the_wallet_waits_while_a_requeued_transaction_is_unsettled_and_the_hook_keeps_the_byte_cap(){
+        let mut c=DevnetConfig::new(777938,1_700_000_000,&["execution"]);c.nonce_mode=1;c.hash_rate=16;c.c=8;c.d_att=91;c.r_max=1;
+        let spec=Spec::new(devnet::build(&c).unwrap().admit(&crate::single_host_local()).unwrap().0);
+        let base=std::env::temp_dir().join(format!("pocold-revalidation-unit-{}",std::process::id()));let _=std::fs::remove_dir_all(&base);
+        let cfg=Config{dir:base.join("node"),name:"revalidation".into(),miner:None,listen:None,peers:vec![],rpc:None,stop_at:None,log:false,limits:Limits::default()};
+        let mut n=Node::open(cfg,spec).unwrap();
+        let home=crate::launcher::Home::open(&base.join("home")).unwrap();
+        let mut wallet=crate::wallet::Wallet::new(&home).unwrap().without_network_checks();
+        let to=format!("0x{}","cd".repeat(20));
+        let alice=devnet::account_key("alice");
+        let queued=Tx{chain_id:777938,nonce:0,max_priority:U256::from(1_000_000_000u64),max_fee:U256::from(100_000_000_000u64),gas:21000,to:Some(devnet::account_key("bob").address()),value:U256::from(1u64),data:Default::default()}.sign_1559(&alice);
+        let max=serde_json::json!({"method":"max_send","to":to}).to_string();
+        let review=serde_json::json!({"method":"quote_send","to":to,"amount":"0.000000000000000001"}).to_string();
+        assert!(!n.pool_pending());
+        n.requeue_unsettled(queued.clone());assert!(n.pool_pending(),"queued, not settled");
+        assert!(!n.pool.txs.iter().any(|(_,r)|r==&queued),"in neither the pool nor its pending state yet");
+        for raw in [&max,&review]{let e=wallet.handle(&mut n,raw);assert_eq!((e["type"].as_str(),e["message"].as_str()),(Some("error"),Some(WAIT)),"{raw}: {e}");}
+        n.pool_settle();assert!(!n.pool_pending()&&n.pool.txs.iter().any(|(_,r)|r==&queued),"settled into the pool");
+        for raw in [&max,&review]{let e=wallet.handle(&mut n,raw);assert_ne!(e["message"].as_str(),Some(WAIT),"{raw}: {e}");}
+        // The byte cap: one byte past it is not queued; what fits exactly is.
+        let used=n.pool.bytes+n.pool.backlog_bytes+n.pool.parked_bytes;
+        n.requeue_unsettled(vec![0;POOL_MAX_BYTES-used+1]);assert!(!n.pool_pending()&&n.pool.backlog_bytes==0,"over the pool cap: not queued");
+        n.requeue_unsettled(vec![0;POOL_MAX_BYTES-used]);assert!(n.pool_pending()&&n.pool.backlog_bytes==POOL_MAX_BYTES-used,"exactly at the cap: queued");
+        n.pool_settle();assert!(!n.pool_pending()&&n.pool.backlog_bytes==0,"an undecodable entry is dropped when revalidated");
+        drop(wallet);drop(n);let _=std::fs::remove_dir_all(&base);
     }
 }
