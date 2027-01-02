@@ -791,7 +791,9 @@ public final class EmulatorTests extends Instrumentation {
         View root = a.getWindow().getDecorView();
         String lang0 = PresenceText.lang; java.util.Locale locale0 = java.util.Locale.getDefault();
         String big = "1234566.123456789012345678", bigWei = "1234566123456789012345678";
-        android.content.ClipboardManager clip = ctx().getSystemService(android.content.ClipboardManager.class);
+        // Fetched on the main thread: on Android 8 (API 26) ClipboardManager creates a Handler when first got, which a
+        // thread without a Looper (the instrumentation thread) cannot do.
+        android.content.ClipboardManager clip = onMain(() -> ctx().getSystemService(android.content.ClipboardManager.class));
         try {
             for (String tag : tags) {
                 language(tag); boolean ar = tag.equals("ar");
