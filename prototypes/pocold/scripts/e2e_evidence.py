@@ -210,14 +210,13 @@ def rust_path(address, text, start, end):
     hold (g-z), unless empty (the 2027-01-01 rule, kept so nothing it redacted comes back). Then one proof: an ASCII
     letter (g-z, as the candidate run is maximal over hex) touches the candidate on BOTH sides (`Key::devnet`,
     `Sha256::digest`, `u8::MAX`, `pocold::wallet`); or a letter on its left and Rust-only syntax right after an empty R
-    (`Vec::<u8>`, `std::{io}`, `glob::*`), or, the mirror, a letter on its right and a '>' right before an empty L (a
-    qualified or generic path: `<T as Trait>::call_once`, `Vec<u8>::from`); or a letter on one side whose identifier
-    text goes on to another '::' (a
+    (`Vec::<u8>`, `std::{io}`, `glob::*`); or a letter on one side whose identifier text goes on to another '::' (a
     path chain: `<T as ::core::fmt>`, `Self::Node::`, `::beefy::run`). Redacted, as an address could be read there:
     `peerfd00::`, `to2001::,`, `via ::beefy`, `link_fe80::abcscope`, `id_fe80::beef`, `fd00::beefx`, hex-only names
     (`cafe::Facet`, `B256::ZERO`, `f::raw`), and, on purpose, paths whose identifier runs on through '_' or a digit on
-    one side only (`Node::fee_ranks`, `tests::a_store`, `state_store::CACHE_ENTRY`, `link_fe80::scope`) or ends the
-    path (`Node::,`). `latency::` stays: '::' is the unspecified address. Each scan stops at the first non-identifier
+    one side only (`Node::fee_ranks`, `tests::a_store`, `state_store::FEE_CAP`, `link_fe80::scope`) or ends the
+    path (`Node::,`), and a path after '>' (`<T as Trait>::call_once`, `Vec<u8>::from`: a '>' may close a tag or end an
+    arrow before an address, so it proves nothing). `latency::` stays: '::' is the unspecified address. Each scan stops at the first non-identifier
     character, and the texts between candidates are disjoint, so the collector stays linear."""
     if any(c in address for c in '.%') or address.count(':') != 2 or '::' not in address:
         return False
@@ -236,7 +235,6 @@ def rust_path(address, text, start, end):
     lt = start > 0 and letter(text[start - 1])
     rt = end < len(text) and letter(text[end])
     proof = ((lt and rt) or (lt and not right and text[end:end + 1] in ('<', '{', '*'))
-             or (rt and not left and start > 0 and text[start - 1] == '>')
              or (rt and text[j:j + 2] == '::') or (lt and i >= 2 and text[i - 2:i] == '::'))
     return safe(fl) and safe(fr) and proof
 
@@ -448,7 +446,6 @@ def self_test():
             ('generics and groups: Vec::<u8> HashMap::<Key, u8>::new std::{io, fmt} or Vec::new',) * 2,
             # proven by Rust-only syntax or a '::' chain through identifier text (owner decision 2027-01-02)
             ('use crate::glob::*; Self::Node:: x ::beefy::run Sha256::digest u8::MAX latency::',) * 2,
-            ('<T as Trait>::call_once Vec<u8>::from <_>::deserialize Option::<Address>::default',) * 2,
         ],
         # Owner decision 2027-01-02: a fragment that cannot be told apart from part of an address is redacted; a path
         # is kept only when an ASCII letter touches the candidate on both sides or Rust syntax proves it. These paths
@@ -457,6 +454,9 @@ def self_test():
         'intended over-redaction: a path the context does not prove': [
             ('(state_store::FEE_CAP, Node::) Node::fee_ranks tests::a_store super::F_OFF',
              f'(state_stor{R}_CAP, No{R}) No{R}_ranks tests{R}_store super{R}_OFF'),
+            # a '>' proves nothing (owner decision 2027-01-02, round 2 review): it may close a tag or end an arrow
+            ('<T as Trait>::call_once Vec<u8>::from <_>::deserialize Option::<Address>::default',
+             f'<T as Trait>{R}ll_once Vec<u8>{R}rom <_>{R}serialize Option::<Address>{R}ult'),
             ('secp256k1::ec_recover bls12_381::map_fp link_fe80::scope crate::a::*',
              f'secp256k{R}_recover bls12_{R}map_fp link_{R}scope crat{R}::*'),
         ],
@@ -521,8 +521,8 @@ def self_test():
             ('dial to2001::, ok', f'dial to{R}, ok'),
             ('{"v6":"hostfd00:::30303"}', '{"v6":"host' + R + ':30303"}'),
             ('via ::beefy and ::cafez', f'via {R}y and {R}z'),
-            # a '>' before '::' proves a path only with a letter on the right: an arrow before an address does not
-            ('peer=>::beef up ->::cafe, <x>::fd00', f'peer=>{R} up ->{R}, <x>{R}'),
+            # a '>' before '::' proves nothing: an arrow or a closing tag may stand before an address
+            ('peer=>::beef up ->::cafe, <x>::fd00 <td>::beefy', f'peer=>{R} up ->{R}, <x>{R} <td>{R}y'),
             ('link_fe80::abcscope', f'link_{R}scope'),
         ],
         'a trailing ":N" that could be a group, and a short label that could be a group, are hidden with the address': [
@@ -533,13 +533,13 @@ def self_test():
             ('fe80::1:2:3:4:5:6:9 and 2001:db8:0:0:1:2:3:4:65535', f'{R} and {R}:65535'),
         ],
         # each clause of the proof with a case it alone decides (mutation run, 2027-01-02): Rust syntax needs a letter
-        # on its left and an empty R, a '>' a letter on its right and a start after the text's first character, a chain
-        # '::' and a letter on its side; the left and right identifiers must hold g-z; a non-ASCII letter glues nothing
+        # on its left and an empty R, a chain '::' and a letter on its side; the left and right identifiers must hold
+        # g-z; a non-ASCII letter glues nothing
         'a reading kept only by the clause that proves it': [
             ('allow [fd00::*] and fd00::{a,b} <td>hostfd00::beef</td>', f'allow [{R}*] and {R}{{a,b}} <td>host{R}</td>'),
             ('allow x_fd00::* and y_fd00::{a}', f'allow x_{R}* and y_{R}{{a}}'),
+            ('<peerfd00::> x', f'<peer{R}> x'),  # '<', '{' or '*' after an empty R is Rust syntax; a '>' is not
             ('->::cafe_x', f'->{R}_x'),
-            ('::cafez <peer>', f'{R}z <peer>'),  # a '>' at the text's end is no '>' before the candidate
             ('peer ::cafez:30303 x ::cafe_z::y log::x_fd00:: up id:Node:: up', f'peer {R}z:30303 x {R}_z::y log::x_{R} up id:No{R} up'),
             ('x fd00::beefy::run Self::Key::de end \u00f1::cafez', f'x {R}y::run Self::Key{R} end \u00f1{R}z'),
             # a label reading that ends past the whole run's bare reading; a 4-digit ':N' could be a group

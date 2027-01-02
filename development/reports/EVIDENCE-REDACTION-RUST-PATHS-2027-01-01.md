@@ -229,9 +229,9 @@ hold a g-z letter unless empty. So nothing that 6a3e27aa redacted is kept now. O
 - an ASCII letter touches the candidate on both sides. Because the candidate run is maximal over hex, such a letter is
   g-z: `Key::devnet`, `Sha256::digest`, `u8::MAX`, `pocold::wallet`, `state_store::CACHE_ENTRY` (`H` is no hex digit);
 - a letter on its left, R empty, and `<`, `{` or `*` right after it: `Vec::<u8>`, `std::{io}`, `glob::*`;
-- the mirror: a letter on its right, L empty, and `>` right before it (a qualified or generic path: `<T as
-  Trait>::call_once`, `Vec<u8>::from`). This one is my addition. It restores 45 distinct corpus tokens such as
-  `i_struct>::BITS`, and without a letter on the right (`peer=>::beef up`) it keeps nothing;
+- (removed in review, §8.8) a mirror rule kept a letter on the right after `>` with L empty (`<T as Trait>::call_once`).
+  A `>` can close a tag or end an arrow before an address (`<td>::beefy`, `=>::beefy`), so it proves nothing, and
+  those paths are now redacted on purpose;
 - a letter on one side whose identifier text goes on to another `::` (a path chain): `<T as ::core::fmt::Debug>`,
   `Self::Node::`, `::beefy::run`.
 
@@ -259,7 +259,8 @@ cookie and URL redaction are unchanged.
 | `1:2:3:4:5:6:7:8:: x` | `[R]:: x` | same | `[R] x` | the label reading `2:3:4:5:6:7:8::` ends past the bare one |
 | `Vec::<u8>`, `std::{io}`, `use crate::glob::*` | `V[R]<u8>`, `st[R]{io}`, broken | kept | kept | Rust syntax after a letter |
 | `<T as ::core::fmt::Debug>`, `Self::Node::`, `::beefy::run` | broken | kept | kept | path chain |
-| `<T as Trait>::call_once` | `<T as Trait>[R]ll_once` | kept | kept | `>` before, a letter after |
+| `<T as Trait>::call_once`, `Vec<u8>::from`, `<_>::deserialize` | as now | kept | `<T as Trait>[R]ll_once`, `Vec<u8>[R]rom`, `<_>[R]serialize` | intended: a `>` proves nothing (§8.8) |
+| `<td>::beefy`, `peer=>::beef`, `<peerfd00::>` | `<td>[R]y`, `peer=>[R]`, `<peer[R]>` | kept, redacted, kept | `<td>[R]y`, `peer=>[R]`, `<peer[R]>` | an address after a tag or an arrow, or before `>` |
 | `Key::devnet`, `state_store::CACHE_ENTRY`, `latency::` | broken, broken, kept | kept | kept | letters on both sides; `::` unspecified |
 | `Node::fee_ranks`, `tests::a_store`, `super::F_OFF` | `No[R]_ranks`, ... | kept | `No[R]_ranks`, `tests[R]_store`, `super[R]_OFF` | intended over-redaction: `_` on the right, not a letter |
 | `secp256k1::ec_recover`, `bls12_381::map_fp`, `libc::c_int` | broken | kept | `secp256k[R]_recover`, `bls12_[R]map_fp`, `li[R]_int` | intended: `_` on one side |
@@ -292,7 +293,7 @@ as they are (INDEX.json lists them); the e2e tests name them after the test and 
 - Every candidate the new rule keeps, by proof (5,976 distinct tokens, all Rust paths; checked by listing the ones with
   digits or address-like prefixes, such as `Sha256`, `StateDiff`, `Ripemd160`, `rust_2021`, `eip7702`): letters on both
   sides 5,446 (`U256::from`, `Vec::new`, `Default::default`); a letter and `::<`, `::{` or `::*` 448 (`size_of::<`,
-  `std::sync::{Arc`); `>` and a letter 45 (`i_struct>::BITS`, `<_>::deserialize`); chain on the left 34
+  `std::sync::{Arc`); `>` and a letter 45 (`i_struct>::BITS`, `<_>::deserialize`: no longer kept, §8.8); chain on the left 34
   (`apply::tests::e4_...`, `crate::private::`); chain on the right 3 (`::core::result::Result::Err`).
 
 ### 8.3 Performance (same host, `nice -n 19`, each length in its own child process)
@@ -393,8 +394,7 @@ Equivalent, with the reason:
    self-test's short-text comparison, where its speed is not measured.
 3. Rust syntax with a non-empty R: after `<`, `{` or `*`, the right identifier is R alone, which is hex-only, so
    `safe(fr)` is false anyway.
-4. The `>` rule with a non-empty L: the left identifier is L alone (`>` is no identifier character), which is hex-only,
-   so `safe(fl)` is false.
+4. (The `>` rule with a non-empty L. The rule itself is gone, §8.8.)
 5. The chain-left `i >= 2` dropped: for `i < 2`, `text[i - 2:i]` is empty or one character, never `::`.
 6. `rust_path` given the address end, not the reading end: they differ only for a short `:N` hidden with its head.
    That head is never `L::R`, because `L::R:N` with N of at most 4 digits parses whole, so that reading is taken
@@ -443,3 +443,34 @@ not mutated this round, and neither was `main`'s code before the try.
 - e2e_evidence takes longer because of the growth check (100 timed `redact()` calls on texts of at most 32,000
   characters) and the 9,016-text scanner comparison.
 - The live `e2e_devnet.py` run was not executed in this round; its 47 checks and their order are unchanged.
+
+### 8.8 Review of the `>` rule (2027-01-02): removed
+
+The owner's rule: what cannot reliably be told apart from part of an address is redacted. The `>` mirror rule of §8.1
+fails that test. A `>` right before `::` can close a tag or end an arrow in front of an address: `<td>::beefy`,
+`peer=>::beefy`. With a letter on the right it kept those, as it kept `Trait>::call_once`. The rule is removed, and
+no other rule took its place. `rust_path` now keeps a reading only when a letter touches the candidate on both sides,
+or Rust syntax (`<`, `{`, `*`) follows an empty R after a letter, or a `::` chain runs through a letter's identifier.
+
+Self-test changes: the `>` paths moved from "kept" to "intended over-redaction", with the exact output
+(`<T as Trait>[R]ll_once Vec<u8>[R]rom <_>[R]serialize Option::<Address>[R]ult`). `<td>::beefy` joined the arrow
+case. `<peerfd00::>` is new: the focused mutant run below showed that adding `>` to the Rust-syntax characters
+survived without it. e2e_evidence: 32 of 32 checks pass. e2e_devnet: 26 of 26.
+
+Differential, recounted by redacted position over 71,741 distinct corpus lines. This is the same collection as §8.2,
+rebuilt from main's tree at this time. A token is the identifier text around the differing positions.
+
+| Against | The new head redacts, the other keeps | The other redacts, the new head keeps |
+|---|---|---|
+| `e05a0e93` (with the `>` rule) | 125 lines / 474 positions, 40 tokens: all `>::` paths (`i_struct>::BITS`, `<_>::deserialize`, `Default>::default`, `From<_>>::from`) | **0 / 0** |
+| `6a3e27aa` | 259 / 1,160, 139 tokens: the §8.2 over-redaction plus the `>` paths | **0 / 0** |
+| main `d4dd6e53` | 66 / 439, 12 tokens: the hex-only names of §7 | 17,163 / 106,137: Rust paths restored |
+
+The token counts here use a wider token window than §8.2, so the two sets of figures do not compare one to one.
+Against every reference the new head reveals no position that the reference redacted.
+
+Focused mutants of `rust_path` (temporary copies, the module's own self-test): 14 mutants and a control. After the
+`<peerfd00::>` case, 13 are caught and 1 is equivalent (Rust syntax with any R, equivalent 3 in §8.5). The caught
+ones include each proof clause dropped or stripped of its letter, either `safe` dropped, non-ASCII letters that
+glue, `>` added to the Rust-syntax characters, and the `>` rule restored, with or without its letter. The control
+passes.
