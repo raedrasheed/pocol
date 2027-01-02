@@ -246,7 +246,7 @@ internal sealed partial class Wallet {
   var review=Btn("Review transfer");review.Tag="send-review";body.Children.Add(review);var dialog=Dialog("Send PCOL",body);
   Action enable=()=>{max.IsEnabled=EngineRunning()&&FullAddress(to.Text);};
   // The same rule while typing and after a paste (both change the text): the correction, never a change to the text.
-  to.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;enable();};amount.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;ShowAmountProblem(error,TypingProblem(amount.Text));};
+  to.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;enable();};amount.TextChanged+=(s,e)=>{if(!filling)maxCurrent=0;ShowAmountProblem(rule,error,TypingProblem(amount.Text));};
   max.Click+=(s,e)=>{
    string recipient=to.Text.Trim();
    if(!EngineRunning()||!FullAddress(recipient)){note.Text=MaxUnavailable;return;}
@@ -257,7 +257,7 @@ internal sealed partial class Wallet {
   };
   review.Click+=(s,e)=>{
    // One rule in every culture (owner decision 5.1): the box's text is sent as it is, or refused with the reason.
-   string problem=AmountProblem(amount.Text);if(problem!=null){ShowAmountProblem(error,problem);return;}
+   string problem=AmountProblem(amount.Text);if(problem!=null){ShowAmountProblem(rule,error,problem);return;}
    bool before=pending;Command(Cmd("method","quote_send","to",to.Text.Trim(),"amount",Typed(amount.Text)));
    // Not sent (no engine, or a request still pending): the reason in the window too, which stays open.
    if(pending&&!before)dialog.Close();else note.Text=Get<TextBlock>("Message").Text;};
@@ -277,10 +277,14 @@ internal sealed partial class Wallet {
   filling=true;try{sendAmount.Text=field;sendAmount.CaretIndex=sendAmount.Text.Length;}finally{filling=false;}
   sendNote.Text=MaxFilled(Text(d,"maximumFee"));
  }
- // The correction for a problem under the amount (collapsed when there is none), in the UI language.
- static void ShowAmountProblem(TextBlock error,string problem){
+ // The correction for a problem under the amount (collapsed when there is none), in the UI language. The language can
+ // change while Send is open (the presence prompt's language button), so the input rule and the direction of both
+ // follow the current language each time too: the window never mixes two languages or directions.
+ static void ShowAmountProblem(TextBlock rule,TextBlock error,string problem){
+  bool arabic=PresenceText.Arabic;var dir=arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
+  rule.Text=InputRule(arabic);rule.FlowDirection=dir;error.FlowDirection=dir;
   if(problem==null){error.Text="";error.Visibility=Visibility.Collapsed;return;}
-  error.Text=AmountMessage(problem,PresenceText.Arabic);error.Visibility=Visibility.Visible;
+  error.Text=AmountMessage(problem,arabic);error.Visibility=Visibility.Visible;
  }
  // Owner decision 5.1: the review's explanation of ',' and '.', in the UI language (Arabic right to left).
  TextBlock FormatLabel(){var t=Label(FormatNote(PresenceText.Arabic),13);t.Tag="review-format";t.FlowDirection=PresenceText.Arabic?FlowDirection.RightToLeft:FlowDirection.LeftToRight;return t;}

@@ -221,7 +221,7 @@ public final class MainActivity extends Activity {
         amount.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence c,int a,int b,int d){}
             public void onTextChanged(CharSequence c,int a,int b,int d){}
-            public void afterTextChanged(android.text.Editable e){showAmountProblem(error,WalletText.typingProblem(e.toString()));}
+            public void afterTextChanged(android.text.Editable e){showAmountProblem(rule,error,WalletText.typingProblem(e.toString()));}
         });
         max.setOnClickListener(v->{
             String recipient=to.getText().toString().trim();
@@ -234,7 +234,7 @@ public final class MainActivity extends Activity {
         dialog.setOnShowListener(v->{styleDialog(dialog);enableMax.run();dialog.getButton(-1).setOnClickListener(b->{
             // One rule in every language (owner decision 5.1): the field's text is sent as it is, or refused with the reason.
             String typed=amount.getText().toString(),problem=WalletText.amountProblem(typed);
-            if(problem!=null){showAmountProblem(error,problem);return;}
+            if(problem!=null){showAmountProblem(rule,error,problem);return;}
             if(command(object("method","quote_send","to",to.getText().toString().trim(),"amount",WalletText.typedAmount(typed)),"general"))dialog.dismiss();});});
         sendDialog=dialog;sendTo=to;sendAmount=amount;sendNote=note;sendError=error;sendRefresh=enableMax;
         dialog.show();
@@ -256,10 +256,14 @@ public final class MainActivity extends Activity {
         filling=true;try{sendAmount.setText(field);sendAmount.setSelection(sendAmount.length());}finally{filling=false;}
         sendNote.setText(WalletText.maxFilled(Json.str(a.response,"maximumFee")));
     }
-    /** The correction for `problem` under the amount (hidden when there is none), in the UI language. */
-    private void showAmountProblem(TextView error,String problem){
+    /** The correction for `problem` under the amount (hidden when there is none), in the UI language. The language can
+     *  change while Send is open (the presence prompt has its own language button), so the input rule and the direction
+     *  of both views follow the current language each time too: the dialog never mixes two languages or directions. */
+    private void showAmountProblem(TextView rule,TextView error,String problem){
+        boolean arabic=PresenceText.arabic();int dir=arabic?View.LAYOUT_DIRECTION_RTL:View.LAYOUT_DIRECTION_LTR;
+        rule.setText(WalletText.inputRule(arabic));rule.setLayoutDirection(dir);error.setLayoutDirection(dir);
         if(problem==null){error.setText("");error.setVisibility(View.GONE);return;}
-        error.setText(WalletText.amountMessage(problem,PresenceText.arabic()));error.setVisibility(View.VISIBLE);
+        error.setText(WalletText.amountMessage(problem,arabic));error.setVisibility(View.VISIBLE);
     }
     private void receive(){
         LinearLayout c=dialogBody();c.addView(text("Receive PCOL",24,INK,true));c.addView(text("Use this address on the same PoCol network only.",14,MUTED,false));gap(c,12);TextView a=text(address,15,INK,true);a.setTypeface(Typeface.MONOSPACE);a.setPadding(dp(14),dp(16),dp(14),dp(16));a.setBackground(surface(BG,12));a.setTextIsSelectable(true);c.addView(a);gap(c,12);button(c,"Copy address",true,this::copy);button(c,"Share address",false,()->startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,address),"Share PoCol address")));AlertDialog d=new AlertDialog.Builder(this).setView(scrollBody(c)).setNegativeButton("Done",null).create();d.show();styleDialog(d);
