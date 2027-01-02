@@ -1,0 +1,922 @@
+{
+ "study": "Issue #141 / NPR-04 convergence study, round 2 (owner assignment 2027-01-02, section 3)",
+ "formal": true,
+ "registration": "Committed and pushed to claude/issue-141-convergence-study together with the tested harness BEFORE any formal run. Every formal record carries the harness commit, the SHA-256 of the runner, the summary tool, this plan, devnet.py, e2e_devnet.py (the test peer) and the node binary, and for each of those five files its path, whether git tracks it and whether it equals HEAD's blob. The runner refuses a formal plan when any of those files is not tracked by git (git ls-files --error-unmatch) or differs from HEAD's blob (SHA-256 of git show HEAD:path), and stops when a hash changes during the run.",
+ "node_binary": {
+  "source": "main d4dd6e53543a988732deafd141b5f24baf2d9a5f (unmodified)",
+  "build": "cargo +1.99.1 build --locked --release --bins (prototypes/pocold)",
+  "sha256": "0deda53e29bd95338ad799055e013d7a4208fc928849aba220b247e1ac6d26a8"
+ },
+ "bounds_s": {
+  "bootstrap": 180,
+  "sync": 60,
+  "side_depth": 240,
+  "side_agree": 30,
+  "deliver": 60,
+  "observe": 30,
+  "converge": 60,
+  "grown": 240,
+  "agree_to_H": 120,
+  "one_work": 60,
+  "extra_block": 90,
+  "post_observe": 30,
+  "cut": 10,
+  "disconnect": 15,
+  "reconnect_live": 90,
+  "after_cycle": 30,
+  "heal_isolated": 30
+ },
+ "observation": {
+  "step_s": 1.0,
+  "resolution_step_s": 0.1,
+  "min_coverage": 0.8,
+  "max_gap_s": 3.0
+ },
+ "outcomes": {
+  "protocol": [
+   "already-on-heavier",
+   "converged",
+   "pass",
+   "same-head",
+   "tie-held"
+  ],
+  "concern": [
+   "fail-disagreement",
+   "fail-work",
+   "head-changed",
+   "lighter-kept-confirmed",
+   "oscillation"
+  ],
+  "unresolved": [
+   "disconnect-not-observed",
+   "eligibility-unproven",
+   "head-moved",
+   "inconclusive",
+   "insufficient-coverage",
+   "no-block-produced",
+   "no-split",
+   "not-connected-before",
+   "not-delivered",
+   "overtake-not-heavier",
+   "overtake-target-moved",
+   "process-restarted",
+   "reconnect-not-observed",
+   "tool-error",
+   "unresolved-not-grown"
+  ]
+ },
+ "delivery_orders": [
+  "heavier-first",
+  "lighter-first",
+  "heavier-tip-first",
+  "lighter-tip-first",
+  "interleaved-shuffled",
+  "lighter-first-heavier-delayed"
+ ],
+ "net_args": [
+  "--t-blk",
+  "2",
+  "--tau",
+  "20",
+  "--c",
+  "8",
+  "--d-att",
+  "41",
+  "--fb-wait",
+  "3",
+  "--work-bits",
+  "15"
+ ],
+ "outcome_rules": {
+  "classes": "every verdict a check, a trial or a per-node resolution entry can carry is in exactly one class of `outcomes` (the runner's one table; the summary classifies through it and reports any other verdict as a problem with a non-zero exit status)",
+  "protocol": "consistent with the specified behaviour: already-on-heavier, converged, pass, same-head, tie-held. converged: every node on the heavier tip within the convergence bound from its own first storage evidence, then a stable window whose first and last heads are that tip. tie-held: equal work, both tips stored everywhere, stable window. pass: reference and resume checks, #143's criterion met (growth, agreement on 1..H, one totalWork on the snapshot that met the wait, every head equal to W computed here). same-head: restart and live disconnection, no head moved. already-on-heavier: per-node resolution entry only, the node was on the heavier tip at its first valid read and is not known to have been on another head at t0 (its head is read just before t0; no switch seen, so no latency and no bound)",
+  "concern": "would be evidence of a protocol problem: fail-disagreement, fail-work, head-changed, lighter-kept-confirmed, oscillation. oscillation: a head change in a stability window after convergence or during a tie window, or a window that does not start and end on the heavier tip. lighter-kept-confirmed: an eligible heavier tip stored at a node, which stays on another head for the whole convergence bound with sufficient coverage. head-changed: a head moved across a restart or a live disconnection. fail-disagreement / fail-work: reference, resume (and, for fail-work, overtake) checks with valid reads where #143's criterion is not met, or a head's totalWork differs from W computed here",
+  "unresolved": "disconnect-not-observed, eligibility-unproven, head-moved, inconclusive, insufficient-coverage, no-block-produced, no-split, not-connected-before, not-delivered, overtake-not-heavier, overtake-target-moved, process-restarted, reconnect-not-observed, tool-error, unresolved-not-grown: reported, never counted as a protocol success or failure. no-block-produced: the overtake miner did not grow. overtake-not-heavier: the new tip is not on the chosen branch or not heavier. overtake-target-moved: the head the overtake miner persisted is neither the recorded tip nor a descendant of it on the chosen branch. not-delivered: a tip not stored within the delivery bound, with sufficient coverage over the whole bound. eligibility-unproven: stored but not shown heavier than the lighter tip. insufficient-coverage: too few valid reads (a window, a resolution, or an unmet wait whose every attempt failed or whose coverage was below min_coverage or gap above max_gap_s). tool-error: the harness raised, or nodes reported different work for one block. inconclusive: none of the above applies. no-split: the partition produced one tip. not-connected-before, disconnect-not-observed, reconnect-not-observed, process-restarted: a live disconnection's precondition or step was not seen. unresolved-not-grown: mining did not reach the height a reference or resume check needs. head-moved: a snapshot head was no longer the node's canonical block at its height when W was computed, so W was not judged on the snapshot's chain",
+  "coverage": "a window is judged only if, per node, at least min_coverage of the expected samples (one per step_s) are valid and no gap exceeds max_gap_s",
+  "eligibility": "the node returns the heavier tip from eth_getBlockByHash (chain-held, validated) with totalDifficulty above the lighter tip's total work",
+  "timing": "per node: first storage evidence and first observation on the heavier tip; when both are first seen in one sample no latency is measured, and the report gives latency_bound_s = the time since that node's previous valid read (or since t0 when there was none), which after an RPC gap can be much longer than the sampling step. A node on the heavier tip at its first valid read is already-on-heavier, with no latency and no bound, only when its head read just before t0 was the heavier tip; when that read showed another head, or failed, the node is judged as switching after t0, and its same-sample bound counts from t0",
+  "accounting": "every resolution entry carries the node's reads (attempts, valid, failed, error kinds, first and last valid read, largest gap); every wait record carries its attempts, failed and valid attempts, error kinds, coverage, largest gap and per-node reads; every process start, stop and exit is its own event <trial>@<k>; reorg-counter segments are labelled with the phase their process started in"
+ },
+ "method_notes": {
+  "heal": "every split heals with the processes running: the nodes start peered through cut relays (apart), then every relay is restored at t0; the time to delivery includes the nodes' own redial backoff",
+  "live_disconnection": "two per split trial (tie, diff): every relay cut while the processes run, 10 s, restored, then a 30 s window",
+  "restart": "a restart of every process, then a 30 s window",
+  "overtake": "the chosen node mines isolated (no peer) until it grows, stops, and restarts without mining peered through relays (t0)",
+  "overtake_target": "the target is the head the miner persisted, read after a restart with no mining and no peer; it must be the tip read while mining or a descendant of it on the chosen branch, and its work is recomputed from the committed targets",
+  "version": "fourth frozen version (the commit that adds this text; its verifier's four residuals R4a-R4d were fixed before it was pinned, so no formal trial ran on an earlier v4 commit). v1 (e3149651) was stopped after an independent review found that a closed relay kept its port listening and that the tool-error path itself raised. v2 has no commit of its own: d769e5b5's commit title calls it v3, and its plan text called it the second frozen version; no formal record carries any other commit. v3 (d769e5b5) was stopped after 7 formal trials when an independent review found defects S1-S9 (the reference check ignored its waits; the summary left 'fail' unclassed; the overtake target could move before SIGTERM; an ignored, uncommitted plan passed the commit check; not-delivered without coverage; segment phases; per-node accounting; process events; this text), and N1 (a wait that was not met or had errors raised TypeError). Each earlier batch is kept apart and never pooled; the formal set reruns in full on this version"
+ },
+ "reference_one_head": "the reference check records one_head (whether the one-totalWork snapshot is a single block); an equal-work tie at the top still meets #143's criterion and is shown, not judged",
+ "counting": "A split trial counts for the tie case only if the frozen sides carried equal totalWork (classify_split); otherwise under the split it produced. No trial is replaced by another when it does not produce the wanted split. Trials and check events are counted apart (every restart, live disconnection, resolution, tie window, overtake, order, delivery and resume check is its own event).",
+ "order_expectations": "order trials record two expectations separately: the round-1 pre-registered one (the first imported child is kept) and the flag-aware rule (the first imported child is kept only when the fork children share signed flag and attempt; otherwise the choice is recorded, not predicted). Sending order is not import order; timely and importSeq are not exposed over RPC, so explanations based on them are inferences.",
+ "stop_rules": [
+  "a tool defect that needs a harness or rule change: stop, keep the batch as it is, commit a new version and rerun the whole formal set on it; results of different versions are never pooled",
+  "a changed hash during the run stops it (the runner exits 2)",
+  "environment failures (ports busy, node binary missing) stop before the first trial"
+ ],
+ "batches": {
+  "main43": [
+   {
+    "id": "ref-d0-s1",
+    "kind": "ref",
+    "depth": 0,
+    "seed": 1
+   },
+   {
+    "id": "ref-d0-s2",
+    "kind": "ref",
+    "depth": 0,
+    "seed": 2
+   },
+   {
+    "id": "tie-d1-s1",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 1
+   },
+   {
+    "id": "tie-d1-s2",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 2
+   },
+   {
+    "id": "tie-d1-s3",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 3
+   },
+   {
+    "id": "tie-d2-s1",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 1
+   },
+   {
+    "id": "tie-d2-s2",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 2
+   },
+   {
+    "id": "tie-d2-s3",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 3
+   },
+   {
+    "id": "tie-d5-s1",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 1
+   },
+   {
+    "id": "tie-d5-s2",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 2
+   },
+   {
+    "id": "tie-d5-s3",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 3
+   },
+   {
+    "id": "diff-d1-s1",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 1
+   },
+   {
+    "id": "diff-d1-s2",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 2
+   },
+   {
+    "id": "diff-d2-s1",
+    "kind": "diff",
+    "depth": 2,
+    "seed": 1
+   },
+   {
+    "id": "diff-d2-s2",
+    "kind": "diff",
+    "depth": 2,
+    "seed": 2
+   },
+   {
+    "id": "order-d1-s1",
+    "kind": "order",
+    "depth": 1,
+    "seed": 1
+   },
+   {
+    "id": "order-d1-s2",
+    "kind": "order",
+    "depth": 1,
+    "seed": 2
+   },
+   {
+    "id": "order-d2-s1",
+    "kind": "order",
+    "depth": 2,
+    "seed": 1
+   },
+   {
+    "id": "order-d2-s2",
+    "kind": "order",
+    "depth": 2,
+    "seed": 2
+   },
+   {
+    "id": "skew-d2-s1",
+    "kind": "skew",
+    "depth": 2,
+    "seed": 1
+   },
+   {
+    "id": "skew-d2-s2",
+    "kind": "skew",
+    "depth": 2,
+    "seed": 2
+   },
+   {
+    "id": "resume-d2-s1",
+    "kind": "resume",
+    "depth": 2,
+    "seed": 1
+   },
+   {
+    "id": "resume-d2-s2",
+    "kind": "resume",
+    "depth": 2,
+    "seed": 2
+   },
+   {
+    "id": "skew-d1-s3",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 3
+   },
+   {
+    "id": "skew-d1-s4",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 4
+   },
+   {
+    "id": "skew-d1-s5",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 5
+   },
+   {
+    "id": "skew-d1-s6",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 6
+   },
+   {
+    "id": "order-d1-s3",
+    "kind": "order",
+    "depth": 1,
+    "seed": 3
+   },
+   {
+    "id": "order-d1-s4",
+    "kind": "order",
+    "depth": 1,
+    "seed": 4
+   },
+   {
+    "id": "order-d1-s5",
+    "kind": "order",
+    "depth": 1,
+    "seed": 5
+   },
+   {
+    "id": "order-d1-s6",
+    "kind": "order",
+    "depth": 1,
+    "seed": 6
+   },
+   {
+    "id": "tie-d2-s4",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 4
+   },
+   {
+    "id": "tie-d2-s5",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 5
+   },
+   {
+    "id": "tie-d2-s6",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 6
+   },
+   {
+    "id": "tie-d2-s7",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 7
+   },
+   {
+    "id": "tie-d2-s8",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 8
+   },
+   {
+    "id": "tie-d2-s9",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 9
+   },
+   {
+    "id": "tie-d5-s4",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 4
+   },
+   {
+    "id": "tie-d5-s5",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 5
+   },
+   {
+    "id": "tie-d5-s6",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 6
+   },
+   {
+    "id": "tie-d5-s7",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 7
+   },
+   {
+    "id": "tie-d5-s8",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 8
+   },
+   {
+    "id": "tie-d5-s9",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 9
+   }
+  ],
+  "extension": [
+   {
+    "id": "deliver-d2-s1",
+    "kind": "deliver",
+    "depth": 2,
+    "seed": 1,
+    "options": {
+     "orders": [
+      "heavier-first",
+      "lighter-first",
+      "heavier-tip-first",
+      "lighter-tip-first",
+      "interleaved-shuffled",
+      "lighter-first-heavier-delayed"
+     ]
+    }
+   },
+   {
+    "id": "deliver-d2-s2",
+    "kind": "deliver",
+    "depth": 2,
+    "seed": 2,
+    "options": {
+     "orders": [
+      "heavier-first",
+      "lighter-first",
+      "heavier-tip-first",
+      "lighter-tip-first",
+      "interleaved-shuffled",
+      "lighter-first-heavier-delayed"
+     ]
+    }
+   },
+   {
+    "id": "deliver-d2-s3",
+    "kind": "deliver",
+    "depth": 2,
+    "seed": 3,
+    "options": {
+     "orders": [
+      "heavier-first",
+      "lighter-first",
+      "heavier-tip-first",
+      "lighter-tip-first",
+      "interleaved-shuffled",
+      "lighter-first-heavier-delayed"
+     ]
+    }
+   },
+   {
+    "id": "deliver-d2-s4",
+    "kind": "deliver",
+    "depth": 2,
+    "seed": 4,
+    "options": {
+     "orders": [
+      "heavier-first",
+      "lighter-first",
+      "heavier-tip-first",
+      "lighter-tip-first",
+      "interleaved-shuffled",
+      "lighter-first-heavier-delayed"
+     ]
+    }
+   },
+   {
+    "id": "deliver-d2-s5",
+    "kind": "deliver",
+    "depth": 2,
+    "seed": 5,
+    "options": {
+     "orders": [
+      "heavier-first",
+      "lighter-first",
+      "heavier-tip-first",
+      "lighter-tip-first",
+      "interleaved-shuffled",
+      "lighter-first-heavier-delayed"
+     ]
+    }
+   },
+   {
+    "id": "deliver-d2-s6",
+    "kind": "deliver",
+    "depth": 2,
+    "seed": 6,
+    "options": {
+     "orders": [
+      "heavier-first",
+      "lighter-first",
+      "heavier-tip-first",
+      "lighter-tip-first",
+      "interleaved-shuffled",
+      "lighter-first-heavier-delayed"
+     ]
+    }
+   },
+   {
+    "id": "tie-d2-s1-swap",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 1,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "tie-d2-s2-swap",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 2,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "tie-d2-s3-swap",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 3,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "tie-d2-s4-swap",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 4,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "diff-d1-s1-swap",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 1,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "diff-d1-s2-swap",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 2,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "diff-d1-s3-swap",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 3,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "diff-d1-s4-swap",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 4,
+    "options": {
+     "swap": true
+    }
+   },
+   {
+    "id": "diff-d1-s5-delay",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 5,
+    "options": {
+     "delay_s": 1.0
+    }
+   },
+   {
+    "id": "diff-d1-s6-delay",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 6,
+    "options": {
+     "delay_s": 1.0
+    }
+   },
+   {
+    "id": "diff-d1-s7-delay",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 7,
+    "options": {
+     "delay_s": 1.0
+    }
+   },
+   {
+    "id": "diff-d1-s8-delay",
+    "kind": "diff",
+    "depth": 1,
+    "seed": 8,
+    "options": {
+     "delay_s": 1.0
+    }
+   },
+   {
+    "id": "skew-d1-s3-reverse",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 3,
+    "options": {
+     "reverse": true,
+     "skew_s": 0.5
+    }
+   },
+   {
+    "id": "skew-d1-s4-reverse",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 4,
+    "options": {
+     "reverse": true,
+     "skew_s": 0.5
+    }
+   },
+   {
+    "id": "skew-d1-s5-reverse",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 5,
+    "options": {
+     "reverse": true,
+     "skew_s": 0.5
+    }
+   },
+   {
+    "id": "skew-d1-s6-reverse",
+    "kind": "skew",
+    "depth": 1,
+    "seed": 6,
+    "options": {
+     "reverse": true,
+     "skew_s": 0.5
+    }
+   },
+   {
+    "id": "order-d1-s2-rep1",
+    "kind": "order",
+    "depth": 1,
+    "seed": 2
+   },
+   {
+    "id": "order-d1-s2-rep2",
+    "kind": "order",
+    "depth": 1,
+    "seed": 2
+   },
+   {
+    "id": "order-d1-s2-swapfirst1",
+    "kind": "order",
+    "depth": 1,
+    "seed": 2,
+    "options": {
+     "swap_first": true
+    }
+   },
+   {
+    "id": "order-d1-s2-swapfirst2",
+    "kind": "order",
+    "depth": 1,
+    "seed": 2,
+    "options": {
+     "swap_first": true
+    }
+   },
+   {
+    "id": "tie-d1-s10-deep",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 10,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d1-s11-deep",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 11,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d1-s12-deep",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 12,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d1-s13-deep",
+    "kind": "tie",
+    "depth": 1,
+    "seed": 13,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s10-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 10,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s11-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 11,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s12-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 12,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s13-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 13,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s14-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 14,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s15-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 15,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s16-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 16,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s17-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 17,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s18-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 18,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s19-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 19,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s20-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 20,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d2-s21-deep",
+    "kind": "tie",
+    "depth": 2,
+    "seed": 21,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s10-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 10,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s11-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 11,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s12-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 12,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s13-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 13,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s14-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 14,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s15-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 15,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s16-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 16,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s17-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 17,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s18-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 18,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s19-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 19,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s20-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 20,
+    "options": {
+     "lite": true
+    }
+   },
+   {
+    "id": "tie-d5-s21-deep",
+    "kind": "tie",
+    "depth": 5,
+    "seed": 21,
+    "options": {
+     "lite": true
+    }
+   }
+  ]
+ },
+ "extension_budget": {
+  "X1 controlled delivery order (heavier-first, lighter-first, tip-first both ways, shuffled, lighter first then the heavier delayed)": "deliver d2 seeds 1-6, 6 orders each on a fresh copy of the observer's base store",
+  "X2 role swap": "tie d2 seeds 1-4 and diff d1 seeds 1-4 with swapped roles",
+  "X3 delivery delay": "diff d1 seeds 5-8, every relayed link between the sides holds the data coming from the heavier side 1.0 s (that direction only, each chunk by its own time)",
+  "X4 clock skew the other way": "skew d1 seeds 3-6 with signs reversed (lone -0.5 s, pair +0.5 s, 0)",
+  "X5 order-d1-s2": "order d1 seed 2 twice as in round 1 and twice with the first side swapped",
+  "X6 equal-work ties at depth 1, 2, 5": "tie d1 seeds 10-13, d2 seeds 10-21, d5 seeds 10-21, lite (a trial that produced no tie runs only the heal and the resume check; a tie runs every step); a depth not reached is reported with the attempts, the depths and the work differences, as a coverage gap",
+  "not available": "tip-before-ancestors and out-of-order delivery are run through the observer and the test peer of e2e_devnet.py (X1); the devnet has no tool to reorder blocks inside a node-to-node session"
+ },
+ "round1_for_comparison": {
+  "ties": 14,
+  "near_equal": 27,
+  "overtakes": 8,
+  "note": "counts to compare, not to reproduce"
+ },
+ "recommendation_in_force": "keep the protocol unchanged; this study decides nothing for the owner"
+}

@@ -1,0 +1,139 @@
+{
+ "registered_before_runs": true,
+ "binary": "pocold built from 21ad7cec (node sources identical to main d4dd6e53), sha256 efd8dc17... (full value in every results.jsonl record)",
+ "harness": "prototypes/pocold/scripts/convergence_study.py (branch claude/issue-141-convergence-study)",
+ "matrix": [
+  {
+   "kind": "ref",
+   "depths": [
+    0
+   ],
+   "seeds": [
+    1,
+    2
+   ],
+   "proves": "connected 3-node baseline: identical hash/stateRoot/receiptsRoot at every shared height, independent W"
+  },
+  {
+   "kind": "tie",
+   "depths": [
+    1,
+    2,
+    5
+   ],
+   "seeds": [
+    1,
+    2,
+    3
+   ],
+   "proves": "equal-work split; each node stores both tips; choice per node; no head change for 30 s; restart and 2 disconnect/reconnect cycles stable; +1 block on one side -> all adopt it; restart; #143 resume check"
+  },
+  {
+   "kind": "diff",
+   "depths": [
+    1,
+    2
+   ],
+   "seeds": [
+    1,
+    2
+   ],
+   "proves": "one side one block deeper (minimum available work difference from a shared fork): all nodes on the heavier tip once they store it; restart; #143 resume"
+  },
+  {
+   "kind": "order",
+   "depths": [
+    1,
+    2
+   ],
+   "seeds": [
+    1,
+    2
+   ],
+   "proves": "observer d receives side A first then B (seed parity swaps the order): tie -> keeps the first imported child; diff -> heavier regardless of order"
+  },
+  {
+   "kind": "skew",
+   "depths": [
+    2
+   ],
+   "seeds": [
+    1,
+    2
+   ],
+   "proves": "as tie, with libfaketime offsets +0.5 s / -0.5 s / 0 on the three nodes (within the devnet's delta = 1 s); host clock untouched"
+  },
+  {
+   "kind": "resume",
+   "depths": [
+    2
+   ],
+   "seeds": [
+    1,
+    2
+   ],
+   "proves": "from the reconnected split, one side's miners resume first (then all): #143 fixed-height check both times"
+  }
+ ],
+ "bounds_s": {
+  "bootstrap": 180,
+  "sync": 60,
+  "side_depth": 240,
+  "side_agree": 30,
+  "stored_all": 60,
+  "observe": 30,
+  "converge": 60,
+  "grown": 240,
+  "agree_to_H": 120,
+  "one_work": 60,
+  "extra_block": 90
+ },
+ "stability": "zero head changes on every node over the 30 s observation window (1 s samples); identical heads before/after restart and after each disconnect/reconnect cycle",
+ "counting_rule": "a trial counts for the tie case only if the frozen sides carried equal totalWork and every node stored both tips; a trial that produced a different split is reported under that split's case, never as evidence for the one it aimed at",
+ "failure_rule": "a node on a lighter tip after storing the heavier one, past the 60 s bound, is a genuine convergence failure: kept with its work directory and reported, not retried away",
+ "extension_registered_after_main_matrix": {
+  "reason": "the depth-2 skew/order trials and the depth-2/5 tie trials mostly produced near-equal (diff) splits; ties are probabilistic",
+  "added": [
+   {
+    "kind": "skew",
+    "depths": [
+     1
+    ],
+    "seeds": [
+     3,
+     4,
+     5,
+     6
+    ]
+   },
+   {
+    "kind": "order",
+    "depths": [
+     1
+    ],
+    "seeds": [
+     3,
+     4,
+     5,
+     6
+    ]
+   },
+   {
+    "kind": "tie",
+    "depths": [
+     2,
+     5
+    ],
+    "seeds": [
+     4,
+     5,
+     6,
+     7,
+     8,
+     9
+    ]
+   }
+  ],
+  "same_bounds_and_rules": true
+ }
+}
