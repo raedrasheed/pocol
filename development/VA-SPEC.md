@@ -2339,12 +2339,16 @@ transaction execution, stored balances, the engine's machine fields or any conse
    language (English or Arabic, the languages the apps have; `WalletText.amountProblem`/`amountMessage`,
    `Wallet.AmountProblem`/`AmountMessage`), never converted: any comma (`1,500` could mean 1500 or 1.5; a grouped
    `1,000.5` is refused too), digits other than 0-9 (Arabic-Indic, Persian, full-width), more than 18 decimals, zero,
-   more than the largest U256 in wei, and any other form (`1٫5`, `1 000`, `1'000`, signs, exponents, a bare point,
+   more than the largest U256 in wei, more than 80 characters (the engine's `wallet::amount` limit; only zeros at the
+   start make an amount that long), and any other form (`1٫5`, `1 000`, `1'000`, signs, exponents, a bare point,
    U+00A0 and other whitespace). The same rule applies while typing and to a paste (the correction under the field, the
    text unchanged; a number still waiting for its decimals, such as `12.`, or a zero being typed shows none until
    Review), and at Review, which sends nothing then. The dialog states the rule under the field in the UI language, the
    field reads left to right in every layout direction, and the Android field shows the numeric keyboard without its
-   key filter, so a pasted value reaches this check unchanged.
+   key filter, so a pasted value reaches this check unchanged. On Windows, whose single-line box would keep only the
+   first line of a paste, a paste with a line break is checked whole (`Wallet.Pasted`): refused with the correction and
+   the box unchanged when a line break stays inside the amount. The rule text and the direction of the rule and the
+   correction follow the current UI language each time the correction is updated.
    This replaces the UX-01 rule of 2026-12-08 (the strict comma-grouped form was also accepted and normalised) and the
    2027-01 review's comma-decimal locale rule (`WalletText.commaDecimal`/`maxField`, `Wallet.CommaDecimal`/`MaxField`,
    removed): a device's language no longer decides whether a comma means thousands or decimals.

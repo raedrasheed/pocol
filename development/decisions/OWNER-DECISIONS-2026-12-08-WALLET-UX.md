@@ -203,6 +203,50 @@ Examples (both apps, every language; the engine's canonical `amount` and its `am
 | pasted `1,500` or `1,000.5` | as pasted | nothing (comma correction) | — | — |
 | typed `١٢٣` / `1٫5` / `1 000` | as typed | nothing (digits / format) | — | — |
 | `0.0000000000000000001` / `0` | as typed | nothing (18 decimals / zero) | — | — |
+| `0` x 80 + `1` (81 characters) | as typed | nothing (length correction) | — | — |
+| `0` x 79 + `1` (80 characters) | as typed | same | `1 PCOL` (the engine's canonical amount) | 1000000000000000000 |
+
+#### Review round on 5.1 (2027-01-02, from `817c54e4`)
+
+A review of PR #144 confirmed three findings (F1, F2 with its duplicate EX-1, F3) and refuted one (W1). For each
+confirmed finding a test was committed first (`ddc197ba`), then the fix in its own commit.
+
+| finding | what was wrong | test (fails before the fix) | fix |
+|---|---|---|---|
+| F1, Windows paste | WPF keeps only the first line of a paste into a single-line box, so `1000\r\n5` left `1000` in the box with no correction and Review sent 1000; Android refuses it (`format`) | `WalletUxTests.NumberFormat` pastes `1000\r\n5` and `\r\n1000\n` through the clipboard (or raises the paste event on the box where the runner has no clipboard) and expects the `format` correction with the box unchanged, then `1000`; `Amounts()` checks `Wallet.Pasted` with 14 paste and 2 drop vectors | `a41448ba`: a `DataObject` pasting handler on the amount box; a paste with a line break is checked whole (the box's text with the paste in place of the selection): refused with the correction and the box unchanged when a line break stays inside, otherwise the text without what surrounds the amount; a drop with a line break is refused; a paste without one is unchanged (WPF pastes it as it is, the rule checks it) |
+| F2 / EX-1, length | the engine's `wallet::amount` refuses text longer than 80 characters; both apps accepted `0` x 80 + `1` (1 PCOL) and the engine then answered, in English, "Enter a positive amount with up to 18 decimal places" | the shared tables (`test_android_jni.py` 'amounts', `WalletUxTests.Amounts`) add 80-character texts (accepted: `0` x 79 + `1`, `0` + the largest U256 amount) and 81-character ones (refused: `length`); the emulator and WPF tests type 81 characters and expect the correction and nothing sent; the engine's `decimal_amounts_never_use_floats` adds the same 5 texts and passes, as the reference | `8478df0d`: `MAX_AMOUNT_CHARS` / `MaxAmountChars` = 80 and a new `length` problem with its own English and Arabic message, checked after the value checks (`9` x 10000 stays `large`, `0` x 81 stays `zero`) |
+| F3, language change | the Send dialog set the rule text and the direction of the rule and the correction once, when it opened; after a language change (the presence prompt, which can open by itself, has a language button) an Arabic correction appeared left to right under the English rule | `EmulatorTests.numberFormat` and `WalletUxTests.NumberFormat` check the text and direction of `send-rule` and `send-error` after the change (after a MAX fill, and with a comma typed after the change, en to ar and ar to en); source pins in `test_android_jni.py` | `4cd59979`: `showAmountProblem` / `ShowAmountProblem` set the rule text and both directions from the current language each time they run (every edit of the amount and Review) |
+| W1, Windows CI bound | refuted: no failure was hidden; the optional hardening was done | — | `bba8f513`: `timeout-minutes: 3` on each of the two evidence-only screenshot steps (one compile and six screens, each bounded at about 10 s), and a comment on why the job bound is 15 |
+
+Measured before and after (the old code from `817c54e4`, the new from this branch):
+
+| text | characters | old Android / Windows | new (both) | engine |
+|---|---:|---|---|---|
+| `0` x 79 + `1` | 80 | accepted, wei 10^18 | accepted, wei 10^18 | accepted |
+| `0` x 80 + `1` | 81 | accepted, wei 10^18 | `length` | refused |
+| `0` + largest U256 amount | 80 | accepted, U256 max | accepted, U256 max | accepted |
+| `00` + largest U256 amount | 81 | accepted, U256 max | `length` | refused |
+
+On `ddc197ba`: `test_android_jni.py` ran 10 tests with 2 failures and 1 error (its harness does not compile without
+`MAX_AMOUNT_CHARS`); the WPF tests do not compile (no `Wallet.Pasted`, no `MaxAmountChars`); the emulator tests compile
+and fail at run time. After the fixes: `test_android_jni.py` 22 tests OK, `test_android_presence.py` 15 OK,
+`test_windows_presence_text.py` 3 OK, `WalletUxTests.Amounts` PASS under Mono from the real sources, the Windows app,
+WPF tests and screenshot program compile as C# 5 against .NET Framework 4.8, the app and emulator tests compile against
+android.jar, and the engine's `cargo test --release --lib` passes (344 tests). The WPF paste and the emulator and WPF language
+checks run only on CI (windows-2022, API 26 and 35).
+
+Residuals, stated plainly:
+- F1 was not run on WPF here. The truncation is WPF's documented paste filter; the fix cancels every paste with a line
+  break before that filter runs, so it does not depend on the filter's exact character set. Where the CI runner has no
+  clipboard, the test raises the paste event on the box instead and says so in its output; it then checks that the
+  paste was cancelled, not what WPF itself would have inserted.
+- A dropped text with a line break is refused even when it is one amount with a line break after it (`1000\n`),
+  because a drop has no known position in the box. This is intended over-refusal; dropping text into the amount box is
+  rare, and the correction says how to enter the amount.
+- A paste without a line break is not cancelled on Windows: the box holds exactly what was pasted, with the
+  correction, as on Android (`1,234,566.5` stays, refused with the comma correction).
+- No engine or transaction change: the engine keeps its own 80-character check and message; the apps now refuse the
+  same texts first. The only engine change is 5 test vectors.
 
 ### 5.2 The revalidation test hook is not in the library
 
