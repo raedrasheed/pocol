@@ -581,7 +581,7 @@ public final class EmulatorTests extends Instrumentation {
      *  activity sends (what 3, with its kind) and accepts it with a request id and the engine run, as NodeService does;
      *  the answers then come with a status, by id (C2). The activity's own Messenger path, Replies and SendMax all run. */
     private static final class FakeService {
-        final List<String[]> commands = new ArrayList<>(); volatile String run = "ux"; private long nextId = 100;
+        final List<String[]> commands = new ArrayList<>(); volatile String run = "ux"; long nextId = 100;
         final android.os.Messenger messenger = new android.os.Messenger(new android.os.Handler(android.os.Looper.getMainLooper(), msg -> {
             if (msg.what != 3) return true;
             String cmd = msg.getData().getString("command"), kind = msg.getData().getString("kind", "general"); long id;
@@ -754,7 +754,9 @@ public final class EmulatorTests extends Instrumentation {
         atFontScales(intent, (f, scale) -> {
             deliver(f, uxStatus("miner", "ux2", ME, 0, none(), none())); navChecks(f, "miner-font" + scale.replace(".", ""));
             // The MAX field and Review in Arabic and German at this font scale.
-            FakeService fs = new FakeService(); fs.run = "ux2"; onMain(() -> { setField(f, "service", fs.messenger); f.showTab("Wallet"); return null; });
+            // A new service object in the same engine run: its request ids continue past every earlier one (Replies is
+            // process-wide), as the engine's do.
+            FakeService fs = new FakeService(); fs.run = "ux2"; fs.nextId = scale.equals("1.3") ? 5000 : 6000; onMain(() -> { setField(f, "service", fs.messenger); f.showTab("Wallet"); return null; });
             deliver(f, uxStatus("wallet", "ux2", ME, 0, none(), none()));
             numberFormat(f, fs, "ux2", ME, new String[]{"ar", "de"}, "-font" + scale.replace(".", ""), false);
         });

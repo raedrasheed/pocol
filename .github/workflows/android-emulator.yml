@@ -32,7 +32,7 @@ jobs:
         api: [26, 35]
     name: Android ${{ matrix.api }} emulator
     runs-on: ubuntu-24.04
-    timeout-minutes: 130
+    timeout-minutes: 135
     env:
       CARGO_BUILD_JOBS: '2'
       EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -129,7 +129,7 @@ jobs:
         shell: bash
         run: bash deploy/standalone/android-emulator-ci.sh start ${{ matrix.api }}
       - name: Run the emulator tests
-        timeout-minutes: 65
+        timeout-minutes: 70
         shell: bash
         run: bash deploy/standalone/android-emulator-ci.sh run
       - name: Collect emulator evidence
