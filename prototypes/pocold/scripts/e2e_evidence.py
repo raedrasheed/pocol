@@ -341,6 +341,24 @@ def self_test():
                         'x' * 40_000, '0x' + 'ab' * 20_000):
         redact(adversarial, set())
     linear = time.monotonic() - t < 5.0
+    # Owner decision 2027-01-02: one word made of a key word repeated kept the secret-pair pattern quadratic (each
+    # occurrence rescanned the rest of the word: 80,000 characters of 'secret' took about 19 s), and a run of letters
+    # and '.', '-' or '+' kept the URL-credential pattern quadratic (each letter after a '.' rescanned the run). Judged
+    # by growth, so a CI machine's speed does not matter: the best of 5 timings at 8 times the length (taken in turn
+    # with those at 1 time, so both see the same load) must stay under 24 times the best at 1 time (linear: about 8;
+    # quadratic: 64) and under 2 s; an attempt over 2 s fails at once.
+    def growth_ok(unit, n=4000, cap=2.0):
+        texts, best = ((unit * n)[:n], (unit * 8 * n)[:8 * n]), [float('inf')] * 2
+        for _ in range(5):
+            for k, s in enumerate(texts):
+                a = time.perf_counter()
+                redact(s, set())
+                best[k] = min(best[k], time.perf_counter() - a)
+                if best[k] > cap:
+                    return False
+        return best[1] < 24 * max(best[0], 1e-4)
+    growth = {u: growth_ok(u) for u in ('secret', 'privatekey', 'apikey', 'passwd', 'password', 'private_key',
+                                        'SecretPasswdApiKeyPrivateKeyToken', 'a.', 'x-', 'k+')}
     with open(os.path.join(small, 'out', 'run-s', 'n.log'), 'rb') as f:
         small_out = f.read()
     # Rust `::` paths are no address (the 2026-12-18 evidence had 353 false markers such as `txsign::Key[REDACTED-IP]vnet`):
@@ -497,12 +515,14 @@ def self_test():
         'a copied log keeps its Rust paths and redacts the address beside them':
             b'rust pocold::wallet::register: core::result::Result Key::devnet latency:: Sha256::digest to [[REDACTED-IP]]:30303\n' in blob,
         'linear on long colon, hex and word runs': linear,
+        'linear on a key word repeated in one word, and on letters joined by ".", "-" or "+"': all(growth.values()),
         'the packaged artifact (zipped, deflated and stored) holds no ambiguous address fragment and keeps the proven paths': zipped,
         **line_checks,
     }
     shutil.rmtree(root, ignore_errors=True)
     print(json.dumps({'result': 'PASS' if all(checks.values()) else 'FAIL', 'checks': checks, 'included': len(index['included']),
-                      **({'lines not as expected': line_misses} if line_misses else {})}))
+                      **({'lines not as expected': line_misses} if line_misses else {}),
+                      **({'superlinear inputs': [u for u, v in growth.items() if not v]} if not all(growth.values()) else {})}))
     return 0 if all(checks.values()) else 1
 
 
