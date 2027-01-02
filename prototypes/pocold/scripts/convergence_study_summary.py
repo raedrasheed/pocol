@@ -28,9 +28,10 @@ def shareable(recs):
 def checks_of(r): return r.get("checks") or []
 
 def main_check(r):
-    """The check that answers the trial's question: the reconnection (tie window or resolution), else the order or
-    the reference check."""
-    for typ in ("tie-window", "resolution", "order", "reference"):
+    """The check that answers the trial's question: for an order trial the order check; else the heal (tie window or
+    resolution), the reference check or a tool error."""
+    order = ("order", "tie-window", "resolution") if r.get("kind") == "order" else ("tie-window", "resolution", "order", "reference", "tool-error")
+    for typ in order:
         c = next((c for c in checks_of(r) if c["type"] == typ), None)
         if c: return c
     return {}
@@ -39,31 +40,34 @@ def verdicts(r, typ): return [c.get("verdict") for c in checks_of(r) if c["type"
 
 def trial_row(r):
     sp = r.get("split") or {}; m = main_check(r)
+    case = sp.get("case") if sp.get("case") in ("tie", "diff") else ("none" if r.get("kind") != "ref" else "ref")
     return {
         "id": r["id"], "batch": r.get("batch", ""), "kind": r["kind"], "seed": r["seed"], "depth_target": r["depth_target"],
         "options": json.dumps(r.get("options") or {}, sort_keys=True), "depths": json.dumps(r.get("depths") or {}, sort_keys=True),
-        "case": sp.get("case", ""), "work_delta": sp.get("delta", ""), "heavier": sp.get("heavier", ""),
+        "case": case, "work_delta": sp.get("delta", ""), "heavier": sp.get("heavier", ""), "trial_verdict": r.get("verdict", ""),
         "fork_children": json.dumps({k: (v.get("signed"), v.get("attempt")) for k, v in (r.get("fork_children") or {}).items()}, sort_keys=True),
-        "main_check": m.get("type", ""), "main_verdict": m.get("verdict", ""),
+        "main_check": m.get("type", ""), "main_verdict": m.get("verdict", "") or r.get("verdict", ""),
         "tie_choices": json.dumps(m.get("tie_choices") or {}, sort_keys=True),
         "overtake": ";".join(map(str, verdicts(r, "overtake"))), "restarts": ";".join(map(str, verdicts(r, "restart"))),
         "live_disconnects": ";".join(map(str, verdicts(r, "live-disconnect"))), "resumes": ";".join(map(str, verdicts(r, "resume"))),
         "deliveries": ";".join(f"{c.get('order')}={c.get('verdict')}" for c in checks_of(r) if c["type"] == "delivery"),
         "order_legacy_met": r.get("expectation_legacy", {}).get("met", ""), "order_rule_met": r.get("expectation_rule", {}).get("met", ""),
         "d_choice": r.get("d_choice", ""), "skew_s": json.dumps(r.get("skew_s") or {}, sort_keys=True),
-        "max_reorg_depth_segments": max([s.get("maxReorgDepth", 0) or 0 for s in r.get("counter_segments") or []] or [0]),
-        "reorgs_segments": sum(s.get("reorgs", 0) or 0 for s in r.get("counter_segments") or []),
+        "max_reorg_depth_after_bootstrap": max([s.get("maxReorgDepth", 0) or 0 for s in r.get("counter_segments") or [] if s.get("phase") != "bootstrap"] or [0]),
+        "reorgs_after_bootstrap": sum(s.get("reorgs", 0) or 0 for s in r.get("counter_segments") or [] if s.get("phase") != "bootstrap"),
         "rpc_failed": sum(a.get("failed", 0) for a in (r.get("rpc_accounting") or {}).values()),
         "hashes_unchanged_after": r.get("hashes_unchanged_after", ""), "error": r.get("error", ""), "elapsed_s": r.get("elapsed_s", ""),
     }
 
 def check_row(c):
     res = c.get("resolution") or {}
-    lat = {l: (v.get("latency_s"), v.get("same_sample")) for l, v in (res.get("nodes") or {}).items()}
+    lat = {l: {k: v.get(k) for k in ("stored_s", "latency_s", "same_sample", "latency_bound_s") if v.get(k) is not None} for l, v in (res.get("nodes") or {}).items()}
     w = c.get("window") or c.get("window_after") or {}
+    cov = [p.get("coverage") for p in (w.get("nodes") or {}).values() if p.get("coverage") is not None]
     return {"id": c["id"], "trial": c["trial"], "type": c["type"], "label": c.get("label", c.get("order", "")),
-            "verdict": c.get("verdict", ""), "latency_s_same_sample": json.dumps(lat, sort_keys=True) if lat else "",
-            "window": w.get("verdict", ""), "reconnect_s": c.get("reconnect_s", ""), "H": c.get("H", "")}
+            "verdict": c.get("verdict", ""), "resolution_nodes": json.dumps(lat, sort_keys=True) if lat else "",
+            "window": w.get("verdict", ""), "window_min_coverage": min(cov) if cov else "", "window_cut": (c.get("window_cut") or {}).get("verdict", ""),
+            "reconnect_s": c.get("reconnect_s", ""), "H": c.get("H", "")}
 
 def summarize(recs, plan, batch):
     planned = [t["id"] for t in plan["batches"][batch]]
@@ -77,16 +81,17 @@ def summarize(recs, plan, batch):
         by_type[c["type"]] = by_type.get(c["type"], 0) + 1
         by_verdict.setdefault(c["type"], {}); by_verdict[c["type"]][c["verdict"]] = by_verdict[c["type"]].get(c["verdict"], 0) + 1
     cases = {}
-    for r in rows: cases[r["case"] or r["kind"]] = cases.get(r["case"] or r["kind"], 0) + 1
-    concern = [c["id"] for c in checks if c["verdict"] in ("oscillation", "lighter-kept-confirmed", "head-changed", "fail")]
+    for r in rows: cases[r["case"]] = cases.get(r["case"], 0) + 1
+    concern = [c["id"] for c in checks if c["verdict"] in ("oscillation", "lighter-kept-confirmed", "head-changed", "fail-disagreement", "fail-work")]
     unresolved = [c["id"] for c in checks if c["verdict"] in ("no-block-produced", "overtake-not-heavier", "not-delivered", "eligibility-unproven",
                                                              "insufficient-coverage", "tool-error", "inconclusive", "no-split", "disconnect-not-observed",
-                                                             "reconnect-not-observed", "process-restarted", "unresolved-not-grown")]
+                                                             "reconnect-not-observed", "process-restarted", "unresolved-not-grown", "not-connected-before")]
     ties = [r for r in rows if r["case"] == "tie"]
     totals = {"trials": len(rows), "planned": len(planned), "check_events": len(checks), "checks_by_type": by_type, "verdicts_by_type": by_verdict,
               "by_case": cases, "tie_depths": sorted({max(json.loads(r["depths"]).values()) for r in ties if r["depths"] != "{}"}),
               "ties_by_depth": {str(d): sum(1 for r in ties if r["depths"] != "{}" and max(json.loads(r["depths"]).values()) == d) for d in (1, 2, 3, 4, 5)},
-              "concern_checks": concern, "unresolved_checks": unresolved, "errors": [r["id"] for r in rows if r["error"]]}
+              "concern_checks": concern, "unresolved_checks": unresolved, "errors": [r["id"] for r in rows if r["error"]],
+              "unresolved_trials": [r["id"] for r in rows if r["trial_verdict"] == "no-split" or r["error"]]}
     problems = {"missing": [p for p in planned if p not in ids], "unplanned": sorted(set(ids) - set(planned)), "duplicates": dup,
                 "mixed_versions": len(versions) > 1, "hashes_changed_during_run": [r["id"] for r in rows if r["hashes_unchanged_after"] is False]}
     return {"batch": batch, "totals": totals, "problems": problems, "rows": rows, "checks": checks}
@@ -109,6 +114,6 @@ def main():
         json.dump(shareable(recs), open(arg("--share"), "w"), indent=1, sort_keys=True)
     sm = summarize(recs, plan, batch); write(sm, out)
     print(json.dumps({"totals": sm["totals"], "problems": sm["problems"]}, indent=1))
-    return 0 if not any(sm["problems"][k] for k in ("missing", "duplicates", "mixed_versions", "hashes_changed_during_run")) else 1
+    return 0 if not any(sm["problems"][k] for k in ("missing", "unplanned", "duplicates", "mixed_versions", "hashes_changed_during_run")) else 1
 
 if __name__ == "__main__": sys.exit(main())
